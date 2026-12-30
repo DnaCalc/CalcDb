@@ -1,0 +1,3712 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q127-dao-ado-cursor/dao-collect-get-accdb",
+  "bookRefs": [
+    "W-08",
+    "W-09",
+    "R-DAO-1",
+    "R-ADO-1",
+    "R-CURSOR-1"
+  ],
+  "description": "DAO Recordset.Collect get edge states on ACCDB across Table (1), Dynaset (2), Snapshot (4), ForwardOnly (8), and SELECT recordsets: all column types (AutoNumber, Long, Text, Memo, Binary(4), GUID, Decimal(18,2), Decimal(38,0)), index forms & coercions (-1, Count, 'NoSuch', Null, Empty, Missing, Object, I2, UI1, R8, '1'), BOF/EOF/empty, closed recordset (3420), SELECT expression errors, mid-scan WHERE failure, parent Requery, and @@IDENTITY.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "clearErrorInfoBefore",
+    "excepinfo",
+    "deferredFill",
+    "errorInfo"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [
+    {
+      "role": "main",
+      "fileName": "r-q127-dao-ado-cursor-accdb.accdb",
+      "sha256": "4bcf1229bc5e2dc482b95b6e99cec7b8dfeed206de3c015a2495bd77361f6ee9",
+      "length": 311296,
+      "provenance": "r-q127-dao-ado-cursor.create-dao-ado-cursor-accdb.97cb6a3e54.a1 qk1-97cb6a3e54a45f3fbdf894d235f550c107573d0bc5196055bb9dcd74d95f330c output:r-q127-dao-ado-cursor-accdb.accdb"
+    }
+  ],
+  "program": [
+    {
+      "op": "observeFiles",
+      "label": "before",
+      "keep": false
+    },
+    {
+      "op": "create",
+      "progId": "DAO.DBEngine.120",
+      "bind": "eng"
+    },
+    {
+      "op": "observeModules",
+      "label": "after-create"
+    },
+    {
+      "op": "invoke",
+      "target": "eng",
+      "member": "OpenDatabase",
+      "kind": "method",
+      "args": [
+        {
+          "type": "inputPath",
+          "role": "main"
+        },
+        {
+          "type": "bool",
+          "value": false
+        },
+        {
+          "type": "bool",
+          "value": true
+        }
+      ],
+      "bind": "db"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "TMain"
+        },
+        {
+          "type": "i4",
+          "value": 1
+        }
+      ],
+      "bind": "t1"
+    },
+    {
+      "op": "invoke",
+      "target": "t1",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "Id"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "t1",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "Num"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "t1",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "Txt"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "t1",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "ValCol"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "t1",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "CMemo"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "t1",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "CBin"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "t1",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "CGuid"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "t1",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "DDec"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "t1",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "DDec38"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "t1",
+      "member": "MoveNext",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "t1",
+      "member": "MoveNext",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "t1",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "DDec38"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "t1",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "CBin"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "t1",
+      "member": "MoveNext",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "t1",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "CMemo"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "t1",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "CBin"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "t1",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "CGuid"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "t1",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "DDec"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "t1",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "t1"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "TMain"
+        },
+        {
+          "type": "i4",
+          "value": 2
+        }
+      ],
+      "bind": "t2"
+    },
+    {
+      "op": "invoke",
+      "target": "t2",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "Id"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "t2",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "Num"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "t2",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "Txt"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "t2",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "ValCol"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "t2",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "CMemo"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "t2",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "CBin"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "t2",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "CGuid"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "t2",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "DDec"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "t2",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "DDec38"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "t2",
+      "member": "MoveNext",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "t2",
+      "member": "MoveNext",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "t2",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "DDec38"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "t2",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "CBin"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "t2",
+      "member": "MoveNext",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "t2",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "CMemo"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "t2",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "CBin"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "t2",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "CGuid"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "t2",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "DDec"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "t2",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "t2"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "TMain"
+        },
+        {
+          "type": "i4",
+          "value": 4
+        }
+      ],
+      "bind": "t4"
+    },
+    {
+      "op": "invoke",
+      "target": "t4",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "Id"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "t4",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "Num"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "t4",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "Txt"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "t4",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "ValCol"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "t4",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "CMemo"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "t4",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "CBin"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "t4",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "CGuid"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "t4",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "DDec"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "t4",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "DDec38"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "t4",
+      "member": "MoveNext",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "t4",
+      "member": "MoveNext",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "t4",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "DDec38"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "t4",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "CBin"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "t4",
+      "member": "MoveNext",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "t4",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "CMemo"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "t4",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "CBin"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "t4",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "CGuid"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "t4",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "DDec"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "t4",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "t4"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "TMain"
+        },
+        {
+          "type": "i4",
+          "value": 8
+        }
+      ],
+      "bind": "t8"
+    },
+    {
+      "op": "invoke",
+      "target": "t8",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "Id"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "t8",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "Num"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "t8",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "Txt"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "t8",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "ValCol"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "t8",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "CMemo"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "t8",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "CBin"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "t8",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "CGuid"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "t8",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "DDec"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "t8",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "DDec38"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "t8",
+      "member": "MoveNext",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "t8",
+      "member": "MoveNext",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "t8",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "DDec38"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "t8",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "CBin"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "t8",
+      "member": "MoveNext",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "t8",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "CMemo"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "t8",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "CBin"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "t8",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "CGuid"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "t8",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "DDec"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "t8",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "t8"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "SELECT Id, Num, Txt, ValCol, CMemo, CBin, CGuid, DDec, DDec38 FROM TMain ORDER BY Id"
+        },
+        {
+          "type": "i4",
+          "value": 2
+        }
+      ],
+      "bind": "s2"
+    },
+    {
+      "op": "invoke",
+      "target": "s2",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "Id"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "s2",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "Num"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "s2",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "Txt"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "s2",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "ValCol"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "s2",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "CMemo"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "s2",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "CBin"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "s2",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "CGuid"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "s2",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "DDec"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "s2",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "DDec38"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "s2",
+      "member": "MoveNext",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "s2",
+      "member": "MoveNext",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "s2",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "DDec38"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "s2",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "CBin"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "s2",
+      "member": "MoveNext",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "s2",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "CMemo"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "s2",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "CBin"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "s2",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "CGuid"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "s2",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "DDec"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "s2",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "s2"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "SELECT Id, Num, Txt, ValCol, CMemo, CBin, CGuid, DDec, DDec38 FROM TMain ORDER BY Id"
+        },
+        {
+          "type": "i4",
+          "value": 4
+        }
+      ],
+      "bind": "s4"
+    },
+    {
+      "op": "invoke",
+      "target": "s4",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "Id"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "s4",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "Num"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "s4",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "Txt"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "s4",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "ValCol"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "s4",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "CMemo"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "s4",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "CBin"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "s4",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "CGuid"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "s4",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "DDec"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "s4",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "DDec38"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "s4",
+      "member": "MoveNext",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "s4",
+      "member": "MoveNext",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "s4",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "DDec38"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "s4",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "CBin"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "s4",
+      "member": "MoveNext",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "s4",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "CMemo"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "s4",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "CBin"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "s4",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "CGuid"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "s4",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "DDec"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "s4",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "s4"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "SELECT Id, Num, Txt, ValCol, CMemo, CBin, CGuid, DDec, DDec38 FROM TMain ORDER BY Id"
+        },
+        {
+          "type": "i4",
+          "value": 8
+        }
+      ],
+      "bind": "s8"
+    },
+    {
+      "op": "invoke",
+      "target": "s8",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "Id"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "s8",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "Num"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "s8",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "Txt"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "s8",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "ValCol"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "s8",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "CMemo"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "s8",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "CBin"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "s8",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "CGuid"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "s8",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "DDec"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "s8",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "DDec38"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "s8",
+      "member": "MoveNext",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "s8",
+      "member": "MoveNext",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "s8",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "DDec38"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "s8",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "CBin"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "s8",
+      "member": "MoveNext",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "s8",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "CMemo"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "s8",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "CBin"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "s8",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "CGuid"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "s8",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "DDec"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "s8",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "s8"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "TMain"
+        },
+        {
+          "type": "i4",
+          "value": 1
+        }
+      ],
+      "bind": "idx_t1"
+    },
+    {
+      "op": "invoke",
+      "target": "idx_t1",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "i4",
+          "value": 0
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "idx_t1",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "Num"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "idx_t1",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "NUM"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "idx_t1",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "i2",
+          "value": 1
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "idx_t1",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "ui1",
+          "value": 1
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "idx_t1",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bool",
+          "value": false
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "idx_t1",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bool",
+          "value": true
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "idx_t1",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "r8",
+          "bits": "3ff0000000000000"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "idx_t1",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "r8",
+          "bits": "3ff999999999999a"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "idx_t1",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "r4",
+          "bits": "3f800000"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "idx_t1",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "0"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "idx_t1",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "1"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "idx_t1",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "i4",
+          "value": -1
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "idx_t1",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "i4",
+          "value": 99
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "idx_t1",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "NoSuch"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "idx_t1",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "null"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "idx_t1",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "empty"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "idx_t1",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "missing"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "idx_t1",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "object",
+          "name": "idx_t1"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "idx_t1",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "idx_t1",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "i4",
+          "value": 0
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "idx_t1",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "NoSuch"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "idx_t1",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "object",
+          "name": "idx_t1"
+        }
+      ]
+    },
+    {
+      "op": "release",
+      "target": "idx_t1"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "SELECT Id, Num, Txt FROM TMain ORDER BY Id"
+        },
+        {
+          "type": "i4",
+          "value": 2
+        }
+      ],
+      "bind": "idx_s2"
+    },
+    {
+      "op": "invoke",
+      "target": "idx_s2",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "i4",
+          "value": 0
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "idx_s2",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "Num"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "idx_s2",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "NUM"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "idx_s2",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "i2",
+          "value": 1
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "idx_s2",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "ui1",
+          "value": 1
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "idx_s2",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bool",
+          "value": false
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "idx_s2",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bool",
+          "value": true
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "idx_s2",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "r8",
+          "bits": "3ff0000000000000"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "idx_s2",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "r8",
+          "bits": "3ff999999999999a"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "idx_s2",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "r4",
+          "bits": "3f800000"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "idx_s2",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "0"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "idx_s2",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "1"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "idx_s2",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "i4",
+          "value": -1
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "idx_s2",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "i4",
+          "value": 99
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "idx_s2",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "NoSuch"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "idx_s2",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "null"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "idx_s2",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "empty"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "idx_s2",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "missing"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "idx_s2",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "object",
+          "name": "idx_s2"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "idx_s2",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "idx_s2",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "i4",
+          "value": 0
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "idx_s2",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "NoSuch"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "idx_s2",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "object",
+          "name": "idx_s2"
+        }
+      ]
+    },
+    {
+      "op": "release",
+      "target": "idx_s2"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "TEmpty"
+        },
+        {
+          "type": "i4",
+          "value": 1
+        }
+      ],
+      "bind": "emp_t1"
+    },
+    {
+      "op": "invoke",
+      "target": "emp_t1",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "i4",
+          "value": 0
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "emp_t1",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "NoSuch"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "emp_t1",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "emp_t1"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "TEmpty"
+        },
+        {
+          "type": "i4",
+          "value": 2
+        }
+      ],
+      "bind": "emp_t2"
+    },
+    {
+      "op": "invoke",
+      "target": "emp_t2",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "i4",
+          "value": 0
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "emp_t2",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "NoSuch"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "emp_t2",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "emp_t2"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "TEmpty"
+        },
+        {
+          "type": "i4",
+          "value": 4
+        }
+      ],
+      "bind": "emp_t4"
+    },
+    {
+      "op": "invoke",
+      "target": "emp_t4",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "i4",
+          "value": 0
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "emp_t4",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "NoSuch"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "emp_t4",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "emp_t4"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "TEmpty"
+        },
+        {
+          "type": "i4",
+          "value": 8
+        }
+      ],
+      "bind": "emp_t8"
+    },
+    {
+      "op": "invoke",
+      "target": "emp_t8",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "i4",
+          "value": 0
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "emp_t8",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "NoSuch"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "emp_t8",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "emp_t8"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "SELECT Id, Txt FROM TEmpty"
+        },
+        {
+          "type": "i4",
+          "value": 2
+        }
+      ],
+      "bind": "emp_s2"
+    },
+    {
+      "op": "invoke",
+      "target": "emp_s2",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "i4",
+          "value": 0
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "emp_s2",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "NoSuch"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "emp_s2",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "emp_s2"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "SELECT Id, Txt FROM TEmpty"
+        },
+        {
+          "type": "i4",
+          "value": 4
+        }
+      ],
+      "bind": "emp_s4"
+    },
+    {
+      "op": "invoke",
+      "target": "emp_s4",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "i4",
+          "value": 0
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "emp_s4",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "NoSuch"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "emp_s4",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "emp_s4"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "SELECT Id, Txt FROM TEmpty"
+        },
+        {
+          "type": "i4",
+          "value": 8
+        }
+      ],
+      "bind": "emp_s8"
+    },
+    {
+      "op": "invoke",
+      "target": "emp_s8",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "i4",
+          "value": 0
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "emp_s8",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "NoSuch"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "emp_s8",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "emp_s8"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "TMain"
+        },
+        {
+          "type": "i4",
+          "value": 1
+        }
+      ],
+      "bind": "be_t1"
+    },
+    {
+      "op": "invoke",
+      "target": "be_t1",
+      "member": "MovePrevious",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "be_t1",
+      "member": "BOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "be_t1",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "i4",
+          "value": 0
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "be_t1",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "NoSuch"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "be_t1",
+      "member": "MoveLast",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "be_t1",
+      "member": "MoveNext",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "be_t1",
+      "member": "EOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "be_t1",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "i4",
+          "value": 0
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "be_t1",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "NoSuch"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "be_t1",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "be_t1"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "TMain"
+        },
+        {
+          "type": "i4",
+          "value": 2
+        }
+      ],
+      "bind": "be_t2"
+    },
+    {
+      "op": "invoke",
+      "target": "be_t2",
+      "member": "MovePrevious",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "be_t2",
+      "member": "BOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "be_t2",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "i4",
+          "value": 0
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "be_t2",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "NoSuch"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "be_t2",
+      "member": "MoveLast",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "be_t2",
+      "member": "MoveNext",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "be_t2",
+      "member": "EOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "be_t2",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "i4",
+          "value": 0
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "be_t2",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "NoSuch"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "be_t2",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "be_t2"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "TMain"
+        },
+        {
+          "type": "i4",
+          "value": 4
+        }
+      ],
+      "bind": "be_t4"
+    },
+    {
+      "op": "invoke",
+      "target": "be_t4",
+      "member": "MovePrevious",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "be_t4",
+      "member": "BOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "be_t4",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "i4",
+          "value": 0
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "be_t4",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "NoSuch"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "be_t4",
+      "member": "MoveLast",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "be_t4",
+      "member": "MoveNext",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "be_t4",
+      "member": "EOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "be_t4",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "i4",
+          "value": 0
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "be_t4",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "NoSuch"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "be_t4",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "be_t4"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "TMain"
+        },
+        {
+          "type": "i4",
+          "value": 8
+        }
+      ],
+      "bind": "be_t8"
+    },
+    {
+      "op": "loopUntil",
+      "target": "be_t8",
+      "member": "EOF",
+      "maxIterations": 10,
+      "body": [
+        {
+          "op": "invoke",
+          "target": "be_t8",
+          "member": "MoveNext",
+          "kind": "method",
+          "args": []
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "be_t8",
+      "member": "EOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "be_t8",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "i4",
+          "value": 0
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "be_t8",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "NoSuch"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "be_t8",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "be_t8"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "SELECT Id, Num FROM TMain WHERE Id = 1"
+        },
+        {
+          "type": "i4",
+          "value": 2
+        }
+      ],
+      "bind": "be_s2"
+    },
+    {
+      "op": "invoke",
+      "target": "be_s2",
+      "member": "MovePrevious",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "be_s2",
+      "member": "BOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "be_s2",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "i4",
+          "value": 0
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "be_s2",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "NoSuch"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "be_s2",
+      "member": "MoveLast",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "be_s2",
+      "member": "MoveNext",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "be_s2",
+      "member": "EOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "be_s2",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "i4",
+          "value": 0
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "be_s2",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "NoSuch"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "be_s2",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "be_s2"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "SELECT Id, Num / Den AS Q, CLng(Txt) AS L FROM TErr ORDER BY Id"
+        },
+        {
+          "type": "i4",
+          "value": 2
+        }
+      ],
+      "bind": "err_s2"
+    },
+    {
+      "op": "invoke",
+      "target": "err_s2",
+      "member": "MoveNext",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "err_s2",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "Q"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "err_s2",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "L"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "err_s2",
+      "member": "Fields",
+      "kind": "propertyGet",
+      "args": [],
+      "bind": "err_s2f"
+    },
+    {
+      "op": "invoke",
+      "target": "err_s2f",
+      "member": "Item",
+      "kind": "methodOrGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "Q"
+        }
+      ],
+      "bind": "err_s2fq"
+    },
+    {
+      "op": "invoke",
+      "target": "err_s2fq",
+      "member": "Value",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "err_s2fq"
+    },
+    {
+      "op": "invoke",
+      "target": "err_s2f",
+      "member": "Item",
+      "kind": "methodOrGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "L"
+        }
+      ],
+      "bind": "err_s2fl"
+    },
+    {
+      "op": "invoke",
+      "target": "err_s2fl",
+      "member": "Value",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "err_s2fl"
+    },
+    {
+      "op": "release",
+      "target": "err_s2f"
+    },
+    {
+      "op": "invoke",
+      "target": "err_s2",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "err_s2"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "SELECT Id, Num / Den AS Q, CLng(Txt) AS L FROM TErr ORDER BY Id"
+        },
+        {
+          "type": "i4",
+          "value": 4
+        }
+      ],
+      "bind": "err_s4"
+    },
+    {
+      "op": "invoke",
+      "target": "err_s4",
+      "member": "MoveNext",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "err_s4",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "Q"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "err_s4",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "L"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "err_s4",
+      "member": "Fields",
+      "kind": "propertyGet",
+      "args": [],
+      "bind": "err_s4f"
+    },
+    {
+      "op": "invoke",
+      "target": "err_s4f",
+      "member": "Item",
+      "kind": "methodOrGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "Q"
+        }
+      ],
+      "bind": "err_s4fq"
+    },
+    {
+      "op": "invoke",
+      "target": "err_s4fq",
+      "member": "Value",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "err_s4fq"
+    },
+    {
+      "op": "invoke",
+      "target": "err_s4f",
+      "member": "Item",
+      "kind": "methodOrGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "L"
+        }
+      ],
+      "bind": "err_s4fl"
+    },
+    {
+      "op": "invoke",
+      "target": "err_s4fl",
+      "member": "Value",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "err_s4fl"
+    },
+    {
+      "op": "release",
+      "target": "err_s4f"
+    },
+    {
+      "op": "invoke",
+      "target": "err_s4",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "err_s4"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "SELECT Id FROM TErr WHERE CLng(Txt) > 0"
+        },
+        {
+          "type": "i4",
+          "value": 4
+        }
+      ],
+      "bind": "wf"
+    },
+    {
+      "op": "invoke",
+      "target": "wf",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "i4",
+          "value": 0
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "wf",
+      "member": "MoveNext",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "wf",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "i4",
+          "value": 0
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "wf",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "NoSuch"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "wf",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "wf"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "TMain"
+        },
+        {
+          "type": "i4",
+          "value": 2
+        }
+      ],
+      "bind": "par"
+    },
+    {
+      "op": "invoke",
+      "target": "par",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [],
+      "bind": "der"
+    },
+    {
+      "op": "invoke",
+      "target": "der",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "i4",
+          "value": 0
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "par",
+      "member": "Requery",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "der",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "i4",
+          "value": 0
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "der",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "NoSuch"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "der",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "der"
+    },
+    {
+      "op": "invoke",
+      "target": "par",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "par"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "SELECT @@IDENTITY"
+        },
+        {
+          "type": "i4",
+          "value": 4
+        }
+      ],
+      "bind": "idr"
+    },
+    {
+      "op": "invoke",
+      "target": "idr",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "i4",
+          "value": 0
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "idr",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "i2",
+          "value": 0
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "idr",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "i4",
+          "value": 1
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "idr",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "i4",
+          "value": -1
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "idr",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "NoSuch"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "idr",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "null"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "idr",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "empty"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "idr",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "missing"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "idr",
+      "member": "MoveNext",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "idr",
+      "member": "EOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "idr",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "i4",
+          "value": 0
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "idr",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "NoSuch"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "idr",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "idr"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "db"
+    },
+    {
+      "op": "release",
+      "target": "eng"
+    },
+    {
+      "op": "observeFiles",
+      "label": "after",
+      "keep": false
+    },
+    {
+      "op": "observeModules",
+      "label": "end"
+    }
+  ]
+}

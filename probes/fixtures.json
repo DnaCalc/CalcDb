@@ -1609,6 +1609,20 @@
     "length": 176128,
     "provenance": "r-q126-create-mdb.a1 qk1-644e2eadb524c941145b1eaf621d89f8118d44e6bad03d6e80e6b0b0b5e3c044 output:r-q126-order-agg-union-mdb.mdb"
   },
+  "r-q127-dao-ado-cursor-accdb": {
+    "role": "main",
+    "fileName": "r-q127-dao-ado-cursor-accdb.accdb",
+    "sha256": "4bcf1229bc5e2dc482b95b6e99cec7b8dfeed206de3c015a2495bd77361f6ee9",
+    "length": 311296,
+    "provenance": "r-q127-dao-ado-cursor.create-dao-ado-cursor-accdb.97cb6a3e54.a1 qk1-97cb6a3e54a45f3fbdf894d235f550c107573d0bc5196055bb9dcd74d95f330c output:r-q127-dao-ado-cursor-accdb.accdb"
+  },
+  "r-q127-dao-ado-cursor-mdb": {
+    "role": "main",
+    "fileName": "r-q127-dao-ado-cursor-mdb.mdb",
+    "sha256": "31fb0a2d6db484f421e256a135199a1239b72f263da10a3928e77aafca2735ca",
+    "length": 217088,
+    "provenance": "r-q127-dao-ado-cursor.create-dao-ado-cursor-mdb.9c5b5f7ca0.a1 qk1-9c5b5f7ca01a0d4f9ce761928f67adf393729995baf22098d28faa4cfce09c13 output:r-q127-dao-ado-cursor-mdb.mdb"
+  },
   "r-q13-calcdb-new-accdb": {
     "role": "main",
     "fileName": "r-fmt-1-accdb-empty.accdb",

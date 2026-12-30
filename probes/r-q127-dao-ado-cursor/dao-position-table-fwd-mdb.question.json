@@ -1,0 +1,3117 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q127-dao-ado-cursor/dao-position-table-fwd-mdb",
+  "bookRefs": [
+    "W-08",
+    "W-09",
+    "R-DAO-1",
+    "R-ADO-1",
+    "R-CURSOR-1"
+  ],
+  "description": "Non-bookmark DAO-position edge states on MDB for dbOpenTable (1) on multi-page TMulti(60) and TEmpty, dbOpenForwardOnly (8) / Options=dbForwardOnly (256), and closed recordsets: AbsolutePosition get/put, PercentPosition get/put (multi-page, BOF/EOF/empty, during Edit/AddNew, after AddNew/Delete), and Move*/MoveExtreme edge states, with full nativeRead(keep: true) page bytes.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "clearErrorInfoBefore",
+    "excepinfo",
+    "deferredFill",
+    "errorInfo"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [
+    {
+      "role": "main",
+      "fileName": "r-q127-dao-ado-cursor-mdb.mdb",
+      "sha256": "31fb0a2d6db484f421e256a135199a1239b72f263da10a3928e77aafca2735ca",
+      "length": 217088,
+      "provenance": "r-q127-dao-ado-cursor.create-dao-ado-cursor-mdb.9c5b5f7ca0.a1 qk1-9c5b5f7ca01a0d4f9ce761928f67adf393729995baf22098d28faa4cfce09c13 output:r-q127-dao-ado-cursor-mdb.mdb"
+    }
+  ],
+  "program": [
+    {
+      "op": "observeFiles",
+      "label": "before",
+      "keep": false
+    },
+    {
+      "op": "create",
+      "progId": "DAO.DBEngine.120",
+      "bind": "eng"
+    },
+    {
+      "op": "observeModules",
+      "label": "after-create"
+    },
+    {
+      "op": "observeFiles",
+      "label": "input",
+      "keep": false,
+      "pageSize": 4096
+    },
+    {
+      "op": "nativeOpen",
+      "bind": "pages",
+      "file": "input:main",
+      "access": 2147483648,
+      "share": 7,
+      "disposition": 3
+    },
+    {
+      "op": "nativeRead",
+      "handle": "pages",
+      "offset": 0,
+      "count": 1048576,
+      "keep": true
+    },
+    {
+      "op": "nativeClose",
+      "handle": "pages"
+    },
+    {
+      "op": "invoke",
+      "target": "eng",
+      "member": "OpenDatabase",
+      "kind": "method",
+      "args": [
+        {
+          "type": "inputPath",
+          "role": "main"
+        },
+        {
+          "type": "bool",
+          "value": false
+        },
+        {
+          "type": "bool",
+          "value": false
+        }
+      ],
+      "bind": "db"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "TMulti"
+        },
+        {
+          "type": "i4",
+          "value": 1
+        }
+      ],
+      "bind": "tm"
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "AbsolutePosition",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "AbsolutePosition",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "i4",
+          "value": 0
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "AbsolutePosition",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "bad"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "Id"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "PercentPosition",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "Move",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 14
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "Id"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "PercentPosition",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "Move",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 15
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "Id"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "PercentPosition",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "Move",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 15
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "Id"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "PercentPosition",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "MoveLast",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "Id"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "PercentPosition",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "MoveNext",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "EOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "PercentPosition",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "MoveFirst",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "MovePrevious",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "BOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "PercentPosition",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "PercentPosition",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "r4",
+          "bits": "00000000"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "BOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "EOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "Id"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "PercentPosition",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "PercentPosition",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "r4",
+          "bits": "41c80000"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "BOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "EOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "Id"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "PercentPosition",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "PercentPosition",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "r4",
+          "bits": "42480000"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "BOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "EOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "Id"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "PercentPosition",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "PercentPosition",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "r4",
+          "bits": "42960000"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "BOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "EOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "Id"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "PercentPosition",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "PercentPosition",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "r4",
+          "bits": "42c80000"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "BOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "EOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "Id"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "PercentPosition",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "PercentPosition",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "r4",
+          "bits": "bf800000"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "BOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "EOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "Id"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "PercentPosition",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "PercentPosition",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "r4",
+          "bits": "42c83333"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "BOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "EOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "Id"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "PercentPosition",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "PercentPosition",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "null"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "BOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "EOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "Id"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "PercentPosition",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "PercentPosition",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "abc"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "BOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "EOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "Id"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "PercentPosition",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "PercentPosition",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "empty"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "BOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "EOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "Id"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "PercentPosition",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "PercentPosition",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "r8",
+          "bits": "48078287f49c4a1d"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "BOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "EOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "Id"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "PercentPosition",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "MoveFirst",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "Edit",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "EditMode",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "PercentPosition",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "PercentPosition",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "r4",
+          "bits": "42480000"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "EditMode",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "Id"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "PercentPosition",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "AddNew",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "EditMode",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "PercentPosition",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "PercentPosition",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "r4",
+          "bits": "41c80000"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "EditMode",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "Id"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "PercentPosition",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "AddNew",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "Collect",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "Id"
+        },
+        {
+          "type": "i4",
+          "value": 61
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "Collect",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "Pad"
+        },
+        {
+          "type": "bstr",
+          "text": "row61"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "Update",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "Id"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "PercentPosition",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "MoveLast",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "Delete",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "BOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "EOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "PercentPosition",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "PercentPosition",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "r4",
+          "bits": "42480000"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "Id"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "PercentPosition",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "MoveFirst",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "MoveNext",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "Delete",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "Move",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 0
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "BOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "EOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "MoveNext",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "Id"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "Delete",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "MovePrevious",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "Id"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "MoveLast",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "MoveNext",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "Move",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": -100
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "BOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "EOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "MoveNext",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "BOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "EOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "MoveFirst",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "Id"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "tm",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "tm"
+    },
+    {
+      "op": "observeFiles",
+      "label": "after-tmulti",
+      "keep": false,
+      "pageSize": 4096
+    },
+    {
+      "op": "nativeOpen",
+      "bind": "pages",
+      "file": "input:main",
+      "access": 2147483648,
+      "share": 7,
+      "disposition": 3
+    },
+    {
+      "op": "nativeRead",
+      "handle": "pages",
+      "offset": 0,
+      "count": 1048576,
+      "keep": true
+    },
+    {
+      "op": "nativeClose",
+      "handle": "pages"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "TEmpty"
+        },
+        {
+          "type": "i4",
+          "value": 1
+        }
+      ],
+      "bind": "te1"
+    },
+    {
+      "op": "invoke",
+      "target": "te1",
+      "member": "PercentPosition",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "te1",
+      "member": "PercentPosition",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "r4",
+          "bits": "00000000"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "te1",
+      "member": "PercentPosition",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "r4",
+          "bits": "42480000"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "te1",
+      "member": "Move",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 0
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "te1",
+      "member": "Move",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 1
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "te1",
+      "member": "Move",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": -1
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "te1",
+      "member": "Move",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 2147483647
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "te1",
+      "member": "Move",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": -2147483648
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "te1",
+      "member": "MoveFirst",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "te1",
+      "member": "MoveLast",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "te1",
+      "member": "MoveNext",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "te1",
+      "member": "MovePrevious",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "te1",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "te1"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "TEmpty"
+        },
+        {
+          "type": "i4",
+          "value": 2
+        }
+      ],
+      "bind": "te2"
+    },
+    {
+      "op": "invoke",
+      "target": "te2",
+      "member": "PercentPosition",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "te2",
+      "member": "PercentPosition",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "r4",
+          "bits": "00000000"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "te2",
+      "member": "PercentPosition",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "r4",
+          "bits": "42480000"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "te2",
+      "member": "Move",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 0
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "te2",
+      "member": "Move",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 1
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "te2",
+      "member": "Move",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": -1
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "te2",
+      "member": "Move",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 2147483647
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "te2",
+      "member": "Move",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": -2147483648
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "te2",
+      "member": "MoveFirst",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "te2",
+      "member": "MoveLast",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "te2",
+      "member": "MoveNext",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "te2",
+      "member": "MovePrevious",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "te2",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "te2"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "TEmpty"
+        },
+        {
+          "type": "i4",
+          "value": 4
+        }
+      ],
+      "bind": "te4"
+    },
+    {
+      "op": "invoke",
+      "target": "te4",
+      "member": "PercentPosition",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "te4",
+      "member": "PercentPosition",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "r4",
+          "bits": "00000000"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "te4",
+      "member": "PercentPosition",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "r4",
+          "bits": "42480000"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "te4",
+      "member": "Move",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 0
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "te4",
+      "member": "Move",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 1
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "te4",
+      "member": "Move",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": -1
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "te4",
+      "member": "Move",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 2147483647
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "te4",
+      "member": "Move",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": -2147483648
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "te4",
+      "member": "MoveFirst",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "te4",
+      "member": "MoveLast",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "te4",
+      "member": "MoveNext",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "te4",
+      "member": "MovePrevious",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "te4",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "te4"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "TEmpty"
+        },
+        {
+          "type": "i4",
+          "value": 8
+        }
+      ],
+      "bind": "te8"
+    },
+    {
+      "op": "invoke",
+      "target": "te8",
+      "member": "PercentPosition",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "te8",
+      "member": "PercentPosition",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "r4",
+          "bits": "00000000"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "te8",
+      "member": "PercentPosition",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "r4",
+          "bits": "42480000"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "te8",
+      "member": "Move",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 0
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "te8",
+      "member": "Move",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 1
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "te8",
+      "member": "Move",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": -1
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "te8",
+      "member": "Move",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 2147483647
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "te8",
+      "member": "Move",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": -2147483648
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "te8",
+      "member": "MoveFirst",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "te8",
+      "member": "MoveLast",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "te8",
+      "member": "MoveNext",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "te8",
+      "member": "MovePrevious",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "te8",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "te8"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "TMain"
+        },
+        {
+          "type": "i4",
+          "value": 8
+        }
+      ],
+      "bind": "fw_t8"
+    },
+    {
+      "op": "invoke",
+      "target": "fw_t8",
+      "member": "AbsolutePosition",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "fw_t8",
+      "member": "AbsolutePosition",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "i4",
+          "value": 0
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "fw_t8",
+      "member": "PercentPosition",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "fw_t8",
+      "member": "PercentPosition",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "r4",
+          "bits": "00000000"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "fw_t8",
+      "member": "Move",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 0
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "fw_t8",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "Id"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "fw_t8",
+      "member": "Move",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 2
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "fw_t8",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "Id"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "fw_t8",
+      "member": "Move",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": -1
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "fw_t8",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "Id"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "fw_t8",
+      "member": "MovePrevious",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "fw_t8",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "Id"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "fw_t8",
+      "member": "MoveFirst",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "fw_t8",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "Id"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "fw_t8",
+      "member": "MoveLast",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "fw_t8",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "Id"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "fw_t8",
+      "member": "Move",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 2147483647
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "fw_t8",
+      "member": "Move",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": -2147483648
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "fw_t8",
+      "member": "MoveNext",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "fw_t8",
+      "member": "EOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "fw_t8",
+      "member": "MoveNext",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "fw_t8",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "fw_t8"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "SELECT Id, Num FROM TMain ORDER BY Id"
+        },
+        {
+          "type": "i4",
+          "value": 8
+        }
+      ],
+      "bind": "fw_s8"
+    },
+    {
+      "op": "invoke",
+      "target": "fw_s8",
+      "member": "AbsolutePosition",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "fw_s8",
+      "member": "AbsolutePosition",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "i4",
+          "value": 0
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "fw_s8",
+      "member": "PercentPosition",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "fw_s8",
+      "member": "PercentPosition",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "r4",
+          "bits": "00000000"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "fw_s8",
+      "member": "Move",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 0
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "fw_s8",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "Id"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "fw_s8",
+      "member": "Move",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 2
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "fw_s8",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "Id"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "fw_s8",
+      "member": "Move",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": -1
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "fw_s8",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "Id"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "fw_s8",
+      "member": "MovePrevious",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "fw_s8",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "Id"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "fw_s8",
+      "member": "MoveFirst",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "fw_s8",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "Id"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "fw_s8",
+      "member": "MoveLast",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "fw_s8",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "Id"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "fw_s8",
+      "member": "Move",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 2147483647
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "fw_s8",
+      "member": "Move",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": -2147483648
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "fw_s8",
+      "member": "MoveNext",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "fw_s8",
+      "member": "EOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "fw_s8",
+      "member": "MoveNext",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "fw_s8",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "fw_s8"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "SELECT Id, Num FROM TMain ORDER BY Id"
+        },
+        {
+          "type": "i4",
+          "value": 4
+        },
+        {
+          "type": "i4",
+          "value": 256
+        }
+      ],
+      "bind": "fw_s4opt"
+    },
+    {
+      "op": "invoke",
+      "target": "fw_s4opt",
+      "member": "AbsolutePosition",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "fw_s4opt",
+      "member": "AbsolutePosition",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "i4",
+          "value": 0
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "fw_s4opt",
+      "member": "PercentPosition",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "fw_s4opt",
+      "member": "PercentPosition",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "r4",
+          "bits": "00000000"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "fw_s4opt",
+      "member": "Move",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 0
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "fw_s4opt",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "Id"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "fw_s4opt",
+      "member": "Move",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 2
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "fw_s4opt",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "Id"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "fw_s4opt",
+      "member": "Move",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": -1
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "fw_s4opt",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "Id"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "fw_s4opt",
+      "member": "MovePrevious",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "fw_s4opt",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "Id"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "fw_s4opt",
+      "member": "MoveFirst",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "fw_s4opt",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "Id"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "fw_s4opt",
+      "member": "MoveLast",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "fw_s4opt",
+      "member": "Collect",
+      "kind": "propertyGet",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "Id"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "fw_s4opt",
+      "member": "Move",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 2147483647
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "fw_s4opt",
+      "member": "Move",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": -2147483648
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "fw_s4opt",
+      "member": "MoveNext",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "fw_s4opt",
+      "member": "EOF",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "fw_s4opt",
+      "member": "MoveNext",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "fw_s4opt",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "fw_s4opt"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "TMain"
+        },
+        {
+          "type": "i4",
+          "value": 1
+        }
+      ],
+      "bind": "cl1"
+    },
+    {
+      "op": "invoke",
+      "target": "cl1",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "cl1",
+      "member": "AbsolutePosition",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "cl1",
+      "member": "AbsolutePosition",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "i4",
+          "value": 0
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "cl1",
+      "member": "PercentPosition",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "cl1",
+      "member": "PercentPosition",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "r4",
+          "bits": "00000000"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "cl1",
+      "member": "Move",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 0
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "cl1",
+      "member": "Move",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 1
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "cl1",
+      "member": "MoveFirst",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "cl1",
+      "member": "MoveLast",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "cl1",
+      "member": "MoveNext",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "cl1",
+      "member": "MovePrevious",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "cl1"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "TMain"
+        },
+        {
+          "type": "i4",
+          "value": 2
+        }
+      ],
+      "bind": "cl2"
+    },
+    {
+      "op": "invoke",
+      "target": "cl2",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "cl2",
+      "member": "AbsolutePosition",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "cl2",
+      "member": "AbsolutePosition",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "i4",
+          "value": 0
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "cl2",
+      "member": "PercentPosition",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "cl2",
+      "member": "PercentPosition",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "r4",
+          "bits": "00000000"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "cl2",
+      "member": "Move",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 0
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "cl2",
+      "member": "Move",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 1
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "cl2",
+      "member": "MoveFirst",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "cl2",
+      "member": "MoveLast",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "cl2",
+      "member": "MoveNext",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "cl2",
+      "member": "MovePrevious",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "cl2"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "TMain"
+        },
+        {
+          "type": "i4",
+          "value": 4
+        }
+      ],
+      "bind": "cl4"
+    },
+    {
+      "op": "invoke",
+      "target": "cl4",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "cl4",
+      "member": "AbsolutePosition",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "cl4",
+      "member": "AbsolutePosition",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "i4",
+          "value": 0
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "cl4",
+      "member": "PercentPosition",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "cl4",
+      "member": "PercentPosition",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "r4",
+          "bits": "00000000"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "cl4",
+      "member": "Move",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 0
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "cl4",
+      "member": "Move",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 1
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "cl4",
+      "member": "MoveFirst",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "cl4",
+      "member": "MoveLast",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "cl4",
+      "member": "MoveNext",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "cl4",
+      "member": "MovePrevious",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "cl4"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        {
+          "type": "bstr",
+          "text": "TMain"
+        },
+        {
+          "type": "i4",
+          "value": 8
+        }
+      ],
+      "bind": "cl8"
+    },
+    {
+      "op": "invoke",
+      "target": "cl8",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "cl8",
+      "member": "AbsolutePosition",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "cl8",
+      "member": "AbsolutePosition",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "i4",
+          "value": 0
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "cl8",
+      "member": "PercentPosition",
+      "kind": "propertyGet",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "cl8",
+      "member": "PercentPosition",
+      "kind": "propertyPut",
+      "args": [
+        {
+          "type": "r4",
+          "bits": "00000000"
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "cl8",
+      "member": "Move",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 0
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "cl8",
+      "member": "Move",
+      "kind": "method",
+      "args": [
+        {
+          "type": "i4",
+          "value": 1
+        }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "cl8",
+      "member": "MoveFirst",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "cl8",
+      "member": "MoveLast",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "cl8",
+      "member": "MoveNext",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "invoke",
+      "target": "cl8",
+      "member": "MovePrevious",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "cl8"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "Close",
+      "kind": "method",
+      "args": []
+    },
+    {
+      "op": "release",
+      "target": "db"
+    },
+    {
+      "op": "release",
+      "target": "eng"
+    },
+    {
+      "op": "observeFiles",
+      "label": "closed",
+      "keep": false,
+      "pageSize": 4096
+    },
+    {
+      "op": "nativeOpen",
+      "bind": "pages",
+      "file": "input:main",
+      "access": 2147483648,
+      "share": 7,
+      "disposition": 3
+    },
+    {
+      "op": "nativeRead",
+      "handle": "pages",
+      "offset": 0,
+      "count": 1048576,
+      "keep": true
+    },
+    {
+      "op": "nativeClose",
+      "handle": "pages"
+    },
+    {
+      "op": "observeFiles",
+      "label": "after",
+      "keep": true
+    },
+    {
+      "op": "observeModules",
+      "label": "end"
+    }
+  ]
+}
