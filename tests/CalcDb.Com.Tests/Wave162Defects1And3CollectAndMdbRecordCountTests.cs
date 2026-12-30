@@ -756,19 +756,33 @@ public sealed unsafe class Wave162Defects1And3CollectAndMdbRecordCountTests : Co
             Assert.Equal(FailureKind.NotImplemented, Fail(Method(tblFwd, "MoveLast", 1)).Kind);
             Ok(Method(tblFwd, "Close"));
 
-            // SELECT forward-only (8) reports 1 at open (evidence/r-q117-dao-count-and-positions/plain-mdb) while Edit/MoveLast(1)/>65,536 GetRows stay refused;
-            // dbForwardOnly option (256) post-move RecordCount stays refused as NotModelled.QueryRecordCount.ForwardOnlyOption.
+            // SELECT forward-only (8) reports 1 at open (evidence/r-q117-dao-count-and-positions/plain-mdb);
+            // r-q124-getrows-ceiling: exact 3035 threshold (178_956_971) and shrunk middle-band GetRows(65_537) / GetRows(301).
             SelectRecordsetObject selFwd = Recover<SelectRecordsetObject>(Ok(Method(mdb, "OpenRecordset", "SELECT Code FROM Groups", 8)));
             AssertNotModelled(Put(selFwd, "Collect", "Code", "X"), "NotModelled.QueryRecordsetEdit");
             Assert.Equal(FailureKind.NotImplemented, Fail(Method(selFwd, "MoveLast", 1)).Kind);
             Assert.Equal(1, Int32Value(Ok(Get(selFwd, "RecordCount"))));
-            AssertNotModelled(Method(selFwd, "GetRows", 65_537), "NotModelled.GetRowsCountCeiling");
+            Failure selFwd3035 = Fail(Method(selFwd, "GetRows", 178_956_971));
+            Assert.Equal(FailureKind.Dao, selFwd3035.Kind);
+            Assert.Equal(3035, selFwd3035.Number);
+            using (OwnedVariant fwdGrid = Ok(Method(selFwd, "GetRows", 65_537)).Value!)
+            {
+                Assert.Equal(1, SafeArrays.Shape(fwdGrid.Pointer->Pointer)[0].Count);
+                Assert.True(SafeArrays.Shape(fwdGrid.Pointer->Pointer)[1].Count > 0);
+            }
             Ok(Method(selFwd, "Close"));
 
             SelectRecordsetObject selOpt256 = Recover<SelectRecordsetObject>(Ok(Method(mdb, "OpenRecordset", "SELECT DISTINCT [Group] FROM Groups", 4, 256)));
             Ok(Method(selOpt256, "MoveNext"));
             AssertNotModelled(Get(selOpt256, "RecordCount"), "NotModelled.QueryRecordCount.ForwardOnlyOption");
-            AssertNotModelled(Method(selOpt256, "GetRows", 301), "NotModelled.GetRowsCountCeiling");
+            Failure selOpt3035 = Fail(Method(selOpt256, "GetRows", 178_956_971));
+            Assert.Equal(FailureKind.Dao, selOpt3035.Kind);
+            Assert.Equal(3035, selOpt3035.Number);
+            using (OwnedVariant optGrid = Ok(Method(selOpt256, "GetRows", 301)).Value!)
+            {
+                Assert.Equal(1, SafeArrays.Shape(optGrid.Pointer->Pointer)[0].Count);
+                Assert.True(SafeArrays.Shape(optGrid.Pointer->Pointer)[1].Count > 0);
+            }
             Ok(Method(selOpt256, "Close"));
 
             // SELECT dynaset expression column Collect put stays refused both without Edit and during Edit.
@@ -816,13 +830,27 @@ public sealed unsafe class Wave162Defects1And3CollectAndMdbRecordCountTests : Co
                 Ok(Method(rs, "Close"));
             }
 
-            // GetRows count ceiling boundaries on MDB: counts above 65,536 (below int.MaxValue) stay refused (r-q105 745e81e868.a1).
+            // r-q124-getrows-ceiling: exact 3035 ceilings and shrunk middle-band GetRows(65_537) on MDB.
             SelectRecordsetObject oneCol = Recover<SelectRecordsetObject>(Ok(Method(mdb, "OpenRecordset", "SELECT Code FROM Groups", 2)));
-            AssertNotModelled(Method(oneCol, "GetRows", 65_537), "NotModelled.GetRowsCountCeiling");
+            Failure one3035 = Fail(Method(oneCol, "GetRows", 178_956_971));
+            Assert.Equal(FailureKind.Dao, one3035.Kind);
+            Assert.Equal(3035, one3035.Number);
+            using (OwnedVariant oneGrid = Ok(Method(oneCol, "GetRows", 65_537)).Value!)
+            {
+                Assert.Equal(1, SafeArrays.Shape(oneGrid.Pointer->Pointer)[0].Count);
+                Assert.True(SafeArrays.Shape(oneGrid.Pointer->Pointer)[1].Count > 0);
+            }
             Ok(Method(oneCol, "Close"));
 
             SelectRecordsetObject threeCol = Recover<SelectRecordsetObject>(Ok(Method(mdb, "OpenRecordset", "SELECT Code, [Group], Code AS C2 FROM Groups", 2)));
-            AssertNotModelled(Method(threeCol, "GetRows", 65_537), "NotModelled.GetRowsCountCeiling");
+            Failure three3035 = Fail(Method(threeCol, "GetRows", 59_652_324));
+            Assert.Equal(FailureKind.Dao, three3035.Kind);
+            Assert.Equal(3035, three3035.Number);
+            using (OwnedVariant threeGrid = Ok(Method(threeCol, "GetRows", 65_537)).Value!)
+            {
+                Assert.Equal(3, SafeArrays.Shape(threeGrid.Pointer->Pointer)[0].Count);
+                Assert.True(SafeArrays.Shape(threeGrid.Pointer->Pointer)[1].Count > 0);
+            }
             Ok(Method(threeCol, "Close"));
         }
         finally

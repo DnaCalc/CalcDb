@@ -21,9 +21,9 @@ namespace CalcDb.Com.Tests;
 /// <item><c>r-q32-dao-select-lv/q4-getrows-deleted-*</c>, <c>q4-getrows-states-*</c>: <c>SelectRecordset.GetRows</c>
 /// on a self-deleted row returns <c>S_OK</c> with <c>[0+0, 0+cols]</c>, leaving <c>BOF=False</c>, <c>EOF=False</c>,
 /// and <c>DBEngine.Errors</c> untouched.</item>
-/// <item><c>r-q32-dao-select-lv/q4-getrows-ceiling-*</c>: <c>SelectRecordset.GetRows</c> returns the unshrunk
-/// <c>[0+cols, 0+NumRows]</c> array when the unused tail reaches <c>2^31</c> bytes, while keeping the unprobed middle
-/// band refused as <c>NotModelled.GetRowsUnshrunkArray</c>.</item>
+/// <item><c>r-q32-dao-select-lv/q4-getrows-ceiling-*</c> &amp; <c>r-q124-getrows-ceiling</c>: <c>SelectRecordset.GetRows</c>
+/// returns the unshrunk <c>[0+cols, 0+NumRows]</c> array when the unused tail reaches <c>2^31</c> bytes and shrunk
+/// <c>[0+cols, 0+rows]</c> below that cliff.</item>
 /// <item><c>r-fix-expr-sql/err-where-order-attributed</c>: ACCDB ad-hoc SELECT snapshot <c>GetRows</c> encountering a
 /// mid-scan <c>WHERE</c> fetch failure after earlier rows returns <c>S_OK</c> with the earlier rows, leaves
 /// <c>EOF=False</c>, and records DAO <c>3071</c> in <c>DBEngine.Errors</c>.</item>

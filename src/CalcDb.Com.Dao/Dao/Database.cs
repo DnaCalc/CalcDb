@@ -1730,7 +1730,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
     /// </summary>
     internal void RefreshIfPageTimeoutExpired()
     {
-        if (!Closed && _session.IsPageTimeoutExpired(EngineState.DefaultPageTimeoutMs))
+        if (!Closed && _session.IsPageTimeoutExpired(Engine.PageTimeoutMs))
         {
             RefreshFromDisk();
         }

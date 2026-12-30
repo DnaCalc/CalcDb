@@ -244,8 +244,34 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
     private readonly bool _hasOrderBy;
     private readonly bool _hasWhere;
     private readonly bool _dynamicOverlay;
+    private sealed class LazySnapshotEpoch : IDisposable
+    {
+        public int StartOrdinal;
+        public int EndOrdinal; // exclusive
+        public ulong PublishedSerial;
+        public ulong ExtentPages;
+        public ReadView? View;
+        public PrivateOverlay? ViewOverlay;
+        public RowReader? Reader;
+
+        public void Dispose()
+        {
+            Reader?.Dispose();
+            Reader = null;
+            ViewOverlay?.Dispose();
+            ViewOverlay = null;
+            View?.Dispose();
+            View = null;
+        }
+    }
+
     private readonly bool _isMaterializedSnapshot;
     private readonly bool _isLazyUnorderedSnapshot;
+    private readonly bool _isZeroCopyEpochSnapshot;
+    private List<LazySnapshotEpoch>? _snapshotEpochs;
+    private int _snapshotCapturedCount;
+    private int _lastIsolatedSnapshotOrdinal = -1;
+    private RowId? _lastIsolatedSnapshotRowId;
     private List<(NativeVariant Value, SqlFailure? Failure)[]>? _snapshotRows;
     private string? _resolvedOverlayAfterCommit;
     private string? _committedOpenLevel;
@@ -593,7 +619,13 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             && !SelectRoute.ProjectsMemoOrOle(plan);
         FromTempQueryDef = fromTempQueryDef;
         HasFixedCrosstabPivotIn = hasFixedCrosstabPivotIn;
-        _snapshotRows = _isLazyUnorderedSnapshot ? [] : null;
+        _isZeroCopyEpochSnapshot = _isLazyUnorderedSnapshot
+            && singleTableRowSelect
+            && plan.Sources.Count == 1
+            && plan.Sources[0].Table is not null
+            && AllSimpleBaseColumns(cursor.Columns);
+        _snapshotEpochs = _isZeroCopyEpochSnapshot ? [] : null;
+        _snapshotRows = _isLazyUnorderedSnapshot && !_isZeroCopyEpochSnapshot ? [] : null;
         bool candidateJoin = !singleTableRowSelect
             && recordsetType == 2
             && joinKeys is not null
@@ -4941,12 +4973,9 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
     /// stopping before the failing row with [0+0, 0+cols] on row 0 and Errors untouched; a deleted base-column later
     /// row on dynaset at transaction depth 0 is skipped (q4-getrows-dec38-*, q4-getrows-deleted-*, q5-route-*,
     /// r-par-1/err-getrows-chunks). Deleted dynaset rows inside a transaction are refused by name.</item>
-    /// <item>Unshrunk array: on x64 ACCDB snapshot (1 or 2 columns), returns the unshrunk <c>[0+cols, 0+NumRows]</c>
-    /// array when <c>(NumRows - actualRows) * cols * 24 &gt;= 2^31</c> (q4-getrows-ceiling-cols-accdb: 1 col
-    /// 89478489/89478490, 2 cols 44739246/44739247). For 2 columns on MDB/non-snapshot (89478485) and 3 or 4 columns
-    /// on ACCDB snapshot (59652323, 44739242), returns the recorded unshrunk array at the exact recorded ceiling and
-    /// refuses the unprobed middle band (<c>NotModelled.GetRowsUnshrunkArray</c>) above 1,000,000 (2 cols), 65,536
-    /// (3-col ACCDB snapshot with rows &gt; 0 and <c>(Options &amp; 256) == 0</c>, r-q105), or 5,000 (4 cols / row-0).</item>
+    /// <item>Unshrunk array (<c>evidence/r-q124-getrows-ceiling/</c>): across ACCDB and MDB, cursors 2/4/8, Options 0/256,
+    /// and all column counts on x64, <c>rows == 0</c> always returns degenerate <c>[0+0, 0+cols]</c>; for <c>rows &gt; 0</c>,
+    /// returns unshrunk <c>[0+cols, 0+NumRows]</c> iff <c>(NumRows - rows) * cols * 24 &gt;= 2^31</c>, else shrunk <c>[0+cols, 0+rows]</c>.</item>
     /// </list>
     /// </summary>
     private CallResult GetRows(nint countArg)
@@ -4998,40 +5027,11 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             }
         }
         int colCount = Cursor.Columns.Count;
-        bool isAccdbSnapshot = !IsMdb && RecordsetType == 4;
-        bool hasExact3035Threshold = IntPtr.Size == 8 && (colCount == 2 || (isAccdbSnapshot && colCount is 1 or 3 or 4));
-        if (hasExact3035Threshold)
+        // r-q124-getrows-ceiling (select-3035-cursors-*, select-options256-and-midband-*, empty-bof-eof-precedence-*, deleted-row0-unshrunk-*):
+        // x64 3035 threshold precedes empty/EOF/BOF 3021 and self-deleted row 0 across SELECT cursors 2, 4, 8 and Options 0/256.
+        if (DaoGetRowsRules.CheckCountCeiling(colCount, count, (code, msg) => Fail(code, msg), IsMdb, RecordsetType, _options, "SELECT") is { } ceilingFail)
         {
-            // q4-getrows-ceiling-accdb, q4-getrows-ceiling-mdb (2 cols across 2, 4, 8),
-            // q4-getrows-ceiling-cols-accdb (1..4 cols on ACCDB snapshot 4):
-            // 3035 starts at (1, 178956971), (2, 89478486), (3, 59652324), (4, 44739243) — fitting
-            // cols * NumRows * 24 > uint.MaxValue — and precedes empty-recordset 3021 while leaving the cursor unchanged.
-            if ((long)colCount * count * 24 > uint.MaxValue)
-            {
-                return Fail(3035, DaoErrors.SystemResourceExceeded);
-            }
-        }
-        else
-        {
-            bool hasForwardOnlyOpt = (_options & 256) != 0;
-            if (count == int.MaxValue && !hasForwardOnlyOpt && !IsAtEof && !IsAtBof)
-            {
-                // evidence/r-q105-ready-gate/dao-getrows-large-blocks-and-ceilings-accdb-mdb (745e81e868.a1 calls 57, 107,
-                // 127, 162, 182, 217, 285, 335, 355, 390, 410, 445): positioned GetRows(int.MaxValue) with Options=0
-                // fails DAO 3035 ("System resource exceeded.") leaving EOF=False across cursors 2, 4, 8 on ACCDB and MDB.
-                return Fail(3035, DaoErrors.SystemResourceExceeded);
-            }
-            // evidence/r-q105-ready-gate/dao-getrows-large-blocks-and-ceilings-accdb-mdb (745e81e868.a1 calls 42..249, 270..440):
-            // GetRows(4096), GetRows(10000), and GetRows(65536) succeed across cursors 2, 4, 8 (without dbForwardOnly option 256)
-            // and 1..N columns on both ACCDB and Jet 4 MDB. Options & 256 keeps its prior 300 ceiling, and counts above
-            // 65,536 where the exact 3035 / unshrunk-array boundary is not recorded remain refused by name.
-            int countCeiling = hasForwardOnlyOpt ? 300 : 65_536;
-            if (count > countCeiling)
-            {
-                return CallResult.Fail(Failure.NotModelled(
-                    "NotModelled.GetRowsCountCeiling",
-                    $"GetRows({count}) with {colCount} columns on {(IsMdb ? "MDB" : "ACCDB")} type {RecordsetType} (options {_options}) SELECT (counts above {countCeiling} where the exact 3035 / unshrunk-array threshold is not recorded)"));
-            }
+            return ceilingFail;
         }
         if (IsAtEof || IsAtBof)
         {
@@ -5046,9 +5046,11 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         if (_deletedCurrent)
         {
             // q4-getrows-deleted-accdb, q4-getrows-deleted-mdb (rd1 calls 5-10),
-            // q4-getrows-states-accdb, q4-getrows-states-mdb (rd calls 13-16):
+            // q4-getrows-states-accdb, q4-getrows-states-mdb (rd calls 13-16),
+            // r-q124-getrows-ceiling/deleted-row0-unshrunk-accdb, -mdb:
             // GetRows positioned on a self-deleted row of a base-column SELECT dynaset at depth 0 returns
-            // S_OK with the degenerate [0+0, 0+colCount] array, leaving BOF/EOF False and DBEngine.Errors unchanged.
+            // S_OK with the degenerate [0+0, 0+colCount] array up through N_max(cols) without unshrinking,
+            // leaving BOF/EOF False and DBEngine.Errors unchanged.
             if (RecordsetType != 2)
             {
                 return CallResult.Fail(Failure.NotModelled("NotModelled.GetRowsDeletedRow", $"GetRows on a deleted row of a type {RecordsetType} SELECT recordset (only dynaset is recorded)"));
@@ -5068,12 +5070,6 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                         $"GetRows on a deleted dynaset row with non-base column {Cursor.Columns[k].Name} ({Cursor.Columns[k].Origin}) (only base-column dynaset deleted rows are recorded)"));
                 }
             }
-            if (hasExact3035Threshold && count > 1_000_000)
-            {
-                return CallResult.Fail(Failure.NotModelled(
-                    "NotModelled.GetRowsUnshrunkArray",
-                    $"GetRows({count}) returning 0 row(s) of {colCount} column(s) on a self-deleted row exceeds the recorded shrunk-array boundary"));
-            }
             return CallResult.Of(OwnedVariant.TakeArray(SafeArrays.Create(VarType.Variant, (0, 0), (0, colCount)), VarType.Variant));
         }
         if (Cursor.FetchFailure is { } openOrPrevFetch
@@ -5081,169 +5077,159 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         {
             return CallResult.Fail(Failure.NotModelled("NotModelled.GetRowsFetchFailure", "GetRows after a WHERE fetch failure (not recorded)"));
         }
-        var cells = new List<NativeVariant>();
-        try
+        // Hoist dbPageTimeout check once per GetRows call (v1.3.1 Perf-1) rather than per cell.
+        if (CanRefreshPageTimeout)
         {
-            int rows = 0;
-            while (rows < count && !IsAtEof)
+            Database.RefreshIfPageTimeoutExpired();
+        }
+        // Hoist invariant recordset guards out of the (row, col) loop (v1.3.1 Perf-4):
+        // when reading a pure base-column single-table local SELECT with no rollback/edit/added-row state,
+        // stand RowReader once per row and decode Text/Memo/Decimal/scalars directly via DaoFieldValueCodec.
+        bool canUseFastBaseRowPath = _isSingleTableRowSelect
+            && !Database.Sql.HasLinkedTargetSessions
+            && AfterRollbackState == SelectAfterRollback.None
+            && !LostCurrentAfterWhereFailure
+            && !ParentRequeried
+            && !HasPendingEdit
+            && !_deletedCurrent
+            && !ReadsNullAfterAddNewRollback
+            && !IsAppendOnly
+            && !_keyset.HasLiveAddedRows
+            && AllSimpleBaseColumns(Cursor.Columns)
+            && TransactionRefusal("Field.Value") is null;
+        int fastStandCol = -1;
+        ColumnDescriptor[]? fastColumns = null;
+        IReadOnlyList<ResultColumn> resultColumns = Cursor.Columns;
+        if (canUseFastBaseRowPath)
+        {
+            fastColumns = new ColumnDescriptor[colCount];
+            for (int c = 0; c < colCount; c++)
             {
-                int rowStart = cells.Count;
-                bool rowFailed = false;
-                bool skipDeletedRow = false;
-                for (int c = 0; c < colCount; c++)
+                ColumnDescriptor col = resultColumns[c].SourceColumn!.Column;
+                fastColumns[c] = col;
+                if (fastStandCol < 0 && col.TypeCode is not (NativeTypes.Text or NativeTypes.Memo or NativeTypes.Numeric or NativeTypes.Complex))
                 {
-                    CallResult cell = SelectFieldObject.ReadValue(this, c, fromGetRows: true);
-                    if (cell.Failure is { } failure)
-                    {
-                        if (failure.Kind == FailureKind.NotModelled)
-                        {
-                            return cell;
-                        }
-                        if (failure.Kind != FailureKind.Dao)
-                        {
-                            return CallResult.Fail(Failure.NotModelled("NotModelled.GetRowsCell", "GetRows of a cell Field.Value refuses: " + failure.Description));
-                        }
-                        if (failure.Number == 3167)
-                        {
-                            if (RecordsetType != 2)
-                            {
-                                return CallResult.Fail(Failure.NotModelled("NotModelled.GetRowsDeletedRow", $"GetRows on a deleted row of a type {RecordsetType} SELECT recordset (only dynaset is recorded)"));
-                            }
-                            if (Database.Workspace.Transactions.Depth > 0)
-                            {
-                                return CallResult.Fail(Failure.NotModelled(
-                                    "NotModelled.GetRowsDeletedRowInTransaction",
-                                    $"GetRows on a deleted dynaset row inside a transaction (depth {Database.Workspace.Transactions.Depth}; only depth 0 is recorded)"));
-                            }
-                            for (int k = 0; k < colCount; k++)
-                            {
-                                if (Cursor.Columns[k].Origin != ColumnOrigin.BaseColumn)
-                                {
-                                    return CallResult.Fail(Failure.NotModelled(
-                                        "NotModelled.GetRowsDeletedRowExpression",
-                                        $"GetRows on a deleted dynaset row with non-base column {Cursor.Columns[k].Name} ({Cursor.Columns[k].Origin}) (only base-column dynaset deleted rows are recorded)"));
-                                }
-                            }
-                            RecordsetObject.ClearCells(cells, rowStart);
-                            cells.RemoveRange(rowStart, cells.Count - rowStart);
-                            if (rows == 0)
-                            {
-                                // q4-getrows-deleted-accdb, q4-getrows-deleted-mdb (rd2): externally deleted row 0 returns
-                                // [0+0, 0+colCount], leaving BOF/EOF False and Errors untouched.
-                                rowFailed = true;
-                            }
-                            else
-                            {
-                                // q4-getrows-deleted-accdb, q4-getrows-deleted-mdb (rd3): a deleted later row is skipped.
-                                skipDeletedRow = true;
-                            }
-                            break;
-                        }
-                        ResultColumn column = Cursor.Columns[c];
-                        bool isDecimal38 = column.Origin == ColumnOrigin.BaseColumn
-                            && column.SourceColumn?.Column is { TypeCode: NativeTypes.Numeric, CalculatedResultType: null, NumericPrecision: 38 }
-                            && failure.Number == 3000;
-                        if (!isDecimal38)
-                        {
-                            if (IsMdb)
-                            {
-                                return CallResult.Fail(Failure.NotModelled("NotModelled.GetRowsMdbCellError", $"GetRows cell DAO error {failure.Number} on an MDB SELECT recordset (not recorded)"));
-                            }
-                            if (column.Origin != ColumnOrigin.Expression)
-                            {
-                                return CallResult.Fail(Failure.NotModelled(
-                                    "NotModelled.GetRowsDaoCellError",
-                                    $"GetRows cell DAO error {failure.Number} on {column.Origin} column {column.Name} (only ACCDB projected expression errors, Decimal(38) 3000, and dynaset deleted rows are recorded)"));
-                            }
-                        }
-                        RecordsetObject.ClearCells(cells, rowStart);
-                        cells.RemoveRange(rowStart, cells.Count - rowStart);
-                        rowFailed = true;
-                        break;
-                    }
-                    cells.Add(RecordsetObject.TakeCell(cell));
-                }
-                if (rowFailed)
-                {
-                    break;
-                }
-                if (!skipDeletedRow)
-                {
-                    rows++;
-                }
-                if (!AdvanceOneRowForGetRows(rows, out bool reachedEnd, out Failure? advanceFailure))
-                {
-                    return CallResult.Fail(advanceFailure!);
-                }
-                if (reachedEnd)
-                {
-                    break;
+                    fastStandCol = c;
                 }
             }
-            bool unshrunkArray = false;
-            if (hasExact3035Threshold && rows < count)
+        }
+        using var buffer = new DaoGetRowsBuffer();
+        int rows = 0;
+        while (rows < count && !IsAtEof)
+        {
+            int rowStart = buffer.Count;
+            bool rowFailed = false;
+            bool skipDeletedRow = false;
+            RowReader? fastRowReader = null;
+            bool useFastForThisRow = canUseFastBaseRowPath && !IsOnAddedRow;
+            if (useFastForThisRow)
             {
-                bool recordedUnshrunk = rows > 0 && colCount switch
+                if (TryResolveIsolatedSnapshotReaderForCurrentRow(out RowReader? isolatedReader))
                 {
-                    1 when isAccdbSnapshot => (long)(count - rows) * 24 >= 0x8000_0000L,
-                    2 when isAccdbSnapshot => (long)(count - rows) * 48 >= 0x8000_0000L,
-                    2 => count == 89_478_485,
-                    3 when isAccdbSnapshot => count == 59_652_323,
-                    4 when isAccdbSnapshot => count == 44_739_242,
-                    _ => false,
-                };
-                if (recordedUnshrunk)
-                {
-                    // q4-getrows-ceiling-accdb, q4-getrows-ceiling-mdb (2 cols: 89478485 across 2, 4, 8),
-                    // q4-getrows-ceiling-cols-accdb (1 col: 89478490..178956970; 2 cols: 44739247..89478485;
-                    // 3 cols: 59652323; 4 cols: 44739242 on ACCDB snapshot 4):
-                    // ACE returns the allocated [0+colCount, 0+count] array unshrunk.
-                    unshrunkArray = true;
+                    fastRowReader = isolatedReader;
                 }
                 else
                 {
-                    bool unprobedOrRow0Large = colCount switch
-                    {
-                        1 => (long)(count - rows) * 24 >= 0x8000_0000L,
-                        2 when isAccdbSnapshot => (long)(count - rows) * 48 >= 0x8000_0000L,
-                        2 => count > 1_000_000,
-                        3 when isAccdbSnapshot && rows > 0 && (_options & 256) == 0 => count > 65_536,
-                        _ => count > 5000,
-                    };
-                    if (unprobedOrRow0Large)
-                    {
-                        return CallResult.Fail(Failure.NotModelled(
-                            "NotModelled.GetRowsUnshrunkArray",
-                            $"GetRows({count}) returning {rows} row(s) of {colCount} column(s) on {(IsMdb ? "MDB" : "ACCDB")} type {RecordsetType} exceeds the recorded shrunk-array boundary"));
-                    }
+                    int standIndex = fastStandCol >= 0 ? fastStandCol : 0;
+                    _ = Cursor.Read(standIndex, out _, out _);
+                    fastRowReader = ((IExpressionRow)Cursor).Source(0) as RowReader;
                 }
             }
-            // Row-0 failure (Decimal(38) 3000, externally deleted dynaset row 0, or ACCDB projected-expression failure)
-            // returns the degenerate [0+0, 0+colCount] shape (dim 1 is 0, dim 2 is colCount).
-            int outputRows = unshrunkArray ? count : rows;
-            nint array = rows == 0
-                ? SafeArrays.Create(VarType.Variant, (0, 0), (0, colCount))
-                : SafeArrays.Create(VarType.Variant, (0, colCount), (0, outputRows));
-            try
+            for (int c = 0; c < colCount; c++)
             {
-                NativeVariant* data = rows == 0 || colCount == 0 ? null : (NativeVariant*)SafeArrays.ElementPointer(array, 0, 0);
-                for (int i = 0; i < cells.Count; i++)
+                CallResult cell = useFastForThisRow && fastRowReader is not null
+                    ? DaoFieldValueCodec.ReadSelectBaseColumnFromReader(fastRowReader, fastColumns![c], resultColumns[c], this, fromCollect: false, fromGetRows: true)
+                    : SelectFieldObject.ReadValue(this, c, fromGetRows: true);
+                if (cell.Failure is { } failure)
                 {
-                    data[i] = cells[i]; // dimension 1 (the field) varies fastest; ownership moves to SAFEARRAY
-                    cells[i] = default;
+                    if (failure.Kind == FailureKind.NotModelled)
+                    {
+                        return cell;
+                    }
+                    if (failure.Kind != FailureKind.Dao)
+                    {
+                        return CallResult.Fail(Failure.NotModelled("NotModelled.GetRowsCell", "GetRows of a cell Field.Value refuses: " + failure.Description));
+                    }
+                    if (failure.Number == 3167)
+                    {
+                        if (RecordsetType != 2)
+                        {
+                            return CallResult.Fail(Failure.NotModelled("NotModelled.GetRowsDeletedRow", $"GetRows on a deleted row of a type {RecordsetType} SELECT recordset (only dynaset is recorded)"));
+                        }
+                        if (Database.Workspace.Transactions.Depth > 0)
+                        {
+                            return CallResult.Fail(Failure.NotModelled(
+                                "NotModelled.GetRowsDeletedRowInTransaction",
+                                $"GetRows on a deleted dynaset row inside a transaction (depth {Database.Workspace.Transactions.Depth}; only depth 0 is recorded)"));
+                        }
+                        for (int k = 0; k < colCount; k++)
+                        {
+                            if (resultColumns[k].Origin != ColumnOrigin.BaseColumn)
+                            {
+                                return CallResult.Fail(Failure.NotModelled(
+                                    "NotModelled.GetRowsDeletedRowExpression",
+                                    $"GetRows on a deleted dynaset row with non-base column {resultColumns[k].Name} ({resultColumns[k].Origin}) (only base-column dynaset deleted rows are recorded)"));
+                            }
+                        }
+                        buffer.RollbackTo(rowStart);
+                        if (rows == 0)
+                        {
+                            // q4-getrows-deleted-accdb, q4-getrows-deleted-mdb (rd2): externally deleted row 0 returns
+                            // [0+0, 0+colCount], leaving BOF/EOF False and Errors untouched.
+                            rowFailed = true;
+                        }
+                        else
+                        {
+                            // q4-getrows-deleted-accdb, q4-getrows-deleted-mdb (rd3): a deleted later row is skipped.
+                            skipDeletedRow = true;
+                        }
+                        break;
+                    }
+                    ResultColumn column = resultColumns[c];
+                    bool isDecimal38 = column.Origin == ColumnOrigin.BaseColumn
+                        && column.SourceColumn?.Column is { TypeCode: NativeTypes.Numeric, CalculatedResultType: null, NumericPrecision: 38 }
+                        && failure.Number == 3000;
+                    if (!isDecimal38)
+                    {
+                        if (IsMdb)
+                        {
+                            return CallResult.Fail(Failure.NotModelled("NotModelled.GetRowsMdbCellError", $"GetRows cell DAO error {failure.Number} on an MDB SELECT recordset (not recorded)"));
+                        }
+                        if (column.Origin != ColumnOrigin.Expression)
+                        {
+                            return CallResult.Fail(Failure.NotModelled(
+                                "NotModelled.GetRowsDaoCellError",
+                                $"GetRows cell DAO error {failure.Number} on {column.Origin} column {column.Name} (only ACCDB projected expression errors, Decimal(38) 3000, and dynaset deleted rows are recorded)"));
+                        }
+                    }
+                    buffer.RollbackTo(rowStart);
+                    rowFailed = true;
+                    break;
                 }
-                return CallResult.Of(OwnedVariant.TakeArray(array, VarType.Variant));
+                buffer.Add(DaoFieldValueCodec.TakeCell(cell));
             }
-            catch
+            if (rowFailed)
             {
-                OleAut.SafeArrayDestroy(array);
-                throw;
+                break;
+            }
+            if (!skipDeletedRow)
+            {
+                rows++;
+            }
+            if (!AdvanceOneRowForGetRows(rows, out bool reachedEnd, out Failure? advanceFailure))
+            {
+                return CallResult.Fail(advanceFailure!);
+            }
+            if (reachedEnd)
+            {
+                break;
             }
         }
-        finally
-        {
-            RecordsetObject.ClearCells(cells, 0);
-        }
+        // Row-0 failure (Decimal(38) 3000, externally deleted dynaset row 0, or ACCDB projected-expression failure)
+        // returns the degenerate [0+0, 0+colCount] shape (dim 1 is 0, dim 2 is colCount).
+        // r-q124-getrows-ceiling: rows > 0 returns unshrunk [0+colCount, 0+count] iff unused tail bytes >= 2^31.
+        int outputRows = DaoGetRowsRules.ShouldReturnUnshrunk(colCount, count, rows) ? count : rows;
+        return buffer.CompleteAndTransfer(colCount, rows, outputRows);
     }
 
     private bool IsUnionAllRowFetchFailure(SqlFailure fetch) =>
@@ -7940,21 +7926,91 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         return result;
     }
 
+    internal bool CanRefreshPageTimeout =>
+        !IsMdb
+        && RecordsetType == 2
+        && !HasPendingEdit
+        && !Database.ReadOnly
+        && Database.Workspace.Transactions.Depth == 0
+        && ReferenceEquals(PrimarySession, Database.Session);
+
+    private static bool AllSimpleBaseColumns(IReadOnlyList<ResultColumn> columns)
+    {
+        for (int i = 0; i < columns.Count; i++)
+        {
+            ResultColumn c = columns[i];
+            if (c.Origin != ColumnOrigin.BaseColumn
+                || c.SourceColumn is not { SourceIndex: 0, Column: { CalculatedResultType: null, TypeCode: not NativeTypes.Complex } })
+            {
+                return false;
+            }
+        }
+        return columns.Count > 0;
+    }
+
     /// <summary>
-    /// Materialize newly populated rows of an unordered ACCDB single-table SELECT snapshot into owned value buffers
-    /// as 500-row chunks are fetched (docs/work/qualified.md R-CURSOR-1 CUR-POP;
-    /// evidence/r-q2-cursor-dao/pop-snapshot-select-noorder-big): rows already materialized keep the values captured
-    /// when their chunk populated, while later chunks read committed pages after intervening UPDATEs.
+    /// Retain newly populated rows of an unordered ACCDB single-table SELECT snapshot (docs/work/qualified.md R-CURSOR-1
+    /// CUR-POP; evidence/r-q2-cursor-dao/pop-snapshot-select-noorder-big):
+    /// <list type="bullet">
+    /// <item>For simple base-column single-table snapshots (v1.3.1 Perf-2 / C-7): zero-copy <see cref="ReadView"/>-per-
+    /// <see cref="PageCache.PublishedSerial"/> epoch retention. Extending an epoch at the same serial performs 0 row reads,
+    /// 0 cell decodes, 0 BSTR copies, and 0 per-row arrays; an intervening committed write registers a fresh COW
+    /// <see cref="ReadView"/> for the next chunk while earlier epochs keep their exact pre-write page images.</item>
+    /// <item>For expression/calculated/complex unordered snapshots: falls back to eager cell materialization.</item>
+    /// </list>
     /// </summary>
     private void CaptureNewlyPopulatedSnapshotRows(int currentOrdinal)
     {
-        if (!_isLazyUnorderedSnapshot || _snapshotRows is null)
+        if (!_isLazyUnorderedSnapshot)
         {
             return;
         }
-        int populated = (int)Cursor.RecordCount;
+        if (_isZeroCopyEpochSnapshot && _snapshotEpochs is not null)
+        {
+            int populated = (int)Cursor.RecordCount;
+            if (populated <= _snapshotCapturedCount)
+            {
+                return;
+            }
+            ComDatabaseSession primarySession = PrimarySession;
+            ulong currentSerial = primarySession.Cache.PublishedSerial;
+            if (_snapshotEpochs.Count > 0)
+            {
+                LazySnapshotEpoch last = _snapshotEpochs[^1];
+                if (last.PublishedSerial == currentSerial && last.EndOrdinal == _snapshotCapturedCount)
+                {
+                    last.EndOrdinal = populated;
+                    _snapshotCapturedCount = populated;
+                    return;
+                }
+            }
+            ViewResult registered = primarySession.Cache.RegisterView();
+            if (registered.Succeeded && registered.View is { } view)
+            {
+                _snapshotEpochs.Add(new LazySnapshotEpoch
+                {
+                    StartOrdinal = _snapshotCapturedCount,
+                    EndOrdinal = populated,
+                    PublishedSerial = view.Serial,
+                    ExtentPages = Math.Max(primarySession.PageCount, primarySession.Cache.KnownExtentPages),
+                    View = view,
+                });
+                _snapshotCapturedCount = populated;
+                return;
+            }
+            if (_snapshotEpochs.Count > 0)
+            {
+                return;
+            }
+            _snapshotRows ??= [];
+        }
+        if (_snapshotRows is null)
+        {
+            return;
+        }
+        int fallbackPopulated = (int)Cursor.RecordCount;
         int start = _snapshotRows.Count;
-        if (populated <= start)
+        if (fallbackPopulated <= start)
         {
             return;
         }
@@ -7973,7 +8029,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 return;
             }
         }
-        for (int i = start; i < populated; i++)
+        for (int i = start; i < fallbackPopulated; i++)
         {
             if (i > start && Cursor.MoveNext() != MoveOutcome.Moved)
             {
@@ -8026,6 +8082,132 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         }
     }
 
+    private LazySnapshotEpoch? FindSnapshotEpoch(int rowOrdinal)
+    {
+        List<LazySnapshotEpoch>? epochs = _snapshotEpochs;
+        if (epochs is null || epochs.Count == 0)
+        {
+            return null;
+        }
+        if (epochs.Count == 1)
+        {
+            LazySnapshotEpoch single = epochs[0];
+            return rowOrdinal >= single.StartOrdinal && rowOrdinal < single.EndOrdinal ? single : null;
+        }
+        if (epochs.Count <= 4)
+        {
+            for (int i = 0; i < epochs.Count; i++)
+            {
+                LazySnapshotEpoch e = epochs[i];
+                if (rowOrdinal >= e.StartOrdinal && rowOrdinal < e.EndOrdinal)
+                {
+                    return e;
+                }
+            }
+            return null;
+        }
+        int lo = 0;
+        int hi = epochs.Count - 1;
+        while (lo <= hi)
+        {
+            int mid = lo + ((hi - lo) >> 1);
+            LazySnapshotEpoch e = epochs[mid];
+            if (rowOrdinal < e.StartOrdinal)
+            {
+                hi = mid - 1;
+            }
+            else if (rowOrdinal >= e.EndOrdinal)
+            {
+                lo = mid + 1;
+            }
+            else
+            {
+                return e;
+            }
+        }
+        return null;
+    }
+
+    private RowId? ResolveIsolatedSnapshotRowId()
+    {
+        if (_lastIsolatedSnapshotOrdinal == _selectOrdinal && _lastIsolatedSnapshotRowId is { } cached)
+        {
+            return cached;
+        }
+        _ = Cursor.Read(0, out _, out _);
+        RowId? rid = (((IExpressionRow)Cursor).Source(0) as RowReader)?.Current;
+        if (rid is not null)
+        {
+            _lastIsolatedSnapshotOrdinal = _selectOrdinal;
+            _lastIsolatedSnapshotRowId = rid;
+        }
+        return rid;
+    }
+
+    private bool TryResolveIsolatedSnapshotReaderForCurrentRow(out RowReader? reader)
+    {
+        reader = null;
+        if (!_isZeroCopyEpochSnapshot
+            || _snapshotEpochs is not { Count: > 0 }
+            || IsAtBof
+            || IsAtEof
+            || _selectOrdinal < 0
+            || _selectOrdinal >= _snapshotCapturedCount)
+        {
+            return false;
+        }
+        LazySnapshotEpoch? epoch = FindSnapshotEpoch(_selectOrdinal);
+        if (epoch is null)
+        {
+            return false;
+        }
+        ComDatabaseSession primarySession = PrimarySession;
+        if (epoch.PublishedSerial == primarySession.Cache.PublishedSerial)
+        {
+            return false;
+        }
+        if (ResolveIsolatedSnapshotRowId() is not { } rid)
+        {
+            return false;
+        }
+        epoch.ViewOverlay ??= primarySession.Cache.CreateOverlay(EngineState.NextLocker(), epoch.View);
+        if (epoch.Reader is null)
+        {
+            TableDefinition table = Plan.Sources[0].Table!;
+            epoch.Reader = RowReader.Open(
+                new PageSource(primarySession.Cache, epoch.ViewOverlay),
+                primarySession.Format,
+                table,
+                epoch.ExtentPages,
+                out _);
+            if (epoch.Reader is null)
+            {
+                return false;
+            }
+        }
+        epoch.Reader.Position(rid);
+        reader = epoch.Reader;
+        return true;
+    }
+
+    internal bool TryReadIsolatedLazySnapshotCell(int ordinal, bool fromCollect, bool fromGetRows, out CallResult result)
+    {
+        if (TryResolveIsolatedSnapshotReaderForCurrentRow(out RowReader? reader) && reader is not null)
+        {
+            ResultColumn readColumn = Cursor.Columns[ordinal];
+            result = DaoFieldValueCodec.ReadSelectBaseColumnFromReader(
+                reader,
+                readColumn.SourceColumn!.Column,
+                readColumn,
+                this,
+                fromCollect,
+                fromGetRows);
+            return true;
+        }
+        result = default;
+        return false;
+    }
+
     internal bool TryReadLazySnapshotCell(int ordinal, out NativeVariant value, out SqlFailure? failure)
     {
         if (_isLazyUnorderedSnapshot
@@ -8069,6 +8251,17 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
 
     private void ClearSnapshotRows()
     {
+        if (_snapshotEpochs is { Count: > 0 })
+        {
+            for (int i = _snapshotEpochs.Count - 1; i >= 0; i--)
+            {
+                _snapshotEpochs[i].Dispose();
+            }
+            _snapshotEpochs.Clear();
+        }
+        _snapshotCapturedCount = 0;
+        _lastIsolatedSnapshotOrdinal = -1;
+        _lastIsolatedSnapshotRowId = null;
         if (_snapshotRows is null || _snapshotRows.Count == 0)
         {
             return;
@@ -8283,42 +8476,10 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
 internal static unsafe class SqlResults
 {
     /// <summary>
-    /// A BSTR or 0-based 1D VT_ARRAY|VT_UI1 byte array is copied (the value stays its owner's; r-wire/read-dao,
-    /// read-param, read-sql, r-def-cursor-dao/chunk-binary-roundtrip); a Decimal result cell is adopted, as the cursor
-    /// hands it over; scalars go inline.
+    /// A BSTR or 0-based 1D VT_ARRAY|VT_UI1 byte array is copied; 16-byte <c>VT_DECIMAL</c> and other scalars go
+    /// inline via <see cref="DaoFieldValueCodec.FromSqlVariant"/> (v1.3.1 Perf-4).
     /// </summary>
-    public static CallResult Of(NativeVariant value, string member) => (VarType)value.Vt switch
-    {
-        VarType.Bstr => CallResult.OfOwnedBstr(Bstrs.FromUnits(Bstrs.Chars(value.Pointer).Length, value.Pointer, static (dest, source) => Bstrs.Chars(source).CopyTo(dest))),
-        VarType.Array | VarType.UI1 => CopyByteArray(value.Pointer, member),
-        VarType.Decimal => CallResult.Of(OwnedVariant.Adopt(value)),
-        VarType.Empty or VarType.Null or VarType.Bool or VarType.UI1 or VarType.I2 or VarType.I4 or VarType.I8 or VarType.Currency or VarType.R4 or VarType.R8 or VarType.Date => CallResult.OfScalar((VarType)value.Vt, value.Int64),
-        var other => CallResult.Fail(Failure.NotImplemented($"{member} of a {other} value")),
-    };
-
-    private static CallResult CopyByteArray(nint source, string member)
-    {
-        if (source == 0)
-        {
-            // r-wire/param-select-binary #10 (qnpv.Value), #12[0].1[0].0 (f.Value), #67 (qopv.Value):
-            // a zero-length binary Parameter.Value / SELECT projection carries a null SAFEARRAY (VT_ARRAY|VT_UI1, pointer 0).
-            return CallResult.Of(OwnedVariant.TakeArray(0, VarType.UI1));
-        }
-        (int Lower, int Count)[] shape = SafeArrays.Shape(source);
-        // BUG-CRB-096: admit 0-byte 1-D VT_ARRAY|VT_UI1 (matching Recordset.cs), rejecting only negative counts or non-0 lower bounds.
-        if (shape.Length != 1 || shape[0].Lower != 0 || shape[0].Count < 0)
-        {
-            return CallResult.Fail(Failure.NotModelled("NotModelled.SqlByteArrayShape", $"{member} of a {shape.Length}D VT_ARRAY|VT_UI1 (not recorded)"));
-        }
-        int length = shape[0].Count;
-        nint copy = SafeArrays.Create(VarType.UI1, (0, length));
-        if (length > 0)
-        {
-            new ReadOnlySpan<byte>(SafeArrays.ElementPointer(source, 0), length)
-                .CopyTo(new Span<byte>(SafeArrays.ElementPointer(copy, 0), length));
-        }
-        return CallResult.Of(OwnedVariant.TakeArray(copy, VarType.UI1));
-    }
+    public static CallResult Of(NativeVariant value, string member) => DaoFieldValueCodec.FromSqlVariant(value, member);
 }
 
 /// <summary>
@@ -10060,17 +10221,17 @@ internal sealed unsafe class SelectFieldObject : DaoObject
         {
             return recordset.ReadAppendOnlyField(ordinal, fromCollect);
         }
-        if (!recordset.IsMdb
-            && recordset.RecordsetType == 2
-            && !recordset.HasPendingEdit
-            && !recordset.Database.ReadOnly
-            && recordset.Database.Workspace.Transactions.Depth == 0
-            && ReferenceEquals(recordset.PrimarySession, recordset.Database.Session))
+        if (!fromGetRows && recordset.CanRefreshPageTimeout)
         {
             // evidence/r-lock-3-4-txn/read-refresh-elapsed (98d338940d.a1 call 34):
-            // on ACCDB, dynaset Field.Value / Collect refreshes externally committed disk pages once dbPageTimeout (5000 ms)
+            // on ACCDB, dynaset Field.Value / Collect refreshes externally committed disk pages once dbPageTimeout
             // elapses even without Move(0) or DBEngine.Idle(8), while Snapshot keeps its materialized view.
+            // GetRows hoists this check once per call (v1.3.1 Perf-1).
             recordset.Database.RefreshIfPageTimeoutExpired();
+        }
+        if (recordset.TryReadIsolatedLazySnapshotCell(ordinal, fromCollect, fromGetRows, out CallResult isolatedResult))
+        {
+            return isolatedResult;
         }
         NativeVariant value;
         SqlFailure? failure;

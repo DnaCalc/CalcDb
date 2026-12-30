@@ -516,10 +516,15 @@ public sealed unsafe class DaoSelectBinaryChunkGetRowsTests : IDisposable
             AssertDaoError(Method(mdbRs, "GetRows", 1), 3420, "DAO.Recordset", publishesErrorInfo: false);
         }
 
-        // Unrecorded neighbour: > 4 columns admits up to 65,536 (r-q105 745e81e868.a1) and refuses above that by name.
+        // r-q124-getrows-ceiling: > 4 columns enforces exact x64 3035 threshold (N_max(5)+1 = 35_791_395) and returns
+        // shrunk arrays across middle-band counts like 65,537.
         SelectRecordsetObject fiveCols = Recover<SelectRecordsetObject>(Ok(Method(db, "OpenRecordset",
             "SELECT ID, FByte, FInt, FLong, FDouble FROM W WHERE ID BETWEEN 300 AND 305 ORDER BY ID", 2)));
-        AssertNotModelled(Method(fiveCols, "GetRows", 65_537), "NotModelled.GetRowsCountCeiling");
+        AssertDaoError(Method(fiveCols, "GetRows", 35_791_395), 3035, "DAO.Recordset", publishesErrorInfo: false);
+        using (OwnedVariant fiveGrid = TakeArray(Ok(Method(fiveCols, "GetRows", 65_537))))
+        {
+            Assert.Equal([(0, 5), (0, 6)], SafeArrays.Shape(fiveGrid.Pointer->Pointer));
+        }
         Ok(Method(fiveCols, "Close"));
 
         // r-wire/getrows-long-values & getrows-by-type: Memo, Binary (FBin) and OLE (FOle) cells in one GetRows array.
@@ -895,9 +900,13 @@ public sealed unsafe class DaoSelectBinaryChunkGetRowsTests : IDisposable
                     Assert.Equal([(0, 2), (0, 89_478_485)], SafeArrays.Shape(unshrunkMax.Pointer->Pointer));
                 }
                 Ok(Method(rs2, "Close"));
+                // r-q124-getrows-ceiling: middle-band 1_000_001 returns shrunk [0+2, 0+4] across all cursors & formats.
                 rs2 = Recover<SelectRecordsetObject>(Ok(Method(db, "OpenRecordset",
                     "SELECT ID, FLong FROM T ORDER BY ID", rsType)));
-                AssertNotModelled(Method(rs2, "GetRows", 1_000_001), "NotModelled.GetRowsUnshrunkArray");
+                using (OwnedVariant okMillionPlusOne = TakeArray(Ok(Method(rs2, "GetRows", 1_000_001))))
+                {
+                    Assert.Equal([(0, 2), (0, 4)], SafeArrays.Shape(okMillionPlusOne.Pointer->Pointer));
+                }
                 Ok(Method(rs2, "Close"));
                 rs2 = Recover<SelectRecordsetObject>(Ok(Method(db, "OpenRecordset",
                     "SELECT ID, FLong FROM T ORDER BY ID", rsType)));
@@ -907,11 +916,11 @@ public sealed unsafe class DaoSelectBinaryChunkGetRowsTests : IDisposable
             Ok(Method(rs2, "Close"));
         }
 
-        // 1, 3, 4-column x64 3035 thresholds are only recorded on ACCDB snapshot (q4-getrows-ceiling-cols-accdb);
-        // other formats/cursors refuse large counts with NotModelled.GetRowsCountCeiling.
+        // r-q124-getrows-ceiling: exact x64 3035 threshold and SafeArrayRedim unshrunk-array cliff apply uniformly
+        // across 1..N columns, cursors 2/4/8, and both ACCDB & Jet 4 MDB.
         if (ext == ".accdb")
         {
-            (string Sql, int Cols, int SafeMax, int? RefuseAt, int UnshrunkAt, int Threshold3035)[] colBounds =
+            (string Sql, int Cols, int SafeMax, int? MidBandShrunk, int UnshrunkAt, int Threshold3035)[] colBounds =
             [
                 ("SELECT ID FROM T ORDER BY ID", 1, 89_478_489, null, 89_478_490, 178_956_971),
                 ("SELECT ID, FLong, FDouble FROM T ORDER BY ID", 3, 65_536, 65_537, 59_652_323, 59_652_324),
@@ -923,9 +932,12 @@ public sealed unsafe class DaoSelectBinaryChunkGetRowsTests : IDisposable
                 AssertDaoError(Method(rs, "GetRows", b.Threshold3035), 3035, "DAO.Recordset", publishesErrorInfo: false);
                 Assert.False(BoolValue(Ok(Get(rs, "EOF"))));
                 Assert.Equal(1, Int32Value(Ok(Get(rs, "Collect", "ID"))));
-                if (b.RefuseAt is int refuseAt)
+                if (b.MidBandShrunk is int midBand)
                 {
-                    AssertNotModelled(Method(rs, "GetRows", refuseAt), "NotModelled.GetRowsUnshrunkArray");
+                    using (OwnedVariant midGrid = TakeArray(Ok(Method(rs, "GetRows", midBand))))
+                    {
+                        Assert.Equal([(0, b.Cols), (0, 4)], SafeArrays.Shape(midGrid.Pointer->Pointer));
+                    }
                     Ok(Method(rs, "MoveFirst"));
                 }
                 // q4-getrows-ceiling-cols-accdb calls 7, 25, 31: at >= 2^31 tail bytes, returns unshrunk [0+Cols, 0+UnshrunkAt].
@@ -941,18 +953,20 @@ public sealed unsafe class DaoSelectBinaryChunkGetRowsTests : IDisposable
                 Ok(Method(rs, "Close"));
             }
 
-            // Unrecorded 1-col dynaset large count refuses by name.
+            // r-q124-getrows-ceiling: 1-col ACCDB dynaset enforces exact x64 3035 threshold (178_956_971).
             SelectRecordsetObject dyn1 = Recover<SelectRecordsetObject>(Ok(Method(db, "OpenRecordset",
                 "SELECT ID FROM T ORDER BY ID", 2)));
-            AssertNotModelled(Method(dyn1, "GetRows", 178_956_971), "NotModelled.GetRowsCountCeiling");
+            AssertDaoError(Method(dyn1, "GetRows", 178_956_971), 3035, "DAO.Recordset", publishesErrorInfo: false);
+            Assert.False(BoolValue(Ok(Get(dyn1, "EOF"))));
             Ok(Method(dyn1, "Close"));
         }
         else
         {
-            // Unrecorded MDB 1-col snapshot large count refuses by name.
+            // r-q124-getrows-ceiling: 1-col MDB snapshot enforces exact x64 3035 threshold (178_956_971).
             SelectRecordsetObject mdb1 = Recover<SelectRecordsetObject>(Ok(Method(db, "OpenRecordset",
                 "SELECT ID FROM T ORDER BY ID", 4)));
-            AssertNotModelled(Method(mdb1, "GetRows", 178_956_971), "NotModelled.GetRowsCountCeiling");
+            AssertDaoError(Method(mdb1, "GetRows", 178_956_971), 3035, "DAO.Recordset", publishesErrorInfo: false);
+            Assert.False(BoolValue(Ok(Get(mdb1, "EOF"))));
             Ok(Method(mdb1, "Close"));
         }
 
@@ -1087,11 +1101,11 @@ public sealed unsafe class DaoSelectBinaryChunkGetRowsTests : IDisposable
         AssertDaoError(Method(simpleRs, "GetRows", -1), 3001, "DAO.Recordset", publishesErrorInfo: false);
         Ok(Method(simpleRs, "Close"));
 
-        // QEmpty (6 columns): 3021 empty on small count; >4-col large ceiling remains refused by name.
+        // QEmpty (6 columns): 3021 empty on count <= N_max(6); count > N_max(6) fails 3035 before 3021 (r-q124-getrows-ceiling).
         QueryDefObject qdEmpty = Object<QueryDefObject>(qdefs, "Item", "QEmpty");
         SelectRecordsetObject emptyRs = Recover<SelectRecordsetObject>(Ok(Method(qdEmpty, "OpenRecordset", 4)));
         AssertDaoError(Method(emptyRs, "GetRows", 2), 3021, "DAO.Recordset", publishesErrorInfo: false);
-        AssertNotModelled(Method(emptyRs, "GetRows", 89_478_486), "NotModelled.GetRowsCountCeiling");
+        AssertDaoError(Method(emptyRs, "GetRows", 89_478_486), 3035, "DAO.Recordset", publishesErrorInfo: false);
         Ok(Method(emptyRs, "Close"));
     }
 

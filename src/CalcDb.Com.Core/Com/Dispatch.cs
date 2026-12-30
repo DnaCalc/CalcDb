@@ -61,7 +61,7 @@ public readonly record struct CallResult(OwnedVariant? Value, Failure? Failure)
         }
     }
 
-    /// <summary>A scalar result; <paramref name="value"/> must own no resource.</summary>
+    /// <summary>A scalar result; <paramref name="payload"/> must own no resource.</summary>
     public static CallResult OfScalar(VarType type, long payload)
     {
         NativeVariant v = default;
@@ -69,6 +69,13 @@ public readonly record struct CallResult(OwnedVariant? Value, Failure? Failure)
         v.Int64 = payload;
         return new CallResult(null, null) { Scalar = v, HasScalar = true };
     }
+
+    /// <summary>
+    /// An inline scalar <see cref="NativeVariant"/> that owns no unmanaged resource (such as 16-byte <c>VT_DECIMAL</c>),
+    /// copied verbatim into the caller's VARIANT slot without allocating an <see cref="OwnedVariant"/> (v1.3.1 Perf-4).
+    /// </summary>
+    public static CallResult OfInlineScalar(NativeVariant value) =>
+        new(null, null) { Scalar = value, HasScalar = true, OwnsScalar = false };
 
     public static CallResult Fail(Failure failure) => new(null, failure);
 
