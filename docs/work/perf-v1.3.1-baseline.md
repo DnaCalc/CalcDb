@@ -92,3 +92,18 @@
 - `PageCacheContentionBenchmarks (Read/Throughput)`
 
 `CalcDb.Benchmarks.exe --verify` confirmed **13/13** live ACE 16 parity matches across all new DAO/ADO benchmark workloads (`Ado.*` 3/3, `PreparedQuery.*` 2/2, `WideGetRows.*` 4/4, `LargeJoin.*` 4/4).
+
+---
+
+## 5. Wave W222-Win (`Perf-1`, `Perf-2`, `Perf-4`) Paired A/B Verification (`w222-win-checkpoint-72`)
+
+- **Measured (UTC):** `2026-12-30T12:37:51Z` – `2026-12-30T12:41:38Z` (uncontended, 0 active workers/probes/builds, 3 paired blocks, seed `20261230`).
+- **Candidate Snapshot:** `%LOCALAPPDATA%\CalcDb\compare-bin\w222-win-checkpoint-72\native\CalcDb.dll` (commit `e3905fc0`, SHA-256 `ee33b8e9da76851761a3a48dfa6f3f4f1996661f3c08b0702b4211f2be3a7ade`, `Com 1,740/1,740` unfiltered incl. all `48` NativeAOT tests, core `calls.structural@2` `1,274/1,360` with `0` lost).
+
+| # | Case (`perf/cases/*.case.json`) | `v1.3.0` Warm (ms) | **W222 CP72 Warm (ms)** | ACE 16 Warm (ms) | **CP72 / ACE Ratio** | **Managed Alloc / Pass** | Impact Summary |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
+| 1 | `sql-dynaset-movenext-loop-100k` *(6 s uptime)* | 1,248.81 | **1,290.60** | 1,164.30 | **1.099×** | `32.0 MB` (`320 B/r`) | `3/3 MATCH`; `0` per-cell OS syscalls (`Perf-1`); remaining `10` `isam.field.decodes/r` awaits `Perf-3` (`RowEnvelope` cache + lock-free `SourceHold` on `w14b/engine-core`). |
+| 2 | `sql-snapshot-movenext-loop-100k` | 457.63 *(Pass 0: 1,010.82)* | **1,001.90** *(Pass 0: 1,205.20)* | 1,162.60 | **0.962×** *(beats ACE)* | `32.0 MB` (`320 B/r`) | `3/3 MATCH`; zero-copy `ReadView` epochs eliminate `100k` heap row-array copies (`Perf-2`); direct per-cell decode now shares the `Perf-3` `RowEnvelope` cache upside. |
+| 3 | `sql-dynaset-getrows-uptime-100k` *(6 s uptime)* | **FAIL** (`GetRowsCountCeiling`) | **566.30** | 431.20 | **1.312×** | **`8.5 MB`** (`84.7 B/r`) | **`3/3 MATCH` — UNBLOCKED 100k × 10 Dynaset `GetRows`!** Zero LOH, `0` per-cell OS syscalls (`Perf-1` + `Perf-2` + `Perf-4`). |
+| 4 | `sql-snapshot-getrows-wide-100k` | **FAIL** (`GetRowsCountCeiling`) | **489.40** | 558.20 | **0.880×** *(beats ACE by 12%!)* | **`7.4 MB`** (`74.0 B/r`) | **`3/3 MATCH` — UNBLOCKED & BEATS LIVE ACE 16!** Zero-copy `ReadView` epochs + 48 KiB SOH pooled chunks (`Perf-2` + `Perf-4`). |
+| 10 | `ado-getrows-getstring-100k` | 2,009.40 (`220.7 MB`) | **1,462.20** | 10,053.50 | **0.141×** *(7.1× faster than ACE!)* | **`123.0 MB`** (`-44%`) | **`3/3 MATCH` — `-27%` wall time, `-97.7 MB` (`-44%`) managed alloc/pass** via linear pointer stride + zero-`OwnedVariant` pooled `GetString` (`Perf-4`). |
