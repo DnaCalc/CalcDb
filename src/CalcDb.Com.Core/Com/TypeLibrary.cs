@@ -118,25 +118,25 @@ public static unsafe partial class TypeLibrary
             "DAO" => (
                 "CalcDbDAO",
                 OwnDaoLibId,
-                "CalcDb 1.3 DAO Object Library",
+                "CalcDb 1.4 DAO Object Library",
                 OwnDaoCoclassClsids,
                 new (string Type, string HelpString)[]
                 {
-                    ("DBEngine", "CalcDb 1.3 DAO Database Engine"),
-                    ("PrivDBEngine", "CalcDb 1.3 DAO Private Database Engine"),
+                    ("DBEngine", "CalcDb 1.4 DAO Database Engine"),
+                    ("PrivDBEngine", "CalcDb 1.4 DAO Private Database Engine"),
                 }),
             "ADODB" => (
                 "CalcDbADODB",
                 OwnAdodbLibId,
-                "CalcDb 1.3 ActiveX Data Objects Library",
+                "CalcDb 1.4 ActiveX Data Objects Library",
                 OwnAdodbCoclassClsids,
                 new (string Type, string HelpString)[]
                 {
-                    ("Connection", "CalcDb 1.3 ADO Connection"),
-                    ("Recordset", "CalcDb 1.3 ADO Recordset"),
-                    ("Command", "CalcDb 1.3 ADO Command"),
-                    ("Stream", "CalcDb 1.3 ADO Stream"),
-                    ("Record", "CalcDb 1.3 ADO Record"),
+                    ("Connection", "CalcDb 1.4 ADO Connection"),
+                    ("Recordset", "CalcDb 1.4 ADO Recordset"),
+                    ("Command", "CalcDb 1.4 ADO Command"),
+                    ("Stream", "CalcDb 1.4 ADO Stream"),
+                    ("Record", "CalcDb 1.4 ADO Record"),
                 }),
             _ => throw new ArgumentException($"Library '{compat.Name}' does not have an own standalone identity.", nameof(compat)),
         };
