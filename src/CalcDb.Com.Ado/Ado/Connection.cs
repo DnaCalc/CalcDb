@@ -673,6 +673,19 @@ internal sealed class AdoOpenSession : ISqlSessionHost
     /// <summary>Default ACE OLE DB <c>Jet OLEDB:Page Timeout</c> refresh window in milliseconds (5000 ms).</summary>
     internal const int DefaultPageTimeoutMs = 5000;
 
+    private int _configuredPageTimeoutMs;
+
+    /// <summary>
+    /// Effective <c>Jet OLEDB:Page Timeout</c> refresh window in milliseconds for this open connection
+    /// (Perf-1, v1.3.1-master-plan.md §4.2): honors a positive configured value and translates <c>&lt;= 0</c> /
+    /// unset (matching ACE's initial open-session readback value <c>0</c>,
+    /// <c>evidence/r-oledb-odbc/prop-connection-inventory</c>) to <see cref="DefaultPageTimeoutMs"/> (5000 ms).
+    /// </summary>
+    internal int EffectivePageTimeoutMs => _configuredPageTimeoutMs > 0 ? _configuredPageTimeoutMs : DefaultPageTimeoutMs;
+
+    internal void SetConfiguredPageTimeoutMs(int pageTimeoutMs) =>
+        _configuredPageTimeoutMs = pageTimeoutMs > 0 ? pageTimeoutMs : 0;
+
     /// <summary>
     /// Refresh clean cached pages modified on disk by another in-process session and reload the catalog snapshot
     /// (used for Jet 4 MDB cross-session DDL without explicit cache-refresh; <c>r-q62-ready-gate/cross-session-refresh-cache-idle8-accdb</c> calls 120-131).
@@ -711,7 +724,7 @@ internal sealed class AdoOpenSession : ISqlSessionHost
     /// skipped inside an explicit transaction (<c>Transactions.Depth &gt; 0</c>) and on exclusive sessions.
     /// </summary>
     public string? RefreshIfPageTimeoutExpired() =>
-        Transactions.Depth == 0 && _shared.Core.IsPageTimeoutExpired(DefaultPageTimeoutMs)
+        Transactions.Depth == 0 && _shared.Core.IsPageTimeoutExpired(EffectivePageTimeoutMs)
             ? RefreshFromDisk()
             : null;
 
@@ -1321,6 +1334,9 @@ internal sealed unsafe class ConnectionObject : AdoObject
     private int _ddlGeneration;
 
     public AdoOpenSession? OpenSession => _session;
+
+    /// <summary>Effective depth-0 <c>Jet OLEDB:Page Timeout</c> in milliseconds (Perf-1, v1.3.1-master-plan.md §4.2).</summary>
+    internal int EffectivePageTimeoutMs => _session?.EffectivePageTimeoutMs ?? AdoOpenSession.DefaultPageTimeoutMs;
 
     internal int DdlGeneration => _ddlGeneration;
 
