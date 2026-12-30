@@ -107,3 +107,32 @@
 | 3 | `sql-dynaset-getrows-uptime-100k` *(6 s uptime)* | **FAIL** (`GetRowsCountCeiling`) | **566.30** | 431.20 | **1.312×** | **`8.5 MB`** (`84.7 B/r`) | **`3/3 MATCH` — UNBLOCKED 100k × 10 Dynaset `GetRows`!** Zero LOH, `0` per-cell OS syscalls (`Perf-1` + `Perf-2` + `Perf-4`). |
 | 4 | `sql-snapshot-getrows-wide-100k` | **FAIL** (`GetRowsCountCeiling`) | **489.40** | 558.20 | **0.880×** *(beats ACE by 12%!)* | **`7.4 MB`** (`74.0 B/r`) | **`3/3 MATCH` — UNBLOCKED & BEATS LIVE ACE 16!** Zero-copy `ReadView` epochs + 48 KiB SOH pooled chunks (`Perf-2` + `Perf-4`). |
 | 10 | `ado-getrows-getstring-100k` | 2,009.40 (`220.7 MB`) | **1,462.20** | 10,053.50 | **0.141×** *(7.1× faster than ACE!)* | **`123.0 MB`** (`-44%`) | **`3/3 MATCH` — `-27%` wall time, `-97.7 MB` (`-44%`) managed alloc/pass** via linear pointer stride + zero-`OwnedVariant` pooled `GetString` (`Perf-4`). |
+
+---
+
+## 6. Wave W224 (`w14b/engine-core` + `Perf-6`/`Perf-7`/`ReadBatch`) Full 10-Case Paired A/B Report (`w224-cp73-v140-rc`)
+
+- **Measured (UTC):** `2026-12-30T20:30:47Z` – `2026-12-30T20:36:09Z` (100% uncontended, 0 active workers/probes/builds, 3 paired blocks, seed `20261230`).
+- **Candidate Snapshot:** `%LOCALAPPDATA%\CalcDb\compare-bin\w224-cp73-v140-rc\native\CalcDb.dll` (commit `872a73d2`, SHA-256 `88b13efdb155ad41e3ab1e9778428dc571f667e2f046fe46d826efce89260ae0`, `10/10` unfiltered Windows suites **`9,631/9,631`** incl. `Com 1,759/1,759` with all `48` NativeAOT tests, `0` `TEMPORARY_W14B_SHIM` / `BoundExpression` remaining in `src/`).
+- **Parity & Companion Verification:** **10/10 `CalcDb.Perf` cases `3/3 MATCH`** (`0` failures, `0` refusals), **`51/51` `CalcDb.Benchmarks --verify`** live ACE 16 matches, core `calls.structural@2` **`1,276/1,360` (`+2` gained, `0` lost)**, wide `calls.structural@2` **`4,150/4,680` (`+6` gained, `0` incomplete, `0` missing)**, live HKCU STA smoke test passed (`880×447k` derived-join `96 ms` cold / **`14 ms` warm**).
+
+### 6.1 Warm Pass Comparison (`v1.3.0` vs. CP73 `v1.4.0-rc` vs. Live ACE 16)
+
+| # | Case (`perf/cases/*.case.json`) | `v1.3.0` Warm (ms) | **CP73 Warm (ms)** | ACE 16 Warm (ms) | **CP73 / ACE** | **CP73 Alloc / Pass** | Status & Notes |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
+| 1 | `sql-dynaset-movenext-loop-100k` *(6 s uptime)* | 1,248.8 (`1.104×`) | **1,050.0** *(P0: 1,383.0)* | 1,085.6 | **0.886×** *(beats ACE)* | `32.0 MB` (`320 B/r`) | `3/3 MATCH`; flipped from `1.104×` slower to **`0.886×` faster than ACE 16** (`-16%` vs `v1.3.0`). |
+| 2 | `sql-snapshot-movenext-loop-100k` | 457.6 (`0.488×`) | **1,949.8** *(P0: 2,185.9)* | 1,317.9 | **1.467×** *(regressed)* | `32.0 MB` (`320 B/r`) | `3/3 MATCH`; **regression vs CP72 (`1,001.9 ms`) and CP73 Dynaset (`1,050.0 ms`)** — follow-up hotspot (`w225-perf-polish`). |
+| 3 | `sql-dynaset-getrows-uptime-100k` *(6 s uptime)* | **FAIL** (`GetRowsCountCeiling`) | **495.3** *(P0: 571.3)* | 322.1 | **1.525×** | `8.5 MB` (`84.9 B/r`) | `3/3 MATCH`; unblocked from `v1.3.0` FAIL and `-13%` vs CP72 (`566.3 ms`); `11` field decodes/row vs 10 cols. |
+| 4 | `sql-snapshot-getrows-wide-100k` | **FAIL** (`GetRowsCountCeiling`) | **514.1** *(P0: 644.9)* | 565.4 | **0.937×** *(beats ACE)* | `7.4 MB` (`74.1 B/r`) | `3/3 MATCH`; unblocked from `v1.3.0` FAIL and beats ACE 16 with `7.4 MB` alloc (`Perf-2` + `Perf-4`). |
+| 5 | `sql-derived-join-pk-880x447k` | 525.0 (`12.455×`) | **22.2** *(P0: 67.3)* | 31.3 | **0.768×** *(beats ACE)* | `6.5 MB` (`-88%`) | **`3/3 MATCH` — 23.6× faster than `v1.3.0`!** Live derived `INLJ` (`457,944 -> 10,559` row binds, `-97.7%`). |
+| 6 | `sql-star-join-4way-200k` | 1,306.5 (`13.951×`) | **854.9** *(P0: 936.7)* | 92.1 | **9.873×** *(worst case)* | `79.3 MB` (`-41%`) | `3/3 MATCH`; `-35%` vs `v1.3.0` (`1,201k -> 801k` row binds), **root cause identified:** `PhysicalPlanBuilder.cs:680-706` drops multi-slot pushed `Filter` nodes when `ClassifySingleSlotWhere == -1`. |
+| 7 | `sql-top50-ordered-500k` | 1,583.7 (`1.055×`) | **456.6** *(P0: 510.5)* | 1,115.3 | **0.419×** *(2.4× faster)* | `25.4 MB` (`-79%`) | **`3/3 MATCH` — 3.47× faster than `v1.3.0`!** Live `TopNHeapOp` (`123.5 -> 25.4 MB` alloc). |
+| 8 | `sql-groupby-highcard-500k` | 850.2 (`0.541×`) | **1,380.1** *(P0: 1,248.4)* | 1,438.9 | **0.984×** *(slower vs v1.3.0)* | `85.1 MB` | `3/3 MATCH`; still beats ACE 16 slightly, but `+62%` slower than `v1.3.0` (`HashAggregateOp` / `RowEnvelope` per-row overhead). |
+| 9 | `qdf-param-loop-1000` | 531.2 (`0.604×`) | **385.8** *(P0: 420.1)* | 790.4 | **0.533×** *(1.9× faster)* | `205.7 MB` (`-12%`) | `3/3 MATCH`; `-27%` wall time vs `v1.3.0`, but `120` row binds/iter & `205.7 KB/iter` alloc remain to trim (`w225-perf-polish`). |
+| 10 | `ado-getrows-getstring-100k` | 2,009.4 (`0.210×`) | **1,996.7** *(P0: 1,546.0)* | 9,580.7 | **0.199×** *(5–6.3× faster)* | `123.0 MB` (`-44%`) | `3/3 MATCH`; `5–6.3×` faster than ACE 16, `-44%` managed alloc (`220.7 -> 123.0 MB`). |
+
+### 6.2 Four Diagnosed Follow-Up Hotspots (`w225-perf-polish`)
+1. **`sql-star-join-4way-200k` (`854.9 ms`, `9.873×`):** `PhysicalPlanBuilder.BuildJoinTreeNode` (`src/CalcDb.Sql/Execution/PhysicalPlanBuilder.cs:680-706`) discards pushed `PhysicalOperatorKind.Filter` nodes whenever `WHERE` spans `> 1` table (`ClassifySingleSlotWhere == -1`), forcing all `50 × 500 × 20` dimension rows through `FactSales` (`801,373` row binds) before post-join `WhereRow`. Attaching per-slot pushed predicates to `PhysicalPlanNode` / `SlotFilterOp` should cut row binds `~40×` (`801k -> ~20k`).
+2. **`sql-snapshot-movenext-loop-100k` (`1,949.8 ms`, `1.467×`):** Almost `2×` slower than CP72 (`1,001.9 ms`) and CP73 Dynaset (`1,050.0 ms`) at identical `1` row bind / `10` field decodes — isolate the lazy-snapshot `MoveNext` regression introduced in `W224A`/`W224B`.
+3. **`sql-groupby-highcard-500k` (`1,380.1 ms` vs `v1.3.0` `850.2 ms`):** Profile `HashAggregateOp` / `RowEnvelope` per-row loop over 500k input rows / 50k groups to recover `v1.3.0`'s `0.54×` speed.
+4. **`qdf-param-loop-1000` (`205.7 MB`, `120` row binds/iter):** Audit why `Q_ByCategory` binds `120` rows/iter (vs 20 matching rows) and allocates `205.7 KB/iter` on warm `PreparedPlanCache` hits.
