@@ -211,6 +211,9 @@ internal sealed class WritableSqlFixture : ISqlSchemaDatabase, IPublicationTarge
         return table;
     }
 
+    /// <summary>Evicts the cached <see cref="TableDefinition"/> for <paramref name="name"/> so updated DML row counts are re-read from TDEF without bumping <see cref="SchemaGeneration"/>.</summary>
+    public void RefreshTableMetadata(string name) => _tables.Remove(DdlBinder.NameKey(name));
+
     public bool IsQuery(string name) =>
         _catalog.TablesContainer is int container && _catalog.Entries.Any(e => e.ParentId == container && e.Type == 5 && NamesEqual(e.Name, name));
 

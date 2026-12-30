@@ -398,19 +398,20 @@ public sealed class W14PlanCacheAndKPlanTests
             Assert.All(dynDiag.OperatorGraph, n => Assert.False(dynDiag.ExecutedIndexSeek(n.OperatorId)));
         }
 
-        // 6. Gate 4 B-2 & M-6 (unconditional): when planner plans CoveringIndexScan (OrderId-only ORDER BY OrderId)
-        //    but SelectCursor reads base rows via RowReader, it honestly records QualifiedPhysicalSegmentReplaced.
+        // 6. Wave R5 live CoveringIndexScanOp: SELECT OrderId FROM Orders ORDER BY OrderId executes directly through
+        //    CoveringIndexScanOp with zero base-table RowReader opens and zero QualifiedPhysicalSegmentReplaced events!
         using BoundSelect? coveringPlan = BoundSelect.Prepare("SELECT OrderId FROM Orders ORDER BY OrderId", db, out SqlFailure? bfCov);
         Assert.Null(bfCov);
         using (SelectCursor? covCursor = SelectCursor.Open(coveringPlan!, db, ResultKind.Snapshot, null, out SqlFailure? covFail))
         {
             Assert.Null(covFail);
-            InstalledPlanDiagnostic covDiag = covCursor!.CaptureInstalledPlanDiagnostic();
+            Assert.True(covCursor!.ExecutedCoveringIndexScan);
+            InstalledPlanDiagnostic covDiag = covCursor.CaptureInstalledPlanDiagnostic();
             Assert.True(covDiag.HasExecuted);
             PhysicalPlanNode? covNode = covCursor.InstalledPhysicalPlan!.EnumerateNodes()
                 .FirstOrDefault(static n => n.Kind == PhysicalOperatorKind.CoveringIndexScan);
             Assert.NotNull(covNode);
-            Assert.Contains(covDiag.ContinuationEvents,
+            Assert.DoesNotContain(covDiag.ContinuationEvents,
                 e => e.OperatorId == covNode!.OperatorId
                      && e.Kind == PlanContinuationEventKind.QualifiedPhysicalSegmentReplaced);
         }

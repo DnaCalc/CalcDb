@@ -30,6 +30,7 @@ public enum PhysicalOperatorKind : byte
     Values = 17,
     DerivedScope = 18,
     SubqueryApply = 19,
+    ComplexUnnest = 20,
 }
 
 /// <summary>Kind of index-only extrema resolved without reading base data pages (II-11 §33, W-14 Phase 2).</summary>
@@ -79,7 +80,10 @@ public sealed record SargableBoundSpec(
     int ParameterIndex = -1,
     string? ParameterName = null,
     int ParameterDaoType = 0,
-    BoundExpression? PureExpression = null)
+    BoundExpression? PureExpression = null,
+    ExpressionProgram? CompiledExpression = null,
+    ConstantEntry? LiteralConstant = null,
+    int BetweenGroupId = 0)
 {
     public bool IsLiteral => Kind == SargableBoundKind.Literal;
     public bool IsParameter => Kind == SargableBoundKind.ParameterSlot;
@@ -89,13 +93,15 @@ public sealed record SargableBoundSpec(
         SargableBoundOperator op,
         int columnPhysicalNumber,
         SyntaxNode syntax,
-        string? expressionText = null) =>
+        string? expressionText = null,
+        ConstantEntry? literalConstant = null) =>
         new(
             SargableBoundKind.Literal,
             op,
             columnPhysicalNumber,
             expressionText ?? LogicalPlanBuilder.FormatSyntaxBrief(syntax),
-            ValueSyntax: syntax);
+            ValueSyntax: syntax,
+            LiteralConstant: literalConstant);
 
     public static SargableBoundSpec ParameterSlot(
         SargableBoundOperator op,
@@ -119,14 +125,16 @@ public sealed record SargableBoundSpec(
         int columnPhysicalNumber,
         SyntaxNode syntax,
         BoundExpression? boundExpression = null,
-        string? expressionText = null) =>
+        string? expressionText = null,
+        ExpressionProgram? compiledExpression = null) =>
         new(
             SargableBoundKind.PureExpression,
             op,
             columnPhysicalNumber,
             expressionText ?? LogicalPlanBuilder.FormatSyntaxBrief(syntax),
             ValueSyntax: syntax,
-            PureExpression: boundExpression);
+            PureExpression: boundExpression,
+            CompiledExpression: compiledExpression ?? boundExpression?.Program);
 
     public string FormatCompact() => Kind switch
     {
@@ -162,7 +170,11 @@ public sealed record PhysicalPlanNode(
     int TopCount = 0,
     bool TopPercent = false,
     bool TopWithTies = false,
-    ImmutableArray<SargableBoundSpec> SeekBounds = default)
+    ImmutableArray<SargableBoundSpec> SeekBounds = default,
+    TupleSchema? OutputSchema = null,
+    ExpressionProgram? PredicateProgram = null,
+    ImmutableArray<ExpressionProgram> ProjectionPrograms = default,
+    ImmutableArray<ComplexValueExpansion> ComplexExpansions = default)
 {
     public string FormatPlan()
     {
@@ -229,6 +241,7 @@ public sealed record PhysicalPlanNode(
         PhysicalOperatorKind.SetOp => PlanOperatorKind.Union,
         PhysicalOperatorKind.Crosstab => PlanOperatorKind.Crosstab,
         PhysicalOperatorKind.SubqueryApply => PlanOperatorKind.Subquery,
+        PhysicalOperatorKind.ComplexUnnest => PlanOperatorKind.Project,
         _ => PlanOperatorKind.TableScan,
     };
 
@@ -296,11 +309,51 @@ public sealed class PhysicalPlan
 
     public double TotalEstimatedCost => Root.Cost.TotalNetCost;
 
+    internal static bool IsHostBoundProgram(ExpressionProgram? program) =>
+        program is not null && (program.BoundHostFunctions.Count > 0 || program.HostContext is not null);
+
+    /// <summary>
+    /// Returns true if any node in this plan holds a host-bound <see cref="ExpressionProgram"/>
+    /// (<see cref="ExpressionProgram.BoundHostFunctions"/> non-empty or <see cref="ExpressionProgram.HostContext"/>
+    /// non-null) that pins host/VBA invoker leases and MUST NOT be cached across executions (Gate 4 B-2).
+    /// </summary>
+    public bool HasHostBoundPrograms()
+    {
+        foreach (PhysicalPlanNode node in EnumerateNodes())
+        {
+            if (IsHostBoundProgram(node.PredicateProgram))
+            {
+                return true;
+            }
+            if (!node.ProjectionPrograms.IsDefaultOrEmpty)
+            {
+                for (int i = 0; i < node.ProjectionPrograms.Length; i++)
+                {
+                    if (IsHostBoundProgram(node.ProjectionPrograms[i]))
+                    {
+                        return true;
+                    }
+                }
+            }
+            if (!node.SeekBounds.IsDefaultOrEmpty)
+            {
+                for (int i = 0; i < node.SeekBounds.Length; i++)
+                {
+                    if (IsHostBoundProgram(node.SeekBounds[i].CompiledExpression))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
     /// <summary>
     /// Returns a cache-safe immutable copy detached from the transient <see cref="OptimizedLogicalPlan"/> /
     /// <see cref="BoundSelect"/> graph and stripping any transient <see cref="SargableBoundSpec.ValueSyntax"/> /
-    /// <see cref="SargableBoundSpec.PureExpression"/> references so cached plans never pin disposed query syntax
-    /// or native BSTRs (Gate 4 M-2).
+    /// <see cref="SargableBoundSpec.PureExpression"/> and host-bound <see cref="ExpressionProgram"/> references
+    /// so cached plans never pin disposed query syntax, native BSTRs, or host invoker leases (Gate 4 M-2, B-2).
     /// </summary>
     public PhysicalPlan DetachForCache()
     {
@@ -320,7 +373,8 @@ public sealed class PhysicalPlan
         {
             for (int i = 0; i < seekBounds.Length; i++)
             {
-                if (seekBounds[i].ValueSyntax is not null || seekBounds[i].PureExpression is not null)
+                SargableBoundSpec b = seekBounds[i];
+                if (b.ValueSyntax is not null || b.PureExpression is not null || IsHostBoundProgram(b.CompiledExpression))
                 {
                     boundsChanged = true;
                     break;
@@ -332,9 +386,15 @@ public sealed class PhysicalPlan
                 for (int i = 0; i < seekBounds.Length; i++)
                 {
                     SargableBoundSpec b = seekBounds[i];
-                    stripped.Add(b.ValueSyntax is null && b.PureExpression is null
+                    bool hostBound = IsHostBoundProgram(b.CompiledExpression);
+                    stripped.Add(b.ValueSyntax is null && b.PureExpression is null && !hostBound
                         ? b
-                        : b with { ValueSyntax = null, PureExpression = null });
+                        : b with
+                        {
+                            ValueSyntax = null,
+                            PureExpression = null,
+                            CompiledExpression = hostBound ? null : b.CompiledExpression,
+                        });
                 }
                 seekBounds = stripped.ToImmutable();
             }
@@ -368,8 +428,33 @@ public sealed class PhysicalPlan
             }
         }
 
-        return boundsChanged || childrenChanged
-            ? node with { SeekBounds = seekBounds, Children = children }
+        // Strip transient ComplexValueExpansion items that pin disposable BoundExpression instances,
+        // and strip any host-bound ExpressionPrograms (Gate 4 B-2), while preserving pure immutable
+        // OutputSchema, PredicateProgram, ProjectionPrograms, and cache-safe SargableBoundSpec payloads.
+        bool complexChanged = !node.ComplexExpansions.IsDefaultOrEmpty;
+        bool predHostBound = IsHostBoundProgram(node.PredicateProgram);
+        bool projHostBound = false;
+        if (!node.ProjectionPrograms.IsDefaultOrEmpty)
+        {
+            for (int i = 0; i < node.ProjectionPrograms.Length; i++)
+            {
+                if (IsHostBoundProgram(node.ProjectionPrograms[i]))
+                {
+                    projHostBound = true;
+                    break;
+                }
+            }
+        }
+
+        return boundsChanged || childrenChanged || complexChanged || predHostBound || projHostBound
+            ? node with
+            {
+                SeekBounds = seekBounds,
+                Children = children,
+                PredicateProgram = predHostBound ? null : node.PredicateProgram,
+                ProjectionPrograms = projHostBound ? default : node.ProjectionPrograms,
+                ComplexExpansions = complexChanged ? default : node.ComplexExpansions,
+            }
             : node;
     }
 

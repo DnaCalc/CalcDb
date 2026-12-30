@@ -2,6 +2,8 @@ using System.Collections.Immutable;
 
 using CalcDb.Expressions;
 using CalcDb.Format;
+using CalcDb.Foundation;
+using CalcDb.Sql.Execution;
 using CalcDb.Sql.Specialization;
 using CalcDb.Values.Scalar;
 
@@ -818,7 +820,8 @@ public sealed class AccessPathSelector
                     PhysicalIndexNumber: extrema.Index.Number,
                     ReverseIndexTraversal: extrema.ReverseTraversal,
                     ExtremaKind: extrema.ExtremaKind,
-                    ExtremaColumnPhysicalNumber: extrema.ExtremaColumnPhysicalNumber);
+                    ExtremaColumnPhysicalNumber: extrema.ExtremaColumnPhysicalNumber,
+                    OutputSchema: BuildOutputSchema(bound));
             }
         }
 
@@ -879,7 +882,9 @@ public sealed class AccessPathSelector
                     EstimatedCounts: counts,
                     Cost: AddCosts(child.Cost, _costModel.Estimate(counts, unitCosts)),
                     Children: [child],
-                    SortEliminated: child.SortEliminated);
+                    SortEliminated: child.SortEliminated,
+                    OutputSchema: BuildOutputSchema(bound),
+                    ProjectionPrograms: BuildProjectionPrograms(bound));
             }
 
             case LogicalFilter filter:
@@ -937,7 +942,8 @@ public sealed class AccessPathSelector
                     EstimatedRows: outRows,
                     EstimatedCounts: counts,
                     Cost: AddCosts(child.Cost, _costModel.Estimate(counts, unitCosts)),
-                    Children: [child]);
+                    Children: [child],
+                    PredicateProgram: filter.IsHaving ? bound.Having?.Program : bound.Where?.Program);
             }
 
             case LogicalAggregate agg:
@@ -964,7 +970,8 @@ public sealed class AccessPathSelector
                             PhysicalIndexNumber: extrema.Index.Number,
                             ReverseIndexTraversal: extrema.ReverseTraversal,
                             ExtremaKind: extrema.ExtremaKind,
-                            ExtremaColumnPhysicalNumber: extrema.ExtremaColumnPhysicalNumber);
+                            ExtremaColumnPhysicalNumber: extrema.ExtremaColumnPhysicalNumber,
+                            OutputSchema: BuildOutputSchema(bound));
                     }
                 }
                 PhysicalPlanNode child = LowerNode(agg.Child, bound, unitCosts, ref nextOpId, decisions);
@@ -1272,6 +1279,15 @@ public sealed class AccessPathSelector
         string segId = w.Index is not null
             ? $"{w.Kind.ToString().ToLowerInvariant()}:{scan.TableName}#{w.Index.Number}"
             : $"table-scan:{scan.TableName}";
+        ExpressionProgram? scanPredicate = !scan.PushedPredicates.IsDefaultOrEmpty
+            && bound.Sources.Count == 1
+            && !bound.Grouped
+            && bound.Where is not null
+            ? bound.Where.Program
+            : null;
+        ImmutableArray<ComplexValueExpansion> complexExpansions = bound.Sources.Count == 1 && bound.ComplexExpansionList.Count > 0
+            ? [.. bound.ComplexExpansionList]
+            : default;
         return new PhysicalPlanNode(
             OperatorId: opId,
             Kind: w.Kind,
@@ -1286,8 +1302,89 @@ public sealed class AccessPathSelector
             Children: [],
             PhysicalIndexNumber: w.Index?.Number,
             ReverseIndexTraversal: w.ReverseTraversal,
-            SeekBounds: w.SeekBounds);
+            SeekBounds: w.SeekBounds,
+            PredicateProgram: scanPredicate,
+            ComplexExpansions: complexExpansions);
     }
+
+    internal static TupleSchema BuildOutputSchema(BoundSelect bound)
+    {
+        if (bound.ColumnList.Count == 0)
+        {
+            return TupleSchema.Empty;
+        }
+        var cols = ImmutableArray.CreateBuilder<TupleColumnDescriptor>(bound.ColumnList.Count);
+        for (int i = 0; i < bound.ColumnList.Count; i++)
+        {
+            ResultColumn rc = bound.ColumnList[i];
+            int ft = rc.FieldType ?? 0;
+            ColumnSemanticFlags fixedFlags = ColumnSemanticFlags.None;
+            int srcSlot = -1;
+            int physNum = -1;
+            if (rc.SourceColumn is { } sc)
+            {
+                srcSlot = sc.SourceIndex;
+                physNum = sc.Column.PhysicalNumber;
+                if (rc.Origin == ColumnOrigin.BaseColumn)
+                {
+                    fixedFlags |= ColumnSemanticFlags.StoredField | ProjectOp.FlagsForColumn(sc.Column);
+                }
+            }
+            if (ft == 15)
+            {
+                fixedFlags |= ColumnSemanticFlags.Guid;
+            }
+            else if (ft == 26)
+            {
+                fixedFlags |= ColumnSemanticFlags.ExtendedDateTime;
+            }
+            else if (ft == 1)
+            {
+                fixedFlags |= ColumnSemanticFlags.Boolean;
+            }
+            VarType declared = MapFieldTypeToVarType(ft);
+            cols.Add(new TupleColumnDescriptor(
+                Name: rc.Name,
+                DeclaredType: declared,
+                FieldType: ft,
+                FixedFlags: fixedFlags,
+                HasDynamicFlags: rc.Origin == ColumnOrigin.Expression || ft is 0 or 15 or 26,
+                SourceSlot: srcSlot,
+                PhysicalColumnNumber: physNum));
+        }
+        return new TupleSchema(cols.MoveToImmutable());
+    }
+
+    internal static ImmutableArray<ExpressionProgram> BuildProjectionPrograms(BoundSelect bound)
+    {
+        if (bound.ColumnList.Count == 0)
+        {
+            return ImmutableArray<ExpressionProgram>.Empty;
+        }
+        var progs = ImmutableArray.CreateBuilder<ExpressionProgram>(bound.ColumnList.Count);
+        for (int i = 0; i < bound.ColumnList.Count; i++)
+        {
+            progs.Add(bound.ColumnList[i].Program.Program);
+        }
+        return progs.MoveToImmutable();
+    }
+
+    private static VarType MapFieldTypeToVarType(int daoFieldType) => daoFieldType switch
+    {
+        1 => VarType.Bool,
+        2 => VarType.UI1,
+        3 => VarType.I2,
+        4 => VarType.I4,
+        5 => VarType.Currency,
+        6 => VarType.R4,
+        7 => VarType.R8,
+        8 => VarType.Date,
+        9 or 11 => VarType.Array | VarType.UI1,
+        10 or 12 or 15 or 26 => VarType.Bstr,
+        16 or 19 => VarType.I8,
+        20 => VarType.Decimal,
+        _ => VarType.Empty,
+    };
 
     /// <summary>
     /// Gate 4 M-1: Remaps a derived table's inner delivered order into the outer <see cref="LogicalDerivedScope.SourceSlot"/>
@@ -1722,9 +1819,10 @@ public sealed class AccessPathSelector
                         && TryBuildSargableBoundSpec(node.Items[1], SargableBoundOperator.LessThanOrEqual, col, bound, positionalMap, out SargableBoundSpec? hiSpec)
                         && loSpec is not null && hiSpec is not null)
                     {
+                        int betweenGroup = i + 1;
                         rangeCols.Add(col.PhysicalNumber);
-                        AddBound(rangeBoundsByCol, col.PhysicalNumber, loSpec);
-                        AddBound(rangeBoundsByCol, col.PhysicalNumber, hiSpec);
+                        AddBound(rangeBoundsByCol, col.PhysicalNumber, loSpec with { BetweenGroupId = betweenGroup });
+                        AddBound(rangeBoundsByCol, col.PhysicalNumber, hiSpec with { BetweenGroupId = betweenGroup });
                     }
                     break;
                 }
@@ -1963,7 +2061,11 @@ public sealed class AccessPathSelector
             {
                 return false;
             }
-            spec = SargableBoundSpec.Literal(op, col.PhysicalNumber, valueNode);
+            spec = SargableBoundSpec.Literal(
+                op,
+                col.PhysicalNumber,
+                valueNode,
+                literalConstant: SargableBoundResolver.TryCreateLiteralConstant(valueNode));
             return true;
         }
 
@@ -1988,12 +2090,66 @@ public sealed class AccessPathSelector
                 valueNode, bound.Sources, parameters: bound.Parameters);
             if (exprDom != SemanticContractClassifier.ComparisonDomain.Unknown && exprDom == colDom)
             {
-                spec = SargableBoundSpec.PureExpr(op, col.PhysicalNumber, valueNode);
+                ExpressionProgram? compiled = TryCompilePureBoundExpression(valueNode, bound, positionalMap);
+                spec = SargableBoundSpec.PureExpr(op, col.PhysicalNumber, valueNode, compiledExpression: compiled);
                 return true;
             }
         }
 
         return false;
+    }
+
+    private sealed class ParameterOnlySchema(BoundSelect bound, Dictionary<SyntaxNode, int>? positionalMap) : ExpressionSchema
+    {
+        public override SlotBinding? Substitute(SyntaxNode node)
+        {
+            if (node.Kind != SyntaxKind.Name || string.IsNullOrEmpty(node.Text))
+            {
+                return null;
+            }
+            if (node.IsParameterMarker && node.Text == "?")
+            {
+                if (positionalMap is not null
+                    && positionalMap.TryGetValue(node, out int posIdx)
+                    && (uint)posIdx < (uint)bound.Parameters.Count)
+                {
+                    return new SlotBinding(
+                        Slot: BoundSelect.ParameterSlot0 + posIdx,
+                        Declared: VarType.Empty,
+                        Type: StaticType.Value,
+                        Origin: OperandOrigin.Parameter,
+                        IsDeclaredParameter: bound.Parameters[posIdx].Declared,
+                        Arena: SlotArenaKind.Param,
+                        ArenaIndex: posIdx);
+                }
+                return null;
+            }
+            string name = NullSafety.StripBrackets(node.Text);
+            for (int i = 0; i < bound.Parameters.Count; i++)
+            {
+                if (bound.Parameters[i].Is(name))
+                {
+                    return new SlotBinding(
+                        Slot: BoundSelect.ParameterSlot0 + i,
+                        Declared: VarType.Empty,
+                        Type: StaticType.Value,
+                        Origin: OperandOrigin.Parameter,
+                        IsDeclaredParameter: bound.Parameters[i].Declared,
+                        Arena: SlotArenaKind.Param,
+                        ArenaIndex: i);
+                }
+            }
+            return null;
+        }
+    }
+
+    private static ExpressionProgram? TryCompilePureBoundExpression(
+        SyntaxNode valueNode,
+        BoundSelect bound,
+        Dictionary<SyntaxNode, int>? positionalMap)
+    {
+        var schema = new ParameterOnlySchema(bound, positionalMap);
+        return ExpressionProgram.Bind(valueNode, schema, bound.Context, out _);
     }
 
     private static bool TryMatchParameterSlot(

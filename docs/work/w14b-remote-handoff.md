@@ -12,7 +12,8 @@
 | **R1** | `bf14742c` (pure split), `afd54c3a` (Perf-3) | `CalcDb.Catalog` (`SchemaWriter.cs` 7-file split), `CalcDb.Format`, `CalcDb.Storage`, `CalcDb.Isam` | `Format.Tests` pass, `Storage.Tests` `344/344` (`50` Win-only skipped), `Isam.Tests` `1,721/1,721`, `Sql.Tests` `3,161/3,161` (`537/537` sealed SQL replays) | `0` Blocking, `0` Major (`3` Minor; applied 32-bit/`wasm32` `PublishedSerial` atomicity) |
 | **R2** | `75d03f08` (`SqlBinder` split), `ec81a856` (`BoundExpression` split), `135ec6a6` (Perf-5) | `CalcDb.Sql`, `CalcDb.Expressions` | `Expressions.Tests` `1,105/1,105`, `Sql.Tests` `3,167/3,167` (`537/537` sealed SQL replays) | `0` Blocking, `0` Major (`4` Minor; applied `ByteLength - recordOffset` overflow defense) |
 | **R3** | `340bb5aa` (`Catalog` `PinLease`), `c22bd331` (`Planning/` `C-1`–`C-4` + on-demand spill) | `CalcDb.Catalog`, `CalcDb.Sql` | `Isam.Tests` `1,721/1,721`, `Sql.Tests` `3,176/3,176` (`62/62` `W14`, `537/537` sealed SQL replays) | Pass 1: `2` Blocking, `4` Major, `3` Minor → all fixed + `M-5` fixed on Pass 2 → **`0` Blocking, `0` Major** |
-| **R4** | *(Wave R4 commit)* | `CalcDb.Expressions` (+ temporary `CS0618` pragmas in `CalcDb.Sql` until R5–R8) | `Expressions.Tests` `1,117/1,117`, `Sql.Tests` `3,176/3,176` (`537/537` sealed SQL replays) | Pass 1: `5` Major fixed (`ReleaseHostFunctions`, `Op.LoadConstant` bytes, `VarFormat*` materialize, cross-arena matcher, NULL `Guid` flag) + `8` regression tests; `[Obsolete("TEMPORARY_W14B_SHIM: ...")]` intentionally retained |
+| **R4** | `de470781` | `CalcDb.Expressions` (+ temporary `CS0618` pragmas in `CalcDb.Sql` until R5–R8) | `Expressions.Tests` `1,117/1,117`, `Sql.Tests` `3,176/3,176` (`537/537` sealed SQL replays) | Pass 1: `5` Major fixed (`ReleaseHostFunctions`, `Op.LoadConstant` bytes, `VarFormat*` materialize, cross-arena matcher, NULL `Guid` flag) + `8` regression tests; `[Obsolete("TEMPORARY_W14B_SHIM: ...")]` intentionally retained |
+| **R5** | *(Wave R5 commits)* | `CalcDb.Expressions` (`ExpressionProgramCache`), `CalcDb.Sql` (Family 1 live cutover, `RowBatch`/`PullBatch`, `SelectProjectionCoercer`, `PreparedPlanCache` `H-4`/`CompiledQueryTemplate`, `DomainEvaluator` cache) | `Expressions.Tests` `1,121/1,121`, `Sql.Tests` `3,191/3,191` (`77/77` `W14`, `537/537` sealed SQL replays) | Pass 1: `4` Blocking + `4` Major + `3` Minor all fixed (`AllBoundsEnforced`, host-bound non-caching, per-DB `DomainEvaluator` cache, Boolean/Single/Double exact bounds, `EXPR-STAGE` `1/0`, DDL template check, atomic `CachedFamily1PlanEntry`, Decimal overflow) + `7` regression tests |
 
 ---
 
@@ -22,7 +23,7 @@
 
 | Shim Symbol & File | Legacy Caller(s) in `CalcDb.Com.*` | Clean Target Replacement API | Status |
 |---|---|---|---|
-| `BoundExpression.Bind` / `Compile` / `CompileCalculated` (`src/CalcDb.Expressions/BoundExpression.cs`) | `Database.cs:763-764`, `FieldValidationRuleValidator.cs:102,261,454`, `SelectRecordset.cs:468,3064,3103,3476,3598,3654,4049,4067` (~12 lines) | `ExpressionProgram.Compile` / `Bind` (cached per `SchemaGeneration` / `PreparedPlanCache`) + per-cursor/per-eval `ExpressionEvaluator` (`Program.CreateEvaluator()`) + `Program.ReleaseHostFunctions()` on teardown | Active shim (Wave R4) |
+| `BoundExpression.Bind` / `Compile` / `CompileCalculated` (`src/CalcDb.Expressions/BoundExpression.cs`) | `Database.cs:763-764`, `FieldValidationRuleValidator.cs:102,261,454`, `SelectRecordset.cs:468,3064,3103,3476,3598,3654,4049,4067` (~12 lines) | `ExpressionProgram.Compile` / `Bind` (cached via `ExpressionProgramCache` per `SchemaGeneration`) + per-cursor/per-eval `ExpressionEvaluator` (`Program.CreateEvaluator()`) + `Program.ReleaseHostFunctions()` on teardown | Active shim (Wave R4) |
 
 ---
 
@@ -30,6 +31,10 @@
 
 - **Wave R3 (`C-4` / `Perf-6`):** `SqlExecutionOptions.CreateOnDemand(budgetBytes, lazyTempStoreFactory)` + `LazySqlTempStore` (`src/CalcDb.Sql/Spill/SqlExecutionBudget.cs`, `SqlTempStore.cs`) are ready for Windows DAO (`DatabaseSql.cs:1602`), ADO (`Ado/Recordset.cs:282`, `Ado/Command.cs:2151`), and ODBC (`OdbcStatementExecution.cs`) wiring without breaking resident `537`-replay tie/spelling paths.
 - **Wave R3 (`Perf-3`):** Two remaining `.Pin(` sites in `src/CalcDb.Catalog/Browser/{BrowserCatalogSession,BrowserDatabaseReader}.cs` await `BrowserReadCacheSession.PinLease(...)` in `CalcDb.Storage`.
+- **Wave R5 (`Perf-7` / `H-4`):**
+  - `ISqlDatabase.PlanCache` (`PreparedPlanCache?`) now accepts a per-database `PreparedPlanCache` instance with `H-4` `Log2(RowCount)` cardinality bucketing and `CompiledQueryTemplate` reuse; wire one `PreparedPlanCache` per `ComDatabaseSession` (`DatabaseSql.cs`, `QueryDefs.cs`, `Ado/Command.cs`, `Ado/Recordset.cs`, `OdbcStatementExecution.cs`) and call `InvalidateSchema()` / `InvalidateTable(name)` on DDL.
+  - `ExpressionProgramCache` (`src/CalcDb.Expressions/ExpressionProgramCache.cs`) is ready for `FieldValidationRuleValidator.cs`, `DefaultValue`, and `Database.CompileExpression` (`CalcDb.Com.Dao`), automatically refusing to retain host-bound programs (`BoundHostFunctions.Count > 0`).
+  - `SelectCursor.Open(CompiledQueryTemplate, ...)` overloads are available alongside existing `SelectCursor.Open(BoundSelect, ...)` signatures (zero breaking COM changes).
 
 ---
 

@@ -1,3 +1,5 @@
+using System.Runtime.CompilerServices;
+
 using CalcDb.Expressions;
 using CalcDb.Expressions.Host;
 using CalcDb.Format;
@@ -17,6 +19,200 @@ namespace CalcDb.Sql;
 /// </summary>
 internal static unsafe class DomainEvaluator
 {
+    private const int MaxProgramCacheEntries = 256;
+
+    private readonly record struct DomainProgramCacheKey(
+        string NormalizedExpr,
+        string NormalizedCriteria,
+        string TableName,
+        long SchemaGeneration,
+        uint TableDefPage,
+        int SchemaHash,
+        string CollationKey,
+        bool Ansi92Like,
+        bool IsCountStar);
+
+    private sealed class CachedDomainProgram
+    {
+        public ExpressionProgram? ExprProgram { get; init; }
+        public ExpressionProgram? CriteriaProgram { get; init; }
+        public int? ExprFieldType { get; init; }
+        public byte? BareColumnNativeType { get; init; }
+        public string? BareColumnName { get; init; }
+        public bool ExprIsBareGuid { get; init; }
+        public bool ExprIsDt2 { get; init; }
+    }
+
+    private sealed class CacheNode
+    {
+        public required DomainProgramCacheKey Key { get; init; }
+        public required CachedDomainProgram Value { get; init; }
+    }
+
+    private sealed class DomainProgramCache
+    {
+        private readonly Lock _lock = new();
+        private readonly Dictionary<DomainProgramCacheKey, LinkedListNode<CacheNode>> _map = new(32);
+        private readonly LinkedList<CacheNode> _lru = [];
+        private long _hits;
+        private long _misses;
+
+        public long Hits
+        {
+            get { lock (_lock) return _hits; }
+        }
+
+        public long Misses
+        {
+            get { lock (_lock) return _misses; }
+        }
+
+        public void Clear()
+        {
+            lock (_lock)
+            {
+                _map.Clear();
+                _lru.Clear();
+                _hits = 0;
+                _misses = 0;
+            }
+        }
+
+        public bool TryGet(DomainProgramCacheKey key, out CachedDomainProgram? cached)
+        {
+            lock (_lock)
+            {
+                if (_map.TryGetValue(key, out LinkedListNode<CacheNode>? node))
+                {
+                    _hits++;
+                    if (!ReferenceEquals(_lru.First, node))
+                    {
+                        _lru.Remove(node);
+                        _lru.AddFirst(node);
+                    }
+                    cached = node.Value.Value;
+                    return true;
+                }
+                _misses++;
+                cached = null;
+                return false;
+            }
+        }
+
+        public void Admit(DomainProgramCacheKey key, CachedDomainProgram entry)
+        {
+            lock (_lock)
+            {
+                if (_map.TryGetValue(key, out LinkedListNode<CacheNode>? existing))
+                {
+                    if (!ReferenceEquals(_lru.First, existing))
+                    {
+                        _lru.Remove(existing);
+                        _lru.AddFirst(existing);
+                    }
+                    return;
+                }
+                while (_map.Count >= MaxProgramCacheEntries && _lru.Last is { } oldest)
+                {
+                    _map.Remove(oldest.Value.Key);
+                    _lru.RemoveLast();
+                }
+                var node = new LinkedListNode<CacheNode>(new CacheNode { Key = key, Value = entry });
+                _lru.AddFirst(node);
+                _map[key] = node;
+            }
+        }
+    }
+
+    // Gate 4 B-3: per-ISqlDatabase cache eliminates cross-database collisions and parallel test races!
+    private static readonly ConditionalWeakTable<ISqlDatabase, DomainProgramCache> s_dbProgramCaches = new();
+
+    private static DomainProgramCache CacheFor(ISqlDatabase database) =>
+        s_dbProgramCaches.GetValue(database, static _ => new DomainProgramCache());
+
+    internal static long GetProgramCacheHits(ISqlDatabase database) =>
+        s_dbProgramCaches.TryGetValue(database, out DomainProgramCache? c) ? c.Hits : 0;
+
+    internal static long GetProgramCacheMisses(ISqlDatabase database) =>
+        s_dbProgramCaches.TryGetValue(database, out DomainProgramCache? c) ? c.Misses : 0;
+
+    internal static void ClearProgramCache(ISqlDatabase database)
+    {
+        if (s_dbProgramCaches.TryGetValue(database, out DomainProgramCache? c))
+        {
+            c.Clear();
+        }
+    }
+
+    private static int ComputeTableSchemaHash(TableDefinition table)
+    {
+        var hc = new HashCode();
+        hc.Add(table.FirstPage);
+        hc.Add(table.Columns.Count);
+        for (int i = 0; i < table.Columns.Count; i++)
+        {
+            ColumnDescriptor c = table.Columns[i];
+            hc.Add(c.Name, StringComparer.OrdinalIgnoreCase);
+            hc.Add(c.Ordinal);
+            hc.Add(c.PhysicalNumber);
+            hc.Add(c.TypeCode);
+            hc.Add(c.FixedOffset);
+            hc.Add(c.VariableIndex);
+            hc.Add(c.ColumnId);
+            hc.Add(c.TypeInfo);
+            hc.Add(c.IsFixed);
+            hc.Add(c.Length);
+            hc.Add(c.NumericPrecision);
+            hc.Add(c.NumericScale);
+            hc.Add(c.Flags);
+            hc.Add(c.ExtendedFlags);
+            hc.Add(c.CalculatedResultType);
+        }
+        hc.Add(table.PhysicalIndexes.Count);
+        for (int i = 0; i < table.PhysicalIndexes.Count; i++)
+        {
+            PhysicalIndex pi = table.PhysicalIndexes[i];
+            hc.Add(pi.Number);
+            hc.Add(pi.Flags);
+            hc.Add(pi.Columns.Count);
+            for (int k = 0; k < pi.Columns.Count; k++)
+            {
+                hc.Add(pi.Columns[k].PhysicalNumber);
+                hc.Add(pi.Columns[k].Ascending);
+            }
+        }
+        return hc.ToHashCode();
+    }
+
+    private static DomainProgramCacheKey BuildProgramCacheKey(
+        string exprText,
+        string criteriaText,
+        string domainName,
+        TableDefinition table,
+        ISqlDatabase database,
+        ExpressionContext effectiveContext,
+        bool effectiveAnsi92Like,
+        bool isCountStar)
+    {
+        // Gate 4 B-3: preserve raw trimmed expression/criteria verbatim (NEVER call NormalizeQueryKey, which strips
+        // trailing ';' and would bypass ACE 3075 on invalid criteria like "CustId = 3;")!
+        string normExpr = isCountStar ? "*" : exprText.Trim();
+        string normCrit = criteriaText.Length == 0 ? "" : criteriaText.Trim();
+        string dbOrder = effectiveContext.DatabaseOrder?.Identity ?? "None";
+        string textOrder = effectiveContext.TextOrder?.Identity ?? "None";
+        string collationKey = $"L:{effectiveContext.Lcid}|DB:{dbOrder}|T:{textOrder}|C:{effectiveContext.Compare}|U:{effectiveContext.Use}";
+        return new DomainProgramCacheKey(
+            normExpr,
+            normCrit,
+            domainName.ToUpperInvariant(),
+            database.SchemaGeneration,
+            table.FirstPage,
+            ComputeTableSchemaHash(table),
+            collationKey,
+            effectiveAnsi92Like,
+            isCountStar);
+    }
+
     [ThreadStatic]
     private static int t_domainDepth;
 
@@ -137,6 +333,72 @@ internal static unsafe class DomainEvaluator
             return false;
         }
 
+        // Fast path (Perf-7): look up compiled immutable ExpressionPrograms for standalone table-backed domain calls
+        // before re-parsing ExpressionSyntax or re-binding via BoundSelect.BindDomainExpressions.
+        bool canUseProgramCache = !isQuerySource
+            && effectiveHostContext is null
+            && !(criteriaText.Length > 0 && criteriaText.AsSpan().Trim().IsEmpty)
+            && !exprText.AsSpan().Trim().IsEmpty;
+        bool exprIsStar = exprText.AsSpan().Trim().SequenceEqual("*");
+        if (exprIsStar && function != DomainFunction.DCount)
+        {
+            canUseProgramCache = false;
+        }
+        DomainProgramCacheKey programCacheKey = default;
+        DomainProgramCache? dbCache = canUseProgramCache ? CacheFor(database) : null;
+        if (canUseProgramCache && dbCache is not null)
+        {
+            programCacheKey = BuildProgramCacheKey(
+                exprText,
+                criteriaText,
+                domainName,
+                table!,
+                database,
+                effectiveContext,
+                effectiveAnsi92Like,
+                isCountStar: exprIsStar);
+            if (dbCache.TryGet(programCacheKey, out CachedDomainProgram? cached) && cached is not null)
+            {
+                if (cached.BareColumnNativeType is byte bareType)
+                {
+                    if (!TryValidateDomainType(function, MapNativeTypeToDaoFieldType(bareType), exprText, cached.BareColumnName ?? exprText, site, out failure))
+                    {
+                        return false;
+                    }
+                }
+                else if (cached.ExprFieldType is int staticType)
+                {
+                    if (!TryValidateDomainType(function, staticType, exprText, exprText, site, out failure))
+                    {
+                        return false;
+                    }
+                }
+
+                RowReader? cachedReader = database.OpenRows(table!, out string? cachedStorageFail);
+                if (cachedReader is null)
+                {
+                    failure = ExpressionFailure.Open(ExpressionPhase.Evaluate, "NotModelled.Storage", cachedStorageFail ?? "the table cannot be read");
+                    return false;
+                }
+                cachedReader.QueryTextRoundTrip = true;
+                using (cachedReader)
+                {
+                    return ScanTableAndAggregateCached(
+                        database,
+                        function,
+                        exprIsStar,
+                        cached,
+                        cachedReader,
+                        effectiveContext,
+                        effectiveAnsi92Like,
+                        site,
+                        out result,
+                        out isExtendedDateTime,
+                        out failure);
+                }
+            }
+        }
+
         // Parse criteria (if present and non-empty). Empty '' is treated as no criteria; whitespace-only ' ' fails 3075.
         ExpressionSyntax? criteriaSyntax = null;
         if (criteriaText.Length > 0)
@@ -251,6 +513,29 @@ internal static unsafe class DomainEvaluator
 
             using (plan)
             {
+                // Admit standalone subquery-free compiled ExpressionPrograms into per-database bounded cache (Perf-7, B-3).
+                if (canUseProgramCache
+                    && dbCache is not null
+                    && plan!.Subqueries.Count == 0
+                    && (plan.ExprProgram is null || !plan.ExprProgram.UsesSubqueries)
+                    && (plan.CriteriaProgram is null || !plan.CriteriaProgram.UsesSubqueries))
+                {
+                    ColumnDescriptor? bareColDesc = plan.ExprProgram?.BareField?.Column;
+                    byte? bareNative = bareColDesc is not null ? BoundSelect.EffectiveType(bareColDesc) : null;
+                    dbCache.Admit(
+                        programCacheKey,
+                        new CachedDomainProgram
+                        {
+                            ExprProgram = plan.ExprProgram?.Program,
+                            CriteriaProgram = plan.CriteriaProgram?.Program,
+                            ExprFieldType = plan.ExprFieldType,
+                            BareColumnNativeType = bareNative,
+                            BareColumnName = bareColDesc?.Name,
+                            ExprIsBareGuid = bareNative == NativeTypes.Guid,
+                            ExprIsDt2 = bareNative == NativeTypes.ExtendedDateTime || plan.ExprFieldType == 26,
+                        });
+                }
+
                 // r-q52-ddl-make-domain/domain-null-empty-errors-dao-*, r-def-expr-sql/expr-domain-aggregate-values,
                 // r-access-udf-context/domain-functions-complex-and-types-accdb (b2-domain-complex-types.a1.json):
                 // Validate domain aggregate argument type ahead of scanning so 0-row domains fail consistently.
@@ -476,6 +761,100 @@ internal static unsafe class DomainEvaluator
                     return false;
                 }
             }
+            return acc.FinalizeResult(out result, out isExtendedDateTime, out failure);
+        }
+        finally
+        {
+            acc.Dispose();
+        }
+    }
+
+    private static bool ScanTableAndAggregateCached(
+        ISqlDatabase database,
+        DomainFunction function,
+        bool isCountStar,
+        CachedDomainProgram cached,
+        RowReader reader,
+        ExpressionContext effectiveContext,
+        bool effectiveAnsi92Like,
+        int site,
+        out NativeVariant result,
+        out bool isExtendedDateTime,
+        out ExpressionFailure? failure)
+    {
+        result = default;
+        isExtendedDateTime = false;
+        failure = null;
+        var row = new DomainRow(reader, [], database, hostContext: null, effectiveAnsi92Like);
+
+        using ExpressionEvaluator? critEval = cached.CriteriaProgram?.CreateEvaluator();
+        using ExpressionEvaluator? exprEval = isCountStar ? null : cached.ExprProgram?.CreateEvaluator();
+
+        var acc = new DomainAccumulator(function, isCountStar, cached.ExprIsBareGuid, cached.ExprIsDt2, effectiveContext.DatabaseOrder, site);
+        try
+        {
+            for (RowId? rid = reader.Scan.Next(null); rid is { } r; rid = reader.Scan.Next(r))
+            {
+                reader.Position(r);
+                if (critEval is not null)
+                {
+                    reader.QueryTextRoundTrip = false;
+                    bool critOk;
+                    try
+                    {
+                        critOk = critEval.Evaluate(row);
+                    }
+                    finally
+                    {
+                        reader.QueryTextRoundTrip = true;
+                    }
+                    if (!critOk)
+                    {
+                        failure = critEval.LastFailure! with { FromDomainFunction = true };
+                        return false;
+                    }
+                    if (!TryIsTruthy(critEval.Value, effectiveContext, site, out bool match, out failure))
+                    {
+                        return false;
+                    }
+                    if (!match)
+                    {
+                        continue;
+                    }
+                }
+
+                if (isCountStar)
+                {
+                    if (!acc.AddCountStar(out failure))
+                    {
+                        return false;
+                    }
+                    continue;
+                }
+
+                if (!exprEval!.Evaluate(row))
+                {
+                    failure = exprEval.LastFailure! with { FromDomainFunction = true };
+                    return false;
+                }
+                bool valIsGuid = exprEval.ValueIsGuid || cached.ExprIsBareGuid;
+                bool valIsDt2 = exprEval.ValueIsExtendedDateTime || cached.ExprIsDt2;
+                if (!acc.AddValue(exprEval.Value, valIsGuid, valIsDt2, out bool done, out failure))
+                {
+                    return false;
+                }
+                if (done)
+                {
+                    return acc.FinalizeResult(out result, out isExtendedDateTime, out failure);
+                }
+            }
+
+            if (reader.Scan.LastFailure is { } storage)
+            {
+                failure = ExpressionFailure.Open(ExpressionPhase.Evaluate, "NotModelled.Storage", storage.Predicate);
+                return false;
+            }
+
             return acc.FinalizeResult(out result, out isExtendedDateTime, out failure);
         }
         finally
