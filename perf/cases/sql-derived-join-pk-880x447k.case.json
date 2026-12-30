@@ -1,0 +1,32 @@
+{
+  "schema": "calcdb.perf-case/1",
+  "name": "sql-derived-join-pk-880x447k",
+  "bookRefs": [
+    "II-15",
+    "W-01/dao-cost",
+    "W-14",
+    "T-EVID-38"
+  ],
+  "semanticTwin": "w-01-dao-cost/sql-derived-join-pk-880x447k",
+  "fixture": {
+    "fileName": "derived-join-880x447k-v1.accdb",
+    "sha256": "",
+    "length": 0,
+    "provenance": "synthetic ACE 16 fixture derived-join-880x447k-v1 (880 grouped Holdings x 447,385 PK Shareholders)",
+    "recipe": "derived-join-880x447k-v1"
+  },
+  "table": "Holdings",
+  "queryText": "SELECT s.ShareholderId, s.HolderName, h.TotalShares FROM (SELECT ShareholderId, SUM(Shares) AS TotalShares FROM Holdings GROUP BY ShareholderId) AS h INNER JOIN Shareholders AS s ON h.ShareholderId = s.ShareholderId ORDER BY h.TotalShares DESC, s.ShareholderId ASC",
+  "recordsetType": 4,
+  "surface": "native-vtable/x64",
+  "body": "sql-open-drain",
+  "field": "ShareholderId",
+  "fieldOrdinal": 0,
+  "columnCount": 3,
+  "repeat": 1,
+  "consumer": "xor-mixed",
+  "passes": 3,
+  "maxRows": 1000,
+  "prePassDelayMs": 0,
+  "description": "v1.3.1-master-plan §4.1 (Perf-10/W-14B): Derived aggregate table (880 groups from Holdings) INNER JOIN 447,385-row PK Shareholders ORDER BY TotalShares DESC, ShareholderId ASC."
+}

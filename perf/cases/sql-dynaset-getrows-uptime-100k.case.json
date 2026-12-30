@@ -1,0 +1,33 @@
+{
+  "schema": "calcdb.perf-case/1",
+  "name": "sql-dynaset-getrows-uptime-100k",
+  "bookRefs": [
+    "II-15",
+    "W-01/dao-cost",
+    "W-14",
+    "T-OBJ-75",
+    "T-INT-63"
+  ],
+  "semanticTwin": "w-01-dao-cost/sql-dynaset-getrows-uptime-100k",
+  "fixture": {
+    "fileName": "wide-100k-v1.accdb",
+    "sha256": "",
+    "length": 0,
+    "provenance": "synthetic ACE 16 fixture wide-100k-v1 (100,000 rows x 10 mixed columns)",
+    "recipe": "wide-100k-v1"
+  },
+  "table": "Wide100k",
+  "queryText": "SELECT Id, I4, Dbl, Cur, Dt, Txt1, Txt2, OptLong, OptTxt, Flag FROM Wide100k",
+  "recordsetType": 2,
+  "surface": "native-vtable/x64",
+  "body": "open-movelast-getrows",
+  "field": "Id",
+  "fieldOrdinal": 0,
+  "columnCount": 10,
+  "repeat": 1,
+  "consumer": "xor-mixed",
+  "passes": 2,
+  "maxRows": 100000,
+  "prePassDelayMs": 6000,
+  "description": "v1.3.1-master-plan §4.1 (Perf-1/Perf-2/Perf-4): 100k x 10 mixed-column SQL Dynaset (dbOpenDynaset=2) OpenRecordset -> MoveLast -> RecordCount -> MoveFirst -> GetRows(RecordCount) -> Close after 6000 ms session uptime."
+}

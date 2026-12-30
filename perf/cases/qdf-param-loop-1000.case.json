@@ -1,0 +1,33 @@
+{
+  "schema": "calcdb.perf-case/1",
+  "name": "qdf-param-loop-1000",
+  "bookRefs": [
+    "II-15",
+    "W-01/dao-cost",
+    "W-14",
+    "T-OBJ-75",
+    "T-INT-63"
+  ],
+  "semanticTwin": "w-01-dao-cost/qdf-param-loop-1000",
+  "fixture": {
+    "fileName": "qdf-param-1000-v1.accdb",
+    "sha256": "",
+    "length": 0,
+    "provenance": "synthetic ACE 16 fixture qdf-param-1000-v1 (20,000 Items across 1,000 indexed CategoryIds + Q_ByCategory)",
+    "recipe": "qdf-param-1000-v1"
+  },
+  "table": "Q_ByCategory",
+  "recordsetType": 4,
+  "surface": "native-vtable/x64",
+  "body": "qdf-param-loop",
+  "field": "ItemId",
+  "fieldOrdinal": 0,
+  "columnCount": 3,
+  "repeat": 1,
+  "consumer": "xor-mixed",
+  "passes": 2,
+  "maxRows": 1000,
+  "batchSize": 100,
+  "prePassDelayMs": 0,
+  "description": "v1.3.1-master-plan §4.1 (Perf-7): 1,000 iterations of qdf.Parameters(0) = i : Set rs = qdf.OpenRecordset(dbOpenSnapshot) : rs.GetRows(100) : rs.Close over saved QueryDef Q_ByCategory."
+}

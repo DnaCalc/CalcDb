@@ -32,11 +32,17 @@ public sealed record PerformanceCase(
     long MaxRows,
     string Description,
     string? Index = null,
-    int BatchSize = 100)
+    int BatchSize = 100,
+    int PrePassDelayMs = 0,
+    int ColumnCount = 1,
+    string? QueryText = null)
 {
     public const string CurrentSchema = "calcdb.perf-case/1";
 
-    /// <summary>Public member entries of one pass over <paramref name="rows"/> rows (II-15 §26: 3n+1 for a cached Field; T-OBJ-75/T-INT-63 bulk, requery, and edit loops).</summary>
+    /// <summary>SQL text when <see cref="QueryText"/> is set, otherwise <see cref="Table"/> (table, saved query, or SQL).</summary>
+    public string EffectiveSource => string.IsNullOrEmpty(QueryText) ? Table : QueryText;
+
+    /// <summary>Public member entries of one pass over <paramref name="rows"/> rows (II-15 §26: 3n+1 for a cached Field; T-OBJ-75/T-INT-63 bulk, requery, edit, SQL, QueryDef, and ADO loops).</summary>
     public long DeclaredEntries(long rows) => Body switch
     {
         "cached-field" => 3 * rows + 1,
@@ -47,6 +53,11 @@ public sealed record PerformanceCase(
         "getrows" => (rows == 0 ? 0 : 2 * ((rows + BatchSize - 1) / BatchSize)) + 1,
         "invalidation-requery" => 3 * rows,
         "edit-loop" => 5 * rows + 1,
+        "row-loop-all-cols" => ((2 + ColumnCount) * rows) + 1,
+        "open-movelast-getrows" => 6,
+        "sql-open-drain" => 4 + ColumnCount + ((2 + ColumnCount) * rows),
+        "qdf-param-loop" => 6 * rows,
+        "ado-getrows-getstring" => 5,
         _ => throw new InvalidDataException("unknown body " + Body),
     };
 
@@ -60,6 +71,11 @@ public sealed record PerformanceCase(
         "getrows" => $"2*ceil(n/{BatchSize})+1: EOF and GetRows({BatchSize}) per batch and the final EOF",
         "invalidation-requery" => "3n: Requery, EOF, Value per iteration",
         "edit-loop" => "5n+1: EOF, Edit, Value=, Update, MoveNext per row and the final EOF",
+        "row-loop-all-cols" => $"{2 + ColumnCount}n+1: EOF, {ColumnCount} cached Field.Value, MoveNext per row and the final EOF",
+        "open-movelast-getrows" => "6: OpenRecordset, MoveLast, RecordCount, MoveFirst, GetRows(RecordCount), Close",
+        "sql-open-drain" => $"{2 + ColumnCount}n+{4 + ColumnCount}: OpenRecordset, Fields, {ColumnCount} Item, EOF+{ColumnCount} Value+MoveNext per row, final EOF, Close",
+        "qdf-param-loop" => $"6n: Parameters, Item(0), Value=, OpenRecordset, GetRows({BatchSize}), Close per iteration",
+        "ado-getrows-getstring" => "5: Open, GetRows, MoveFirst, GetString, Close",
         _ => "unknown",
     };
 
@@ -73,7 +89,7 @@ public sealed record PerformanceCase(
         {
             throw new InvalidDataException("unknown surface " + Surface);
         }
-        if (Consumer is not ("xor-clng" or "xor-length"))
+        if (Consumer is not ("xor-clng" or "xor-length" or "xor-mixed"))
         {
             throw new InvalidDataException("unknown consumer " + Consumer);
         }
@@ -81,10 +97,34 @@ public sealed record PerformanceCase(
         {
             throw new InvalidDataException("batchSize must be positive");
         }
+        if (PrePassDelayMs < 0)
+        {
+            throw new InvalidDataException("prePassDelayMs must be non-negative");
+        }
+        if (ColumnCount < 1)
+        {
+            throw new InvalidDataException("columnCount must be positive");
+        }
+        if (string.IsNullOrWhiteSpace(EffectiveSource))
+        {
+            throw new InvalidDataException("table or queryText must be non-empty");
+        }
+        if (Fixture.Recipe is { } recipe && !SyntheticFixtures.IsKnownRecipe(recipe))
+        {
+            throw new InvalidDataException("unknown fixture recipe " + recipe);
+        }
         _ = DeclaredEntries(1);
         if (Body == "seek" && string.IsNullOrEmpty(Index))
         {
             throw new InvalidDataException("a seek body names its Index");
+        }
+        if (Body == "ado-getrows-getstring" && Surface != "native-idispatch/x64")
+        {
+            throw new InvalidDataException("ado-getrows-getstring requires surface native-idispatch/x64");
+        }
+        if (Body is ("open-movelast-getrows" or "sql-open-drain" or "qdf-param-loop") && Surface != "native-vtable/x64")
+        {
+            throw new InvalidDataException($"{Body} requires surface native-vtable/x64");
         }
         if (Passes < 1 || MaxRows < 1 || Repeat < 1)
         {
@@ -93,8 +133,12 @@ public sealed record PerformanceCase(
     }
 }
 
-/// <summary>The fixture by content: evidence/artifacts holds it under its SHA-256.</summary>
-public sealed record CaseFixture(string FileName, string Sha256, long Length, string Provenance);
+/// <summary>
+/// The fixture by content: either an <c>evidence/artifacts</c> file addressed by its SHA-256, or a deterministic
+/// synthetic ACE 16 fixture identified by <see cref="Recipe"/> and cached under
+/// <c>%LOCALAPPDATA%\CalcDb\perf-fixtures\&lt;recipe&gt;\fixture.accdb</c>.
+/// </summary>
+public sealed record CaseFixture(string FileName, string Sha256, long Length, string Provenance, string? Recipe = null);
 
 /// <summary>The shape a sample actually met (F-202 <c>Shape</c>): rows consumed, the field's declared type and size, file pages.</summary>
 public sealed record Shape(long Rows, int FieldType, int FieldSize, long FileLength, long FilePages, int RecordsetType);

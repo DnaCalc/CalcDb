@@ -1,0 +1,32 @@
+{
+  "schema": "calcdb.perf-case/1",
+  "name": "sql-groupby-highcard-500k",
+  "bookRefs": [
+    "II-15",
+    "W-01/dao-cost",
+    "W-14",
+    "T-EVID-38"
+  ],
+  "semanticTwin": "w-01-dao-cost/sql-groupby-highcard-500k",
+  "fixture": {
+    "fileName": "big-500k-v1.accdb",
+    "sha256": "",
+    "length": 0,
+    "provenance": "synthetic ACE 16 fixture big-500k-v1 (500,000 rows, 50,000 distinct GrpKey groups)",
+    "recipe": "big-500k-v1"
+  },
+  "table": "Big500k",
+  "queryText": "SELECT DISTINCT GrpKey, COUNT(*) AS Cnt, SUM(Val) AS TotalVal FROM Big500k GROUP BY GrpKey",
+  "recordsetType": 4,
+  "surface": "native-vtable/x64",
+  "body": "sql-open-drain",
+  "field": "GrpKey",
+  "fieldOrdinal": 0,
+  "columnCount": 3,
+  "repeat": 1,
+  "consumer": "xor-mixed",
+  "passes": 2,
+  "maxRows": 100000,
+  "prePassDelayMs": 0,
+  "description": "v1.3.1-master-plan §4.1 (Perf-6/Perf-10): High-cardinality GROUP BY + DISTINCT over 500,000 rows (50,000 distinct groups)."
+}

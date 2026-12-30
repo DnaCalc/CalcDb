@@ -37,7 +37,7 @@ internal struct ExcepInfo
 /// <summary>Bindings by documented signatures; the client side of the measured calls.</summary>
 internal static unsafe partial class Native
 {
-    public const ushort VtEmpty = 0, VtI2 = 2, VtI4 = 3, VtBstr = 8, VtError = 10, VtBool = 11, VtVariant = 12, VtArray = 0x2000;
+    public const ushort VtEmpty = 0, VtNull = 1, VtI2 = 2, VtI4 = 3, VtR4 = 4, VtR8 = 5, VtCy = 6, VtDate = 7, VtBstr = 8, VtDispatch = 9, VtError = 10, VtBool = 11, VtVariant = 12, VtDecimal = 14, VtUI1 = 17, VtArray = 0x2000;
 
     /// <summary>An omitted optional argument: VT_ERROR DISP_E_PARAMNOTFOUND.</summary>
     public static Variant Missing => new() { Vt = VtError, Int64 = unchecked((int)0x80020004) };
@@ -90,6 +90,9 @@ internal static unsafe partial class Native
     [LibraryImport("oleaut32.dll")]
     public static partial int SafeArrayDestroy(nint psa);
 
+    [LibraryImport("oleaut32.dll")]
+    public static partial int GetErrorInfo(uint reserved, out nint errorInfo);
+
     [LibraryImport("kernel32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     public static partial bool QueryPerformanceCounter(out long count);
@@ -118,6 +121,41 @@ internal static unsafe partial class Native
     }
 
     public static string Hr(int hr) => "0x" + ((uint)hr).ToString("X8", System.Globalization.CultureInfo.InvariantCulture);
+
+    /// <summary>Reads and clears any thread-local COM IErrorInfo description/source so failures record exact refusals.</summary>
+    public static string? ConsumeErrorInfo()
+    {
+        if (GetErrorInfo(0, out nint ei) != 0 || ei == 0)
+        {
+            return null;
+        }
+        try
+        {
+            // IErrorInfo: slot 3 = GetGUID(GUID*), slot 4 = GetSource(BSTR*), slot 5 = GetDescription(BSTR*)
+            nint srcBstr = 0, descBstr = 0;
+            try
+            {
+                _ = ((delegate* unmanaged<nint, nint*, int>)(*(nint**)ei)[4])(ei, &srcBstr);
+                _ = ((delegate* unmanaged<nint, nint*, int>)(*(nint**)ei)[5])(ei, &descBstr);
+                string? src = srcBstr != 0 ? Marshal.PtrToStringBSTR(srcBstr) : null;
+                string? desc = descBstr != 0 ? Marshal.PtrToStringBSTR(descBstr) : null;
+                if (string.IsNullOrEmpty(desc))
+                {
+                    return string.IsNullOrEmpty(src) ? null : src;
+                }
+                return string.IsNullOrEmpty(src) ? desc : $"{src}: {desc}";
+            }
+            finally
+            {
+                if (srcBstr != 0) SysFreeString(srcBstr);
+                if (descBstr != 0) SysFreeString(descBstr);
+            }
+        }
+        finally
+        {
+            _ = Release(ei);
+        }
+    }
 
     public static uint Release(nint unknown) => ((delegate* unmanaged<nint, uint>)(*(nint**)unknown)[2])(unknown);
 
@@ -178,9 +216,24 @@ internal static unsafe partial class Native
         uint argError = 0;
         Guid nullIid = Guid.Empty;
         int hr = ((delegate* unmanaged<nint, int, Guid*, uint, ushort, DispParams*, Variant*, ExcepInfo*, uint*, int>)(*(nint**)dispatch)[6])(dispatch, dispId, &nullIid, 1033, flags, &p, result, &info, &argError);
+        if (hr < 0)
+        {
+            string? src = info.Source != 0 ? Marshal.PtrToStringBSTR(info.Source) : null;
+            string? desc = info.Description != 0 ? Marshal.PtrToStringBSTR(info.Description) : null;
+            LastInvokeError = !string.IsNullOrEmpty(desc)
+                ? (string.IsNullOrEmpty(src) ? desc : $"{src}: {desc}")
+                : (info.Scode != 0 ? Hr(info.Scode) : null);
+        }
+        else
+        {
+            LastInvokeError = null;
+        }
         if (info.Source != 0) SysFreeString(info.Source);
         if (info.Description != 0) SysFreeString(info.Description);
         if (info.HelpFile != 0) SysFreeString(info.HelpFile);
         return hr;
     }
+
+    [ThreadStatic]
+    public static string? LastInvokeError;
 }
