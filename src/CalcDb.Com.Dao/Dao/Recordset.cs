@@ -1963,154 +1963,119 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         {
             return cloneRequeried;
         }
-        if (count == int.MaxValue)
+        IReadOnlyList<ColumnDescriptor> columns = Cursor.Table.Columns;
+        int colCount = columns.Count;
+        // r-q124-getrows-ceiling (table-cursors-ceilings-*, empty-bof-eof-precedence-*, deleted-row0-unshrunk-*):
+        // x64 3035 threshold precedes empty/EOF/BOF 3021 and self-deleted row 0 across table cursors 1, 2, 4, 8.
+        if (DaoGetRowsRules.CheckCountCeiling(colCount, count, (code, msg) => Fail(code, msg), IsMdb, RecordsetType, _options, "table recordset") is { } ceilingFail)
         {
-            // evidence/r-q105-ready-gate/dao-getrows-large-blocks-and-ceilings-accdb-mdb (745e81e868.a1 calls 236-239, 464-467):
-            // positioned dbOpenTable (type 1) GetRows(int.MaxValue) fails DAO 3035 ("System resource exceeded.") leaving
-            // EOF=False on ACCDB and Jet 4 MDB; table-opened types 2/4/8 and empty/BOF/EOF int.MaxValue stay refused by name.
-            return RecordsetType == 1 && !Cursor.Eof && !_noCurrentAfterDeletedBookmark && !Cursor.Bof
-                ? Fail(3035, DaoErrors.SystemResourceExceeded)
-                : CallResult.Fail(Failure.NotModelled(
-                    "NotModelled.GetRowsCountCeiling",
-                    $"GetRows({count}) on a {(IsMdb ? "MDB" : "ACCDB")} type {RecordsetType} table recordset (eof={Cursor.Eof}, bof={Cursor.Bof}; only positioned dbOpenTable is recorded)"));
+            return ceilingFail;
         }
-        if (count > 1_000_000)
-        {
-            return CallResult.Fail(Failure.NotModelled(
-                "NotModelled.GetRowsCountCeiling",
-                $"GetRows({count}) on a {(IsMdb ? "MDB" : "ACCDB")} type {RecordsetType} table recordset (counts above 1,000,000 below int.MaxValue are not recorded)"));
-        }
-        if (Cursor.Eof || _noCurrentAfterDeletedBookmark)
+        if (Cursor.Eof || _noCurrentAfterDeletedBookmark || Cursor.Bof)
         {
             return Fail(3021, DaoErrors.NoCurrentRecord);
         }
-        if (Cursor.Bof)
-        {
-            return CallResult.Fail(Failure.NotModelled("NotModelled.GetRowsAtBof", "GetRows with the cursor before the first row (not recorded)"));
-        }
         RecordMoveAfterEdit("GetRows");
-        IReadOnlyList<ColumnDescriptor> columns = Cursor.Table.Columns;
-        var cells = new List<NativeVariant>();
-        try
+        // Hoist dbPageTimeout check once per GetRows call (v1.3.1 Perf-1) rather than per cell.
+        if (CanRefreshPageTimeout && _frame is not { Mode: not EditMode.None })
         {
-            int rows = 0;
-            while (rows < count && !Cursor.Eof)
+            Database.RefreshIfPageTimeoutExpired();
+        }
+        using var buffer = new DaoGetRowsBuffer();
+        int rows = 0;
+        while (rows < count && !Cursor.Eof)
+        {
+            int rowStart = buffer.Count;
+            bool rowFailed = false;
+            bool useEditFrameRow = rows == 0 && _frame is { Mode: not EditMode.None };
+            for (int c = 0; c < colCount; c++)
             {
-                int rowStart = cells.Count;
-                bool rowFailed = false;
-                foreach (ColumnDescriptor column in columns)
+                ColumnDescriptor column = columns[c];
+                // With an edit pending the first row is its buffer (getrows-edit-buffer: an Edit's assigned 99.5 and
+                // "edited memo"; an AddNew's 7, False, 7.5, "added" and Nulls in place of the current row 1, then rows 2 and 3).
+                CallResult cell = useEditFrameRow
+                    ? FieldObject.ReadValue(this, column, fromGetRows: true)
+                    : DaoFieldValueCodec.ReadStoredValue(Cursor, column, this, fromGetRows: true);
+                if (cell.Failure is { } failure)
                 {
-                    // With an edit pending the first row is its buffer (getrows-edit-buffer: an Edit's assigned 99.5 and
-                    // "edited memo"; an AddNew's 7, False, 7.5, "added" and Nulls in place of the current row 1, then rows 2 and 3).
-                    CallResult cell = rows == 0 && _frame is { Mode: not EditMode.None }
-                        ? FieldObject.ReadValue(this, column, fromGetRows: true)
-                        : FieldObject.StoredValue(this, column, fromGetRows: true);
-                    if (cell.Failure is { } failure)
+                    if (failure.Kind == FailureKind.NotModelled)
                     {
-                        if (failure.Kind == FailureKind.NotModelled)
-                        {
-                            return cell;
-                        }
-                        bool isDecimal38 = column.TypeCode == NativeTypes.Numeric
-                            && column.CalculatedResultType is null
-                            && column.NumericPrecision == 38
-                            && failure.Number == 3000;
-                        if (isDecimal38)
-                        {
-                            if (rows > 0)
-                            {
-                                return CallResult.Fail(Failure.NotModelled(
-                                    "NotModelled.GetRowsDecimal38LaterRow",
-                                    "GetRows meeting a Decimal(38) 3000 failure on a row after row 0 on a table recordset (only row 0 is recorded in r-cursor-1b/getrows-shape-types)"));
-                            }
-                            // r-cursor-1b/getrows-shape-types (calls 83, 94, 105 on table WD types 1, 2, 4):
-                            // non-Null Decimal(38) 3000 on row 0 stops without advancing, returning [0+0, 0+colCount].
-                            ClearCells(cells, rowStart);
-                            cells.RemoveRange(rowStart, cells.Count - rowStart);
-                            rowFailed = true;
-                            break;
-                        }
-                        if (failure.Number == 3167)
-                        {
-                            if (RecordsetType is not (1 or 2))
-                            {
-                                return CallResult.Fail(Failure.NotModelled(
-                                    "NotModelled.GetRowsDeletedRowType",
-                                    $"GetRows on a deleted row of a type {RecordsetType} table recordset (only table-type 1 and dynaset 2 are recorded in r-q2-cursor-dao/bulk-getrows-cursor-on-deleted-row)"));
-                            }
-                            if (rows > 0)
-                            {
-                                return CallResult.Fail(Failure.NotModelled(
-                                    "NotModelled.GetRowsDeletedRowLaterRow",
-                                    "GetRows meeting a deleted row after row 0 on a table recordset (only starting on a deleted row is recorded in r-q2-cursor-dao/bulk-getrows-cursor-on-deleted-row)"));
-                            }
-                            // r-q2-cursor-dao/bulk-getrows-cursor-on-deleted-row (calls 21, 32, 53 dynaset; call 74 table-type):
-                            // GetRows starting on a deleted row stops without advancing, leaving BOF=False, EOF=False and
-                            // DBEngine.Errors unchanged, and returns the degenerate [0+0, 0+colCount] Variant array.
-                            ClearCells(cells, rowStart);
-                            cells.RemoveRange(rowStart, cells.Count - rowStart);
-                            rowFailed = true;
-                            break;
-                        }
-                        return CallResult.Fail(Failure.NotModelled("NotModelled.GetRowsCell", "GetRows of a cell Field.Value refuses: " + failure.Description));
+                        return cell;
                     }
-                    cells.Add(TakeCell(cell));
+                    bool isDecimal38 = column.TypeCode == NativeTypes.Numeric
+                        && column.CalculatedResultType is null
+                        && column.NumericPrecision == 38
+                        && failure.Number == 3000;
+                    if (isDecimal38)
+                    {
+                        if (rows > 0)
+                        {
+                            return CallResult.Fail(Failure.NotModelled(
+                                "NotModelled.GetRowsDecimal38LaterRow",
+                                "GetRows meeting a Decimal(38) 3000 failure on a row after row 0 on a table recordset (only row 0 is recorded in r-cursor-1b/getrows-shape-types)"));
+                        }
+                        // r-cursor-1b/getrows-shape-types (calls 83, 94, 105 on table WD types 1, 2, 4):
+                        // non-Null Decimal(38) 3000 on row 0 stops without advancing, returning [0+0, 0+colCount].
+                        buffer.RollbackTo(rowStart);
+                        rowFailed = true;
+                        break;
+                    }
+                    if (failure.Number == 3167)
+                    {
+                        if (RecordsetType is not (1 or 2))
+                        {
+                            return CallResult.Fail(Failure.NotModelled(
+                                "NotModelled.GetRowsDeletedRowType",
+                                $"GetRows on a deleted row of a type {RecordsetType} table recordset (only table-type 1 and dynaset 2 are recorded in r-q2-cursor-dao/bulk-getrows-cursor-on-deleted-row)"));
+                        }
+                        if (rows > 0)
+                        {
+                            return CallResult.Fail(Failure.NotModelled(
+                                "NotModelled.GetRowsDeletedRowLaterRow",
+                                "GetRows meeting a deleted row after row 0 on a table recordset (only starting on a deleted row is recorded in r-q2-cursor-dao/bulk-getrows-cursor-on-deleted-row)"));
+                        }
+                        // r-q2-cursor-dao/bulk-getrows-cursor-on-deleted-row (calls 21, 32, 53 dynaset; call 74 table-type):
+                        // GetRows starting on a deleted row stops without advancing, leaving BOF=False, EOF=False and
+                        // DBEngine.Errors unchanged, and returns the degenerate [0+0, 0+colCount] Variant array.
+                        buffer.RollbackTo(rowStart);
+                        rowFailed = true;
+                        break;
+                    }
+                    return CallResult.Fail(Failure.NotModelled("NotModelled.GetRowsCell", "GetRows of a cell Field.Value refuses: " + failure.Description));
                 }
-                if (rowFailed)
-                {
-                    break;
-                }
-                _lockEditsChangedDuringEdit = false;
-                DiscardEditFrame(); // the move discards the edit (EditMode 0 after, CancelUpdate 3020)
-                DiscardComplexChildStage();
-                _readsNullAfterAddNewMoveZero = false;
-                rows++;
-                if (Cursor.MoveNext() is not (MoveOutcome.Moved or MoveOutcome.ReachedBoundary))
-                {
-                    break;
-                }
+                buffer.Add(DaoFieldValueCodec.TakeCell(cell));
             }
-            if (rows > 0)
+            if (rowFailed)
             {
-                CaptureSeeChangesRow();
+                break;
             }
-            nint array = rows == 0
-                ? SafeArrays.Create(VarType.Variant, (0, 0), (0, columns.Count))
-                : SafeArrays.Create(VarType.Variant, (0, columns.Count), (0, rows));
-            try
+            _lockEditsChangedDuringEdit = false;
+            DiscardEditFrame(); // the move discards the edit (EditMode 0 after, CancelUpdate 3020)
+            DiscardComplexChildStage();
+            _readsNullAfterAddNewMoveZero = false;
+            rows++;
+            if (Cursor.MoveNext() is not (MoveOutcome.Moved or MoveOutcome.ReachedBoundary))
             {
-                NativeVariant* data = rows == 0 || columns.Count == 0 ? null : (NativeVariant*)SafeArrays.ElementPointer(array, 0, 0);
-                for (int i = 0; i < cells.Count; i++)
-                {
-                    data[i] = cells[i]; // dimension 1 (the field) varies fastest; ownership moves to SAFEARRAY
-                    cells[i] = default;
-                }
-                return CallResult.Of(OwnedVariant.TakeArray(array, VarType.Variant));
-            }
-            catch
-            {
-                OleAut.SafeArrayDestroy(array);
-                throw;
+                break;
             }
         }
-        finally
+        if (rows > 0)
         {
-            ClearCells(cells, 0);
+            CaptureSeeChangesRow();
         }
+        int outputRows = DaoGetRowsRules.ShouldReturnUnshrunk(colCount, count, rows) ? count : rows;
+        return buffer.CompleteAndTransfer(colCount, rows, outputRows);
     }
 
+    internal bool CanRefreshPageTimeout =>
+        Database.Profile.IsAce
+        && (Cursor is TableCursor || RecordsetType == 2)
+        && !Database.ReadOnly
+        && Database.Workspace.Transactions.Depth == 0
+        && LinkedTargetSession is null;
+
     /// <summary>Extracts an owned inline <see cref="NativeVariant"/> from a successful <see cref="CallResult"/> without allocating an <see cref="OwnedVariant"/> per cell (D-STRING-1, The Plan §3.2).</summary>
-    internal static NativeVariant TakeCell(CallResult cell)
-    {
-        if (cell.Value is { } owned)
-        {
-            NativeVariant raw = default;
-            owned.TransferTo(&raw);
-            owned.Dispose();
-            return raw;
-        }
-        return cell.Scalar;
-    }
+    internal static NativeVariant TakeCell(CallResult cell) => DaoFieldValueCodec.TakeCell(cell);
 
     internal static void ClearCells(List<NativeVariant> cells, int fromIndex)
     {
@@ -2120,7 +2085,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
             if (v.Vt != 0)
             {
                 cells[i] = default;
-                OleAut.VariantClear(&v);
+                DaoFieldValueCodec.ClearVariant(ref v);
             }
         }
     }
@@ -4652,35 +4617,19 @@ internal sealed unsafe class FieldObject : DaoObject
         {
             return CallResult.Of(OwnedVariant.Null());
         }
-        if (recordset.Database.Profile.IsAce
-            && (recordset.Cursor is TableCursor || recordset.RecordsetType == 2)
-            && !recordset.Database.ReadOnly
-            && recordset.Database.Workspace.Transactions.Depth == 0
-            && recordset.LinkedTargetSession is null)
+        if (!fromGetRows && recordset.CanRefreshPageTimeout)
         {
             // evidence/r-lock-3-4-txn/read-refresh-elapsed (98d338940d.a1 call 40):
             // on ACCDB, table-type and dynaset Field.Value / Collect refresh externally committed disk pages once
-            // dbPageTimeout (5000 ms) elapses even without Move(0) or DBEngine.Idle(8).
+            // dbPageTimeout elapses even without Move(0) or DBEngine.Idle(8). GetRows hoists this check once per call.
             recordset.Database.RefreshIfPageTimeoutExpired();
         }
         return StoredValue(recordset, column, fromCollect, fromGetRows);
     }
 
     /// <summary>The current row's stored value of <paramref name="column"/>, with Field.Value's failures (no edit pending, the read admitted).</summary>
-    public static CallResult StoredValue(RecordsetObject recordset, ColumnDescriptor column, bool fromCollect = false, bool fromGetRows = false)
-    {
-        if (column.TypeCode is NativeTypes.Text or NativeTypes.Memo)
-        {
-            // D-STRING-1 (task n7mw): the final BSTR is built straight from the encoded field bytes.
-            TextFieldRead text = recordset.Cursor.ReadText(column);
-            if (text.HasText)
-            {
-                return CallResult.OfOwnedBstr(Bstrs.FromUnits(text.Shape.Units, text, static (dest, t) => t.DecodeInto(dest)));
-            }
-            return Published(text.Result, column, recordset, fromCollect, fromGetRows);
-        }
-        return Published(recordset.Cursor.Read(column), column, recordset, fromCollect, fromGetRows);
-    }
+    public static CallResult StoredValue(RecordsetObject recordset, ColumnDescriptor column, bool fromCollect = false, bool fromGetRows = false) =>
+        DaoFieldValueCodec.ReadStoredValue(recordset.Cursor, column, recordset, fromCollect, fromGetRows);
 
     /// <summary>A failure from DAO.Field with an IErrorInfo, as Value failures are published (R-ERR-1 ERR-EXCEP).</summary>
     private static CallResult FieldFailure(int number, string description) =>
@@ -5113,122 +5062,10 @@ internal sealed unsafe class FieldObject : DaoObject
     }
 
     /// <summary>The published result of a field read that is not borrowed text.</summary>
-    internal static CallResult Published(FieldResult read, ColumnDescriptor column, RecordsetObject? recordset = null, bool fromCollect = false, bool fromGetRows = false)
-    {
-        if (read.Failure == CursorFailure.NoCurrentRecord)
-        {
-            // evidence/r-q109-ready-gate/sort-memo-indexing-and-collation-corners-accdb-mdb (88d96758fb.a1 calls 80, 161, 268):
-            // Recordset.Collect on no current record (e.g., after Seek NoMatch) fails 3021 ("No current record.") from
-            // "DAO.Recordset" without IErrorInfo, whereas Field.Value fails 3021 from "DAO.Field" with IErrorInfo.
-            return fromCollect
-                ? CallResult.Fail(Failure.Dao(3021, "DAO.Recordset", DaoErrors.NoCurrentRecord))
-                : FieldFailure(3021, DaoErrors.NoCurrentRecord);
-        }
-        if (read.Failure == CursorFailure.DeletedRecord)
-        {
-            return FieldFailure(3167, DaoErrors.RecordDeleted);
-        }
-        if (!read.Succeeded)
-        {
-            return CallResult.Fail(Failure.NotImplemented($"Field.Value when the row cannot be read: {read.Failure} {read.Detail}"));
-        }
-        if (read.Value.Kind == NativeKind.CalculatedError)
-        {
-            return read.Value.Integer switch
-            {
-                6 => FieldFailure(6, "Overflow"),
-                11 => FieldFailure(11, "Division by zero"),
-                13 => FieldFailure(13, "Type mismatch"),
-                _ => CallResult.Fail(Failure.NotModelled("NotModelled.CalculatedError", $"calculated error {read.Value.Integer} is not recorded")),
-            };
-        }
-        if (Scalar(read.Value) is { } scalar)
-        {
-            return scalar;
-        }
-        if (read.Value.Kind == NativeKind.Decimal && DecimalRefusal(read.Value.Decimal, column) is { } refused)
-        {
-            return refused;
-        }
-        if (read.Value.Kind == NativeKind.ExtendedDateTime
-            && read.Value.Bytes is { Length: ExtendedDateTimeCodec.PayloadBytes } dt2Bytes
-            && !ExtendedDateTimeCodec.TryDecode(dt2Bytes, out _))
-        {
-            // evidence/r-q87-ready-gate/dao-readback-corrupt-dt2-and-indexed-ado-dt2-accdb (1f7121b281.a1 #251, #340, #355):
-            // reading a non-ASCII 42-byte raw DBTIMESTAMP payload via DAO Table-type (type 1) Field.Value on ACCDB
-            // returns a null-pointer VT_BSTR (display "null BSTR pointer") with zero DBEngine.Errors.
-            if (!fromCollect && !fromGetRows && recordset is { RecordsetType: 1, Database.Profile.IsAce: true })
-            {
-                return CallResult.Of(OwnedVariant.NullBstr());
-            }
-            return CallResult.Fail(Failure.NotModelled(
-                "NotModelled.DaoNonAsciiDateTime2Read",
-                "Reading a non-ASCII 42-byte ExtendedDateTime payload via this DAO Recordset path is not recorded"));
-        }
-        return Project(read.Value) is { } value ? CallResult.Of(value) : CallResult.Fail(Failure.NotImplemented($"Field.Value of a {read.Value.Kind} value"));
-    }
+    internal static CallResult Published(FieldResult read, ColumnDescriptor column, RecordsetObject? recordset = null, bool fromCollect = false, bool fromGetRows = false) =>
+        DaoFieldValueCodec.Published(read, column, recordset, fromCollect, fromGetRows);
 
-    /// <summary>
-    /// The VARIANT of a native value (R-ORACLE-1 FMT1-FAMILIES), first the kinds that own no resource, written inline to
-    /// the caller's slot without an allocation (task 6p9q): Null, Yes/No BOOL, Byte UI1, Integer I2, Long I4, Currency
-    /// CY, Single R4, Double R8, Date DATE. The others are in <see cref="Project"/>.
-    /// </summary>
-    private static CallResult? Scalar(NativeValue v) => v.Kind switch
-    {
-        NativeKind.Null => CallResult.OfScalar(VarType.Null, 0),
-        NativeKind.Boolean => CallResult.OfScalar(VarType.Bool, v.Boolean ? 0xFFFF : 0),
-        NativeKind.Byte => CallResult.OfScalar(VarType.UI1, (byte)v.Integer),
-        NativeKind.Integer => CallResult.OfScalar(VarType.I2, (ushort)(short)v.Integer),
-        NativeKind.Long => CallResult.OfScalar(VarType.I4, (uint)(int)v.Integer),
-        NativeKind.BigInt => CallResult.OfScalar(VarType.I8, v.Integer),
-        NativeKind.Currency => CallResult.OfScalar(VarType.Currency, v.Integer),
-        NativeKind.Single => CallResult.OfScalar(VarType.R4, (uint)v.Bits),
-        NativeKind.Double => CallResult.OfScalar(VarType.R8, (long)v.Bits),
-        NativeKind.DateTime => CallResult.OfScalar(VarType.Date, (long)v.Bits),
-        _ => null,
-    };
-
-    /// <summary>
-    /// The owned VARIANT of a native value that holds a resource (R-ORACLE-1 FMT1-FAMILIES): Binary and OLE a UI1 array
-    /// (an empty one reads Null), GUID the BSTR "{guid {…}}". Text and Memo BSTRs are built directly in
-    /// <see cref="Value"/>.
-    /// </summary>
-    private static OwnedVariant? Project(NativeValue v) => v.Kind switch
-    {
-        NativeKind.Decimal => OwnedVariant.FromDecimal(new DecimalValue(v.Scale, v.Decimal.Negative, v.Decimal.High32, v.Decimal.Low64)),
-        NativeKind.Binary or NativeKind.LongBinary => v.Bytes is { Length: > 0 } bytes ? ByteArray(bytes) : OwnedVariant.Null(),
-        NativeKind.Guid => OwnedVariant.FromText("{guid " + new Guid(v.Bytes!).ToString("B").ToUpperInvariant() + "}"),
-        NativeKind.ExtendedDateTime when v.Bytes is { Length: ExtendedDateTimeCodec.PayloadBytes } bytes && ExtendedDateTimeCodec.TryDecode(bytes, out ExtendedDateTimeValue dt2) =>
-            OwnedVariant.FromText(dt2.FormatDao()),
-        // An edit buffer's text cell: the owned candidate the frame keeps (a stored row's text is read in Value).
-        NativeKind.Text when v.Text is { } text => OwnedVariant.FromText(text),
-        _ => null,
-    };
-
-    /// <summary>
-    /// When a Decimal does not read as VT_DECIMAL (R-ORACLE-1 OR-WIRE, T-INT-34). A column of precision 38, which DAO
-    /// CreateField(name, 20) makes, fails every non-Null read with 3000 "Reserved error (-1038)" and an IErrorInfo
-    /// (r-dec-read/*-daofield-*); a precision from 29 to 37 is not observed; a value beyond the DECIMAL's 96 bits or scale
-    /// 28 is not modelled. A calculated Decimal has no declared precision and reads as VT_DECIMAL
-    /// (r-cplx-rebuild/calc-schema-change).
-    /// </summary>
-    private static CallResult? DecimalRefusal(NativeDecimal value, ColumnDescriptor column)
-    {
-        if (column.CalculatedResultType is null && column.NumericPrecision > 28)
-        {
-            return column.NumericPrecision == 38
-                ? FieldFailure(3000, "Reserved error (-1038); there is no message for this error.")
-                : CallResult.Fail(Failure.NotImplemented($"Field.Value of a Decimal column of precision {column.NumericPrecision} (not observed)"));
-        }
-        return value.FitsAutomation ? null : CallResult.Fail(Failure.NotImplemented($"Field.Value of a Decimal beyond VT_DECIMAL ({value.Magnitude} at scale {value.Scale})"));
-    }
-
-    internal static OwnedVariant ByteArray(byte[] bytes)
-    {
-        nint array = SafeArrays.Create(VarType.UI1, (0, bytes.Length));
-        bytes.CopyTo(new Span<byte>(SafeArrays.ElementPointer(array, 0), bytes.Length));
-        return OwnedVariant.TakeArray(array, VarType.UI1);
-    }
+    internal static OwnedVariant ByteArray(byte[] bytes) => DaoFieldValueCodec.ByteArray(bytes);
 
     protected override void OnFinalRelease()
     {

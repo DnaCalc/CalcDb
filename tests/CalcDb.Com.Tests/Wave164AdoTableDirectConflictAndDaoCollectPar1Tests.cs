@@ -148,17 +148,24 @@ public sealed unsafe class Wave164AdoTableDirectConflictAndDaoCollectPar1Tests :
             Assert.Equal(7, rows12);
             Assert.Equal(0, first12);
 
-            // Negative boundaries: >65,536 (below int.MaxValue) on 1-col and 3-col ACCDB type 8 stay refused by name (r-q105 745e81e868.a1).
-            SelectRecordsetObject rsOver = Recover<SelectRecordsetObject>(Ok(Method(db, "OpenRecordset", "SELECT ins FROM OT3", 8)));
-            AssertNotModelled(Method(rsOver, "GetRows", 65_537), "NotModelled.GetRowsCountCeiling");
-            OkVoid(Method(rsOver, "Close"));
+            // r-q124-getrows-ceiling: ACCDB type 8 admits shrunk GetRows(65_537) and enforces exact x64 3035 ceiling.
+            (int colsOver, int rowsOver, _) = RunForwardOnlyGetRows(db, "SELECT ins FROM OT3", 65_537);
+            Assert.Equal(1, colsOver);
+            Assert.Equal(256, rowsOver);
 
-            SelectRecordsetObject rs3Col = Recover<SelectRecordsetObject>(Ok(Method(db, "OpenRecordset", "SELECT ins, k, k + 1 AS k2 FROM OT3", 8)));
-            AssertNotModelled(Method(rs3Col, "GetRows", 65_537), "NotModelled.GetRowsCountCeiling");
-            OkVoid(Method(rs3Col, "Close"));
+            (int cols3, int rows3, _) = RunForwardOnlyGetRows(db, "SELECT ins, k, k + 1 AS k2 FROM OT3", 65_537);
+            Assert.Equal(3, cols3);
+            Assert.Equal(256, rows3);
 
             DispatchObject errs = Recover<DispatchObject>(Ok(Get(eng, "Errors")));
             Assert.Equal((short)0, Int16Val(Get(errs, "Count")));
+
+            // Verify exact 3035 threshold leaves Errors populated with 3035.
+            SelectRecordsetObject rsOver3035 = Recover<SelectRecordsetObject>(Ok(Method(db, "OpenRecordset", "SELECT ins, k, k + 1 AS k2 FROM OT3", 8)));
+            Failure overFail = Fail(Method(rsOver3035, "GetRows", 59_652_324));
+            Assert.Equal(FailureKind.Dao, overFail.Kind);
+            Assert.Equal(3035, overFail.Number);
+            OkVoid(Method(rsOver3035, "Close"));
         }
         finally
         {

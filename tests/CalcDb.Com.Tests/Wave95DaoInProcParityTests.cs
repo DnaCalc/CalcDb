@@ -58,9 +58,10 @@ public sealed unsafe class Wave95DaoInProcParityTests : ComManagedTestBase
 
     private static decimal DecimalValue(CallResult result)
     {
-        using OwnedVariant owned = result.Value!;
-        Assert.Equal(VarType.Decimal, owned.Pointer->Type);
-        DecimalValue d = OwnedVariant.ReadDecimal(*owned.Pointer);
+        NativeVariant cell = result.HasScalar ? result.Scalar : *result.Value!.Pointer;
+        using OwnedVariant? owned = result.Value;
+        Assert.Equal(VarType.Decimal, cell.Type);
+        DecimalValue d = OwnedVariant.ReadDecimal(cell);
         return new decimal((int)(d.Low64 & 0xFFFFFFFFUL), (int)(d.Low64 >> 32), (int)d.High32, d.Negative, d.Scale);
     }
 

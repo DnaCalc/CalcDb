@@ -119,12 +119,32 @@ public sealed class ComDatabaseSession : IPublicationTarget
     private DateTime _lastObservedDiskWriteUtc;
     private byte[]? _lastObservedDiskPage0;
     private long _lastDiskRefreshTickMs;
+    private ExternalPollThrottle? _externalPollThrottle;
+    private long _externalOsPollCount;
     private long _externalOsWriteEpoch;
     private long _fullyRefreshedExternalOsEpoch;
     private long _firstPendingExternalOsTickMs;
     private DateTime _firstPendingExternalOsWriteUtc;
     private long _testExternalWriteAdvanceMs;
     private volatile string? _recoveryQuarantineReason;
+
+    /// <summary>
+    /// Immutable poll-throttle snapshot published atomically after an external-write poll returns <see langword="false"/>
+    /// (v1.3.1 Perf-1 / C-6). Keeps <see cref="_lastDiskRefreshTickMs"/> strictly for actual refreshes while preventing
+    /// repeated <c>GetFileInformationByHandle</c> + 4 KiB page-0 <c>ReadFile</c> OS syscalls after 5 s uptime and during
+    /// <c>&lt; pageTimeoutMs</c> pending external-write windows. Storing <see cref="TimeoutMs"/> alongside
+    /// <see cref="NextPollTickMs"/> guarantees lowering <c>dbPageTimeout</c> via <c>DBEngine.SetOption</c> never oversleeps.
+    /// </summary>
+    private sealed class ExternalPollThrottle(long nextPollTickMs, int timeoutMs)
+    {
+        public readonly long NextPollTickMs = nextPollTickMs;
+        public readonly int TimeoutMs = timeoutMs;
+    }
+
+    /// <summary>Diagnostic counter incremented each time <see cref="IsPageTimeoutExpired"/> polls the OS file.</summary>
+    internal long ExternalOsPollCount => Volatile.Read(ref _externalOsPollCount);
+
+    internal void ResetExternalPollThrottle() => Volatile.Write(ref _externalPollThrottle, null);
 
     public ComDatabaseSession(
         SessionFile file,
@@ -193,16 +213,26 @@ public sealed class ComDatabaseSession : IPublicationTarget
         {
             return false;
         }
+        // Fast path (Perf-1 / C-6): 0 OS syscalls, 0 locks while within the throttle window for this or a smaller timeout.
+        ExternalPollThrottle? throttle = Volatile.Read(ref _externalPollThrottle);
+        if (throttle is not null && pageTimeoutMs >= throttle.TimeoutMs && nowTick < throttle.NextPollTickMs)
+        {
+            return false;
+        }
+        long maxObservedAgeMs = -1;
         if (_fileCoordinator is { } coord && coord.TryGetPendingExternalWriteTickMs(this, out long inProcWriteTick))
         {
-            if (nowTick - inProcWriteTick >= pageTimeoutMs)
+            long inProcAgeMs = Math.Max(0L, nowTick - inProcWriteTick);
+            if (inProcAgeMs >= pageTimeoutMs)
             {
                 return true;
             }
+            maxObservedAgeMs = inProcAgeMs;
         }
         if (_file is { } file)
         {
             ulong diskExtent = Math.Max(_extentPages, _fileCoordinator?.DiskExtentPages ?? 0UL);
+            Interlocked.Increment(ref _externalOsPollCount);
             DetectExternalOsWrite(file, ref diskExtent);
             if (TrySnapshotPendingExternalRefreshEpoch(out _))
             {
@@ -235,13 +265,32 @@ public sealed class ComDatabaseSession : IPublicationTarget
                     {
                         return true;
                     }
+                    long clampedOsAge = osAgeMs <= 0 ? 0L : (long)Math.Ceiling(osAgeMs);
+                    if (clampedOsAge > maxObservedAgeMs)
+                    {
+                        maxObservedAgeMs = clampedOsAge;
+                    }
                 }
-                if (firstDetectedTick != 0 && nowTick - firstDetectedTick + testAdvanceMs >= pageTimeoutMs)
+                if (firstDetectedTick != 0)
                 {
-                    return true;
+                    long tickAgeMs = Math.Max(0L, nowTick - firstDetectedTick + testAdvanceMs);
+                    if (tickAgeMs >= pageTimeoutMs)
+                    {
+                        return true;
+                    }
+                    if (tickAgeMs > maxObservedAgeMs)
+                    {
+                        maxObservedAgeMs = tickAgeMs;
+                    }
                 }
             }
         }
+        // Clean check: any external write arriving after nowTick cannot reach age pageTimeoutMs before nowTick + pageTimeoutMs.
+        // Pending write window: skip redundant OS syscalls until the oldest observed pending write reaches age pageTimeoutMs.
+        long remainingMs = maxObservedAgeMs >= 0
+            ? Math.Max(1L, pageTimeoutMs - maxObservedAgeMs)
+            : pageTimeoutMs;
+        Volatile.Write(ref _externalPollThrottle, new ExternalPollThrottle(nowTick + remainingMs, pageTimeoutMs));
         return false;
     }
 
@@ -254,6 +303,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
     internal void AdvanceDiskRefreshClockForTest(long elapsedMs)
     {
         Interlocked.Add(ref _lastDiskRefreshTickMs, -elapsedMs);
+        ResetExternalPollThrottle();
         _fileCoordinator?.AdvancePendingExternalWriteClockForTest(this, elapsedMs);
         if (!Exclusive && _file is { } file)
         {
@@ -1179,6 +1229,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
         ulong[] externalConflictPages = TakeExternalConflictPages();
         Volatile.Write(ref _lastDiskRefreshTickMs, Environment.TickCount64);
         Volatile.Write(ref _testExternalWriteAdvanceMs, 0);
+        ResetExternalPollThrottle();
         ExternalInvalidationReceipt fullReceipt = Cache.RefreshFromFile(pages: null);
         if (!fullReceipt.SessionClosed)
         {
@@ -1638,6 +1689,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
                         }
                     }
                     coordinator.RecordDiskWrite(this, pages, extentPages, t_activeWriteLocker, file.LastLocalWriteUtc);
+                    ResetExternalPollThrottle();
                 };
                 file.OnLocalPage0Written = page0Bytes => coordinator.RecordLocalPage0Snapshot(page0Bytes);
                 file.OnFlushed = utc =>
@@ -1647,6 +1699,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
                     {
                         _lastObservedDiskPage0 = null;
                     }
+                    ResetExternalPollThrottle();
                 };
             }
             Cache.OnWriteLockAcquired = (_, resources) =>
@@ -1728,6 +1781,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
         {
             Volatile.Write(ref _lastDiskRefreshTickMs, Environment.TickCount64);
             Volatile.Write(ref _testExternalWriteAdvanceMs, 0);
+            ResetExternalPollThrottle();
         }
 
         if ((hasPendingExternal || coordFullRefreshPending) && filterPages is null)
@@ -3181,6 +3235,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
     public string? SchemaPublished(ulong extentPages, Func<string, bool> isTableHeld, Action? onCatalogReloaded = null)
     {
         _extentPages = Math.Max(_extentPages, extentPages);
+        ResetExternalPollThrottle();
         CatalogSnapshot previous = Catalog;
         if (CatalogBootstrap.Open(Cache, Format, PageCount, out CatalogFailure? failure, readProperties: true) is not { } catalog)
         {
@@ -3890,6 +3945,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
                 _firstPendingExternalOsWriteUtc = default;
             }
         }
+        ResetExternalPollThrottle();
     }
 
     private IReadOnlyCollection<ulong> CollectUnrefreshedTargets(

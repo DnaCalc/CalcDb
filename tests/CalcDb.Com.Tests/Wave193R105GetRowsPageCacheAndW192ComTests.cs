@@ -169,8 +169,14 @@ public sealed unsafe class Wave193R105GetRowsPageCacheAndW192ComTests : IDisposa
         DaoRecordsetObject trsMax = As<DaoRecordsetObject>(Method(db, "OpenRecordset", "T6", 1));
         AssertDaoError(Method(trsMax, "GetRows", int.MaxValue), 3035, "DAO.Recordset", publishesErrorInfo: false);
         Assert.False(BoolVal(Ok(Get(trsMax, "EOF"))));
-        // Unrecorded intermediate count > 1,000,000 below int.MaxValue stays refused by name on table recordsets.
-        AssertNotModelled(Method(trsMax, "GetRows", 1_000_001), "NotModelled.GetRowsCountCeiling");
+        // r-q124-getrows-ceiling: exact 6-col x64 3035 threshold (29_826_162) and shrunk middle-band 1_000_001.
+        AssertDaoError(Method(trsMax, "GetRows", 29_826_162), 3035, "DAO.Recordset", publishesErrorInfo: false);
+        Assert.False(BoolVal(Ok(Get(trsMax, "EOF"))));
+        using (OwnedVariant midGrid = TakeArray(Ok(Method(trsMax, "GetRows", 1_000_001))))
+        {
+            Assert.Equal([(0, 6), (0, 12)], SafeArrays.Shape(midGrid.Pointer->Pointer));
+        }
+        Assert.True(BoolVal(Ok(Get(trsMax, "EOF"))));
         OkVoid(Method(trsMax, "Close"));
 
         // ACCDB T400 (calls 18..40, 241..252): 400 rows in one GetRows(4096) call and two-block 250 + 250 = 250 + 150.

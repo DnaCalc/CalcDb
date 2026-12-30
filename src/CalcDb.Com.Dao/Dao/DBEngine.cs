@@ -221,6 +221,24 @@ internal sealed class EngineState(HostBinding binding) : IPublicationTarget
     /// <summary>ACE default <c>dbPageTimeout</c> in milliseconds (evidence/r-fix-cat-txn/cat-xproc-catalog-visibility 8a01a7b908.a1 call 19).</summary>
     internal const int DefaultPageTimeoutMs = 5000;
 
+    /// <summary>
+    /// Minimum effective <c>dbPageTimeout</c> floor in milliseconds: sealed ACE 16 evidence proves
+    /// <c>SetOption(dbPageTimeout=6, 100)</c> stays stale after 300 ms
+    /// (<c>evidence/r-q100-ready-gate/lock-xproc-pessimistic-page-vs-row-and-timeout-accdb-mdb</c> <c>9e1e971ea2.a1</c>),
+    /// whereas <c>500 ms</c> and <c>1000 ms</c> refresh on schedule
+    /// (<c>evidence/r-lock-mixed-engine/lock-mixed-read-refresh-id-schema-accdb</c>).
+    /// </summary>
+    internal const int MinEffectivePageTimeoutMs = 500;
+
+    private int _pageTimeoutMs = DefaultPageTimeoutMs;
+
+    /// <summary>Current effective <c>dbPageTimeout</c> in milliseconds (option 6), configured via <c>DBEngine.SetOption(dbPageTimeout=6, value)</c>.</summary>
+    public int PageTimeoutMs => Volatile.Read(ref _pageTimeoutMs);
+
+    /// <summary>Set <c>dbPageTimeout</c> (option 6, in milliseconds); non-positive values (<c>&lt;= 0</c>) restore ACE's default (<see cref="DefaultPageTimeoutMs"/>), and positive values clamp to <see cref="MinEffectivePageTimeoutMs"/>.</summary>
+    public void SetPageTimeoutMs(int value) =>
+        Volatile.Write(ref _pageTimeoutMs, value > 0 ? Math.Max(MinEffectivePageTimeoutMs, value) : DefaultPageTimeoutMs);
+
     /// <summary>True once <c>DBEngine.Idle</c> has been called since the last <c>CreateQueryDef</c> deferred commit (<c>r-q54-excl-ddl-ix-cmd/dao-dbengine-idle-*</c>).</summary>
     internal bool IdleCalledForDeferredQueryDef { get; set; }
 
@@ -1421,7 +1439,11 @@ internal sealed unsafe class DBEngineObject : DaoObject
                     {
                         return Fail(3421, DaoErrors.ConversionError);
                     }
-                    if (option.Value == LockRetryOption)
+                    if (option.Value == PageTimeoutOption)
+                    {
+                        Engine.SetPageTimeoutMs(value);
+                    }
+                    else if (option.Value == LockRetryOption)
                     {
                         Engine.SetLockWait(Engine.LockWait with { Retries = Math.Max(0, value) });
                     }
