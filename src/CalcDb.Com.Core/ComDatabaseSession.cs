@@ -10,6 +10,8 @@ using CalcDb.Storage;
 using CalcDb.Storage.Windows;
 using CalcDb.Values.Scalar;
 using CalcDb.Values.Windows;
+using CalcDb.Sql.Planning;
+using CalcDb.Sql.Spill;
 
 namespace CalcDb.Com;
 
@@ -120,6 +122,43 @@ public sealed class ComDatabaseSession : IPublicationTarget
     /// (Master Plan <c>Perf-7</c>), invalidated whenever catalog or table schema changes.
     /// </summary>
     public ExpressionProgramCache ExpressionPrograms { get; } = new();
+
+    /// <summary>
+    /// Session-scoped bounded LRU cache of compiled, immutable SQL query plans and templates
+    /// (Master Plan <c>Perf-7</c>, W-14 Phase 4), invalidated whenever catalog or table schema changes.
+    /// </summary>
+    public PreparedPlanCache PlanCache { get; } = new();
+
+    internal long? OnDemandSpillBudgetBytesForTest { get; set; }
+
+    internal Func<ISqlTempStore>? SqlTempStoreFactoryForTest { get; set; }
+
+    internal Action<SqlExecutionOptions>? OnExecutionOptionsCreatedForTest { get; set; }
+
+    /// <summary>
+    /// Creates an on-demand spill <see cref="SqlExecutionOptions"/> carrying a resident <see cref="SqlExecutionBudget"/>
+    /// (default 64 MiB), a <see cref="LazySqlTempStore"/> backed by <see cref="TempFileSqlTempStore"/> (zero OS temp
+    /// files created unless an operator actually overflows the budget), and optionally this session's
+    /// <see cref="PlanCache"/> (Master Plan <c>Perf-6</c>/<c>Perf-7</c>, W-14 C-4). The caller owns
+    /// <see cref="SqlExecutionOptions.TempStore"/> and MUST dispose it after closing the cursor and on open failure.
+    /// </summary>
+    public SqlExecutionOptions CreateOnDemandExecutionOptions(
+        bool usePlanCache,
+        long budgetBytes = SqlExecutionOptions.DefaultOnDemandBudgetBytes)
+    {
+        long effectiveBudget = OnDemandSpillBudgetBytesForTest ?? budgetBytes;
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(effectiveBudget, 0L);
+        Func<ISqlTempStore> factory = SqlTempStoreFactoryForTest ?? (static () => new TempFileSqlTempStore());
+        SqlExecutionOptions options = new()
+        {
+            Budget = new SqlExecutionBudget(effectiveBudget),
+            TempStore = new LazySqlTempStore(factory),
+            OnDemandSpillOnly = true,
+            PlanCache = usePlanCache ? PlanCache : null,
+        };
+        OnExecutionOptionsCreatedForTest?.Invoke(options);
+        return options;
+    }
     private CalcDb.Expressions.DatabaseCollation? _collation;
     private bool _collationMade;
     private DateTime _lastObservedDiskWriteUtc;
@@ -1339,6 +1378,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
         if (!receipt.SessionClosed && receipt.InvalidatedPages.Count > 0)
         {
             ExpressionPrograms.InvalidateSchema();
+            PlanCache.InvalidateSchema();
         }
         return !receipt.SessionClosed;
     }
@@ -2582,6 +2622,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
         }
         Catalog = catalog;
         ExpressionPrograms.InvalidateSchema();
+        PlanCache.InvalidateSchema();
         _fileCoordinator?.ClearExternallyDroppedTables(this);
         _queries = null;
         _queriesFailure = null;
@@ -3181,6 +3222,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
             if (receipt.InvalidatedPages.Count > 0)
             {
                 session.ExpressionPrograms.InvalidateSchema();
+                session.PlanCache.InvalidateSchema();
             }
 
             bool nonSealPage0Changed = false;
@@ -3204,6 +3246,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
                 }
                 session.Catalog = reloadedCatalog;
                 session.ExpressionPrograms.InvalidateSchema();
+                session.PlanCache.InvalidateSchema();
                 session._queries = null;
                 session._queriesFailure = null;
                 session._relationships = null;
@@ -3260,6 +3303,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
         }
         Catalog = catalog;
         ExpressionPrograms.InvalidateSchema();
+        PlanCache.InvalidateSchema();
         RefreshLargeFileAdmission();
         _fileCoordinator?.RecordCatalogChange(this, previous, catalog, Format);
         _queries = null;
@@ -3537,6 +3581,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
     public void DisposeAll()
     {
         ExpressionPrograms.Clear();
+        PlanCache.Clear();
         List<Exception>? failures = null;
         foreach (Action step in new Action[] { DisposeEditContexts, DisposeLockFile, DisposeFile })
         {
@@ -3663,6 +3708,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
     private void RetireEditContext(int tableId)
     {
         ExpressionPrograms.InvalidateSchema();
+        PlanCache.InvalidateSchema();
         if (_editContexts is not null && _editContexts.Remove(tableId, out TableEditContext? existing))
         {
             (_retiredSemantics ??= []).Add(existing.Semantics);
@@ -3676,6 +3722,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
             return;
         }
         ExpressionPrograms.InvalidateSchema();
+        PlanCache.InvalidateSchema();
         if (_editContexts is null || _editContexts.Count == 0)
         {
             return;
@@ -3715,6 +3762,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
     private void RetireAllEditContexts()
     {
         ExpressionPrograms.InvalidateSchema();
+        PlanCache.InvalidateSchema();
         if (_editContexts is not { Count: > 0 } contexts)
         {
             return;

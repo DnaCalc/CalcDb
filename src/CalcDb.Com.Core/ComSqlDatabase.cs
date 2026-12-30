@@ -9,6 +9,7 @@ using CalcDb.Sql;
 using CalcDb.Storage;
 using CalcDb.Storage.Windows;
 using CalcDb.Values.Scalar;
+using CalcDb.Sql.Planning;
 
 namespace CalcDb.Com;
 
@@ -949,6 +950,15 @@ public class ComSqlDatabase(ISqlSessionHost host) : ISqlSchemaDatabase, IDisposa
     }
 
     public bool HasLinkedTargetSessions => _linkedTableSessions.Count > 0;
+
+    /// <summary>True when this database has resolved any external Access linked table (pooled or read-only target).</summary>
+    public bool HasAnyLinkedTables => _linkedTableSessions.Count > 0 || _linkedTableTargets.Count > 0;
+
+    /// <summary>Optional session-scoped bounded LRU <see cref="PreparedPlanCache"/> for this database host (Perf-7).</summary>
+    public virtual PreparedPlanCache? PlanCache => null;
+
+    /// <summary>Monotonic catalog schema generation backing <see cref="PlanCache"/> invalidation (Perf-7).</summary>
+    public virtual long SchemaGeneration => PlanCache?.CurrentSchemaGeneration ?? 0;
 
     public IEnumerable<ComDatabaseSession> ActiveLinkedSessions =>
         _linkedTableSessions.Values.Select(static v => v.Session).Distinct();

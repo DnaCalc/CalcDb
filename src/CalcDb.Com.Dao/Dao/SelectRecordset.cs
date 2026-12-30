@@ -13,6 +13,8 @@ using CalcDb.Sql;
 using CalcDb.Storage;
 using CalcDb.Values;
 using CalcDb.Values.Scalar;
+using System.Buffers;
+using CalcDb.Sql.Spill;
 
 namespace CalcDb.Com.Dao;
 
@@ -501,6 +503,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
     private ExpressionContext? _context;
     private SelectCloneFamily? _selectFamily;
     private PlanRef? _planRef;
+    private ISqlTempStore? _tempStore;
     private bool _familyPopulatedHere;
     private bool _rowZeroBookmarked;
     private bool _visitedIntermediateRow;
@@ -520,9 +523,13 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         }
     }
 
-    private sealed class PlanRef
+    internal sealed class PlanRef
     {
-        public int Count = 1;
+        private int _count = 1;
+
+        public void AddRef() => Interlocked.Increment(ref _count);
+
+        public bool Release() => Interlocked.Decrement(ref _count) == 0;
     }
 
     /// <param name="plan">The bound statement, owned by this recordset with its cursor.</param>
@@ -551,7 +558,8 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         bool hasFixedCrosstabPivotIn = false,
         IDisposable? linkedSnapshotScope = null,
         bool hasWhere = false,
-        bool isRecordedMdbR109RecordCountShape = false) : base(Decl, Vtable, database.Engine, "DAO.Recordset", new ConnectionPointHub())
+        bool isRecordedMdbR109RecordCountShape = false,
+        ISqlTempStore? tempStore = null) : base(Decl, Vtable, database.Engine, "DAO.Recordset", new ConnectionPointHub())
     {
         Database = database;
         Plan = plan;
@@ -578,8 +586,9 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         if (planRef is PlanRef sharedPlan)
         {
             _planRef = sharedPlan;
-            sharedPlan.Count++;
+            sharedPlan.AddRef();
         }
+        _tempStore = tempStore;
         _options = options;
         _joinKeys = joinKeys;
         OpenSequence = openSequence;
@@ -1434,6 +1443,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 Database, Plan, RecordsetType, _isSingleTableRowSelect, _hasOrderBy,
                 values: null,
                 out ReadView? tmpView, out PrivateOverlay? tmpOverlay, out IDisposable? tmpLinkedScope,
+                out ISqlTempStore? tmpTempStore,
                 out SqlFailure? tmpFailure, out CallResult? tmpViewRefusal);
             if (tmp is null)
             {
@@ -1469,6 +1479,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             finally
             {
                 tmp.Dispose();
+                tmpTempStore?.Dispose();
                 tmpLinkedScope?.Dispose();
                 tmpOverlay?.Dispose();
                 tmpView?.Dispose();
@@ -5146,6 +5157,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         // for 1-column non-scalar SELECTs (Text/Memo/Binary/OLE/Guid/DT2) so column 0 is never double-decoded.
         int fastStandCol = _fastScalarStandCol;
         bool canUseFastBaseRowPath = _isSingleTableRowSelect
+            && ((IExpressionRow)Cursor).Source(0) is RowReader
             && _snapshotRows is null
             && !Database.Sql.HasLinkedTargetSessions
             && AfterRollbackState == SelectAfterRollback.None
@@ -5169,8 +5181,150 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 fastColumns[c] = resultColumns[c].SourceColumn!.Column;
             }
         }
+        bool hasAccdbSnapshotOleColumn = false;
+        bool canUseCursorBulkPath = !canUseFastBaseRowPath
+            && !_isLazyUnorderedSnapshot
+            && _snapshotRows is null
+            && !Database.Sql.HasLinkedTargetSessions
+            && AfterRollbackState == SelectAfterRollback.None
+            && !LostCurrentAfterWhereFailure
+            && !ParentRequeried
+            && !HasPendingEdit
+            && !_deletedCurrent
+            && !ReadsNullAfterAddNewRollback
+            && !IsAppendOnly
+            && !IsOnAddedRow
+            && !_keyset.HasLiveAddedRows
+            && _deletedOrdinals is not { Count: > 0 }
+            && _deletedRows is not { Count: > 0 }
+            && _deletedJoinChildRows is not { Count: > 0 }
+            && !(Plan.IsUnion && colCount == 1 && !IsMdb && !_hasOrderBy && RecordsetType == 4)
+            && TransactionRefusal("Field.Value") is null
+            && IsBulkCursorReadable(resultColumns, IsMdb, RecordsetType, out hasAccdbSnapshotOleColumn);
         using var buffer = new DaoGetRowsBuffer();
         int rows = 0;
+        if (canUseCursorBulkPath)
+        {
+            bool cursorMoved = false;
+            bool bulkHitFallbackRowError = false;
+            NativeVariant[]? boundaryRowBuf = null;
+            try
+            {
+                while (rows < count && !Cursor.Eof)
+                {
+                    int remaining = count - rows;
+                    int startOrdinal = _selectOrdinal < 0 ? 0 : _selectOrdinal;
+                    if (buffer.TryGetWritableChunkSpan(remaining, colCount, out Span<NativeVariant> chunkSpan, out int maxChunkRows))
+                    {
+                        bool batchOk = Cursor.ReadBatch(maxChunkRows, chunkSpan, out int batchRead, out _);
+                        if (batchRead > 0)
+                        {
+                            buffer.CommitWritableSpan(batchRead * colCount);
+                            if (hasAccdbSnapshotOleColumn)
+                            {
+                                NormalizeAccdbSnapshotEmptyOleArrays(chunkSpan, batchRead, resultColumns);
+                            }
+                            rows += batchRead;
+                            cursorMoved = true;
+                            _movedSinceOpen = true;
+                            _deletedCurrent = false;
+                            _deletedCursorOrdinal = -1;
+                            _deletedAddedRowIndex = -1;
+                            _noMatch = false;
+                            if (Cursor.Bof || Cursor.Eof)
+                            {
+                                if (startOrdinal + batchRead - 1 > _maxVisitedOrdinal)
+                                {
+                                    _maxVisitedOrdinal = startOrdinal + batchRead - 1;
+                                }
+                                _selectOrdinal = -1;
+                                if (Cursor.Eof)
+                                {
+                                    _familyPopulatedHere = true;
+                                    if (_selectFamily is not null)
+                                    {
+                                        _selectFamily.FullyPopulated = true;
+                                    }
+                                    SyncEmptyAllDeleted();
+                                }
+                            }
+                            else
+                            {
+                                _selectOrdinal = startOrdinal + batchRead;
+                            }
+                        }
+                        if (!batchOk)
+                        {
+                            if (Cursor.FetchFailure is { } fetch)
+                            {
+                                if (!IsMdb
+                                    && !_isDerived
+                                    && _queryEntry is null
+                                    && _isSingleTableRowSelect
+                                    && !Plan.IsUnion
+                                    && RecordsetType == 4
+                                    && rows > 0
+                                    && !fetch.IsNotModelled
+                                    && fetch.Phase == SqlPhase.Fetch
+                                    && fetch.Number == 11)
+                                {
+                                    _lostCurrentAfterWhereFailure = true;
+                                    Engine.Record(Failure.Dao(3071, Source, DaoErrors.ExpressionTooComplex));
+                                    break;
+                                }
+                                return CallResult.Fail(Failure.NotModelled("NotModelled.GetRowsFetchFailure", "GetRows met a WHERE fetch failure while advancing (not recorded)"));
+                            }
+                            // TryReadCurrentRow failed on the current row (already cleared partial row, cursor still positioned here).
+                            // Hand off seamlessly to the single-row error-mapping loop below.
+                            bulkHitFallbackRowError = true;
+                            break;
+                        }
+                    }
+                    else
+                    {
+                        boundaryRowBuf ??= ArrayPool<NativeVariant>.Shared.Rent(colCount);
+                        Span<NativeVariant> rowSpan = boundaryRowBuf.AsSpan(0, colCount);
+                        rowSpan.Clear();
+                        if (!Cursor.TryReadCurrentRow(rowSpan, out _))
+                        {
+                            bulkHitFallbackRowError = true;
+                            break;
+                        }
+                        if (hasAccdbSnapshotOleColumn)
+                        {
+                            NormalizeAccdbSnapshotEmptyOleArrays(rowSpan, 1, resultColumns);
+                        }
+                        buffer.AddRange(rowSpan);
+                        rows++;
+                        cursorMoved = true;
+                        if (!AdvanceOneRowForGetRows(rows, out bool reachedEnd, out Failure? advanceFailure))
+                        {
+                            return CallResult.Fail(advanceFailure!);
+                        }
+                        if (reachedEnd)
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                if (boundaryRowBuf is not null)
+                {
+                    ArrayPool<NativeVariant>.Shared.Return(boundaryRowBuf, clearArray: false);
+                }
+            }
+            if (cursorMoved && !bulkHitFallbackRowError)
+            {
+                CaptureSeeChangesRow();
+            }
+            if (!bulkHitFallbackRowError)
+            {
+                int bulkOutputRows = DaoGetRowsRules.ShouldReturnUnshrunk(colCount, count, rows) ? count : rows;
+                return buffer.CompleteAndTransfer(colCount, rows, bulkOutputRows);
+            }
+        }
         while (rows < count && !IsAtEof)
         {
             int rowStart = buffer.Count;
@@ -5482,6 +5636,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 out ReadView? cloneView,
                 out PrivateOverlay? cloneOverlay,
                 out IDisposable? cloneLinkedScope,
+                out ISqlTempStore? cloneTempStore,
                 out SqlFailure? failure,
                 out CallResult? viewRefusal);
             if (cloneCursor is null)
@@ -5523,7 +5678,8 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 _selectFamily,
                 _planRef,
                 linkedSnapshotScope: cloneLinkedScope,
-                hasWhere: _hasWhere);
+                hasWhere: _hasWhere,
+                tempStore: cloneTempStore);
             if (RecordsetType == 2 && _selectFamily.FullyPopulated)
             {
                 clone.EnsureFamilyPopulation();
@@ -5673,6 +5829,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             Database, Plan, RecordsetType, _isSingleTableRowSelect, _hasOrderBy,
             values: _initialParameterValues,
             out ReadView? nextSnapshotView, out PrivateOverlay? nextSnapshotOverlay, out IDisposable? nextLinkedScope,
+            out ISqlTempStore? nextTempStore,
             out SqlFailure? failure, out CallResult? viewRefusal,
             useReadOnlyFirstView: false,
             dynamicJoinOverlay: _isUpdatableJoin,
@@ -5704,11 +5861,13 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             DiscardComplexChildStage();
         }
         SelectCursor previousCursor = Cursor;
+        ISqlTempStore? previousTempStore = _tempStore;
         PrivateOverlay? previousSnapshotOverlay = _snapshotOverlay;
         ReadView? previousSnapshotView = _snapshotView;
         IDisposable? previousLinkedScope = _linkedSnapshotScope;
         ComDatabaseSession primarySession = PrimarySession;
         Cursor = next;
+        _tempStore = nextTempStore;
         _snapshotView = nextSnapshotView;
         _snapshotOverlay = nextSnapshotOverlay;
         _linkedSnapshotScope = nextLinkedScope;
@@ -5758,6 +5917,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         ClearSnapshotRows();
         CaptureNewlyPopulatedSnapshotRows(_selectOrdinal);
         previousCursor.Dispose();
+        previousTempStore?.Dispose();
         previousLinkedScope?.Dispose();
         previousSnapshotOverlay?.Dispose();
         previousSnapshotView?.Dispose();
@@ -8005,6 +8165,80 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
     }
 
     /// <summary>
+    /// Whether <paramref name="columns"/> can be read directly through <see cref="SelectCursor.ReadBatch"/> /
+    /// <see cref="SelectCursor.TryReadCurrentRow"/> without per-cell DAO COM translation (Perf-4). Excludes
+    /// <c>Complex</c> child-recordset columns, <c>ExtendedDateTime</c> 42-byte formatting/non-ASCII guards, and
+    /// unrecorded non-Binary/non-OLE byte-array cursor types.
+    /// </summary>
+    private static bool IsBulkCursorReadable(
+        IReadOnlyList<ResultColumn> columns,
+        bool isMdb,
+        int recordsetType,
+        out bool hasAccdbSnapshotOleColumn)
+    {
+        hasAccdbSnapshotOleColumn = false;
+        if (columns.Count == 0)
+        {
+            return false;
+        }
+        bool guardNonBinaryByteArray = recordsetType == 8 || (isMdb && recordsetType != 4);
+        for (int i = 0; i < columns.Count; i++)
+        {
+            ResultColumn c = columns[i];
+            ColumnDescriptor? baseCol = c.Origin == ColumnOrigin.BaseColumn ? c.SourceColumn?.Column : null;
+            if (baseCol is { TypeCode: NativeTypes.Complex })
+            {
+                return false;
+            }
+            if (c.FieldType == 26 || baseCol is { TypeCode: NativeTypes.ExtendedDateTime })
+            {
+                return false;
+            }
+            if (!isMdb && recordsetType == 4 && baseCol is { TypeCode: NativeTypes.Ole })
+            {
+                hasAccdbSnapshotOleColumn = true;
+            }
+            if (guardNonBinaryByteArray)
+            {
+                bool isBinaryOrOleBase = baseCol is { TypeCode: NativeTypes.Binary or NativeTypes.Ole };
+                if (!isBinaryOrOleBase && (c.FieldType is 9 or 11 or 15 or null || baseCol is { TypeCode: NativeTypes.Guid }))
+                {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    /// <summary>
+    /// Normalizes 0-byte stored LONGBINARY (<c>Ole</c>) values on ACCDB snapshots to null SAFEARRAY pointers
+    /// (<c>evidence/r-q74-lab-ready-gate/empty-binary-ado-write-and-orderby-accdb</c>,
+    /// <c>evidence/r-q101-ready-gate/ado-appendchunk-and-binary-cursor-accdb</c>), matching <see cref="SelectFieldObject.ReadValue"/>.
+    /// </summary>
+    private static void NormalizeAccdbSnapshotEmptyOleArrays(Span<NativeVariant> batchCells, int rowCount, IReadOnlyList<ResultColumn> columns)
+    {
+        int colCount = columns.Count;
+        for (int c = 0; c < colCount; c++)
+        {
+            if (columns[c].Origin != ColumnOrigin.BaseColumn || columns[c].SourceColumn?.Column.TypeCode != NativeTypes.Ole)
+            {
+                continue;
+            }
+            for (int r = 0; r < rowCount; r++)
+            {
+                ref NativeVariant cell = ref batchCells[(r * colCount) + c];
+                if (cell.Vt == (ushort)(VarType.Array | VarType.UI1)
+                    && cell.Pointer != 0
+                    && SafeArrays.Shape(cell.Pointer) is [{ Lower: 0, Count: 0 }])
+                {
+                    using OwnedVariant cleanup = OwnedVariant.TakeArray(cell.Pointer, VarType.UI1);
+                    cell = new NativeVariant { Vt = (ushort)(VarType.Array | VarType.UI1), Pointer = 0 };
+                }
+            }
+        }
+    }
+
+    /// <summary>
     /// Pick the first zero-allocation fixed-width scalar base column (Byte, Integer, Long, BigInt, Currency, Single,
     /// Double, DateTime, Boolean) for standing <see cref="RowReader"/> without allocating a BSTR or SAFEARRAY
     /// (Gate 4 Finding 2). Returns -1 if no such column is projected.
@@ -8527,13 +8761,15 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             _seeChangesValues = null;
             ClearSnapshotRows();
             Cursor.Dispose();
+            _tempStore?.Dispose();
+            _tempStore = null;
             DisposeCriteria();
             if (_selectFamily is { } fam)
             {
                 fam.Live.Remove(this);
                 _selectFamily = null;
             }
-            if (_planRef is null || --_planRef.Count == 0)
+            if (_planRef is null || _planRef.Release())
             {
                 Plan.Dispose();
             }

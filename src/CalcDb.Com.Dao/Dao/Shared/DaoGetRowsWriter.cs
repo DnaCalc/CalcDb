@@ -98,6 +98,68 @@ internal unsafe struct DaoGetRowsBuffer : IDisposable
     }
 
     /// <summary>
+    /// Append a contiguous slice of owned <see cref="NativeVariant"/> cells into the chunked staging buffer,
+    /// transferring ownership without copying BSTR/SAFEARRAY payloads (Perf-4).
+    /// </summary>
+    public void AddRange(ReadOnlySpan<NativeVariant> cells)
+    {
+        int offset = 0;
+        while (offset < cells.Length)
+        {
+            if (_currentChunk is null || _currentChunkOffset == ChunkCells)
+            {
+                GrowChunk();
+            }
+            int take = Math.Min(cells.Length - offset, ChunkCells - _currentChunkOffset);
+            cells.Slice(offset, take).CopyTo(_currentChunk.AsSpan(_currentChunkOffset, take));
+            _currentChunkOffset += take;
+            _count += take;
+            offset += take;
+        }
+    }
+
+    /// <summary>
+    /// Reserves a contiguous cleared (<see cref="VarType.Empty"/>) writable span inside the current pooled chunk
+    /// for up to <paramref name="maxRows"/> complete rows of width <paramref name="colCount"/> so
+    /// <see cref="CalcDb.Sql.SelectCursor.ReadBatch"/> can write owned <see cref="NativeVariant"/> values straight
+    /// into the staging buffer without an intermediate copy (Perf-4). Returns <see langword="false"/> only when
+    /// fewer than <paramref name="colCount"/> cells remain in the current chunk (or <paramref name="colCount"/>
+    /// exceeds <see cref="ChunkCells"/>). Pair a positive read with <see cref="CommitWritableSpan(int)"/>.
+    /// </summary>
+    public bool TryGetWritableChunkSpan(int maxRows, int colCount, out Span<NativeVariant> destination, out int maxChunkRows)
+    {
+        if (maxRows <= 0 || colCount <= 0 || colCount > ChunkCells)
+        {
+            destination = default;
+            maxChunkRows = 0;
+            return false;
+        }
+        if (_currentChunk is null || _currentChunkOffset == ChunkCells)
+        {
+            GrowChunk();
+        }
+        int freeCells = ChunkCells - _currentChunkOffset;
+        int fitRows = freeCells / colCount;
+        if (fitRows <= 0)
+        {
+            destination = default;
+            maxChunkRows = 0;
+            return false;
+        }
+        maxChunkRows = Math.Min(maxRows, fitRows);
+        destination = _currentChunk.AsSpan(_currentChunkOffset, maxChunkRows * colCount);
+        destination.Clear();
+        return true;
+    }
+
+    /// <summary>Commits <paramref name="writtenCells"/> cells previously written into the span returned by <see cref="TryGetWritableChunkSpan"/>.</summary>
+    public void CommitWritableSpan(int writtenCells)
+    {
+        _currentChunkOffset += writtenCells;
+        _count += writtenCells;
+    }
+
+    /// <summary>
     /// Clear and discard all cells staged at or after <paramref name="savedCount"/> (e.g. when a row fails mid-row
     /// on Decimal(38) 3000, deleted row 3167, or an expression error), releasing every owned BSTR/SAFEARRAY.
     /// </summary>

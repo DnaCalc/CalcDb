@@ -7,6 +7,7 @@ using CalcDb.Foundation;
 using CalcDb.Format;
 using CalcDb.Sql;
 using CalcDb.Values;
+using CalcDb.Sql.Spill;
 
 namespace CalcDb.Com.Dao;
 
@@ -86,6 +87,9 @@ internal sealed unsafe class QueryDefObject : DaoObject
     private DefinitionCollection? _emptyFields;
     private PropertiesObject? _properties;
     private BoundSelect? _plan;
+    private PreboundSelectMetadata? _planMetadata;
+    private SelectRecordsetObject.PlanRef? _planRef;
+    private bool _planIsIdentitySql;
     private BoundAction? _action;
     private IReadOnlyList<ResultColumn>? _fieldSnapshot;
     private bool?[]? _fieldSnapshotUpdatable;
@@ -100,6 +104,7 @@ internal sealed unsafe class QueryDefObject : DaoObject
     private bool[] _unusableTextParameter = [];
     private int _sqlGeneration;
     private int _planGeneration = -1;
+    private long _planCacheGeneration = -1;
     private ExpressionHostContext? _planHostContext;
     private int _catalogEpoch;
     private int? _temporaryMaxRecords;
@@ -377,13 +382,13 @@ internal sealed unsafe class QueryDefObject : DaoObject
         _values = [];
         _parameterTypeMismatch = [];
         _unusableTextParameter = [];
-        _plan?.Dispose();
-        _plan = null;
+        ReleasePlan();
         ClearFieldsSnapshot();
         _action?.Dispose();
         _action = null;
         _planFailure = null;
         _planMade = false;
+        _planCacheGeneration = -1;
         _planHostContext = null;
 
         if (_parameters is null)
@@ -790,13 +795,13 @@ internal sealed unsafe class QueryDefObject : DaoObject
         _values = [];
         _parameterTypeMismatch = [];
         _unusableTextParameter = [];
-        _plan?.Dispose();
-        _plan = null;
+        ReleasePlan();
         ClearFieldsSnapshot();
         _action?.Dispose();
         _action = null;
         _planFailure = null;
         _planMade = false;
+        _planCacheGeneration = -1;
         _planHostContext = null;
 
         if (!detachParameters && _parameters is not null)
@@ -915,9 +920,29 @@ internal sealed unsafe class QueryDefObject : DaoObject
             {
                 Database.RefreshIfPageTimeoutExpired();
             }
-            Plan();
+            BoundSelect? plan = Plan();
             IReadOnlyList<NativeVariant?> openValues = EffectiveParameterValues();
-            result = SelectRoute.Open(Database, _rawSql, type, options.Value, openValues, fromTempQueryDef: _mode == QueryDefMode.Temporary);
+            if (plan is not null
+                && _planMetadata is { } tempMeta
+                && _planRef is { } tempPlanRef
+                && !_planIsIdentitySql
+                && !Database.Sql.HasAnyLinkedTables)
+            {
+                if (SelectRoute.TryOpenPrebound(Database, plan, tempMeta, tempPlanRef, type, options.Value, out CallResult preboundResult, openValues, fromTempQueryDef: _mode == QueryDefMode.Temporary))
+                {
+                    result = preboundResult;
+                }
+                else
+                {
+                    ReleasePlan();
+                    _planMade = false;
+                    result = SelectRoute.Open(Database, _rawSql, type, options.Value, openValues, fromTempQueryDef: _mode == QueryDefMode.Temporary);
+                }
+            }
+            else
+            {
+                result = SelectRoute.Open(Database, _rawSql, type, options.Value, openValues, fromTempQueryDef: _mode == QueryDefMode.Temporary);
+            }
         }
         else
         {
@@ -948,10 +973,35 @@ internal sealed unsafe class QueryDefObject : DaoObject
                 && typeDeref.Vt is (ushort)VarType.I2 or (ushort)VarType.I4
                 && type == 4
                 && (optionsMissing || (optionsDeref.Vt is (ushort)VarType.I2 or (ushort)VarType.I4 && options.Value == 0));
-            result = (EffectiveFamily is QueryFamily.Select or QueryFamily.Crosstab || (EffectiveFamily == QueryFamily.Union && (Database.Profile.IsAce ? type is 2 or 4 : type == 4) && options.Value == 0))
-                && plan is not null && QueryDefinitionCompiler.RenderSql(_query!).Text is { } text
-                ? SelectRoute.Open(Database, text, type, options.Value, openValues, name: _query!.Name, queryEntry: _query!.Entry, allowRecordedDaoBigIntParameters: allowRecordedDaoBigIntParameters)
-                : Database.OpenSaved(_query!, type, options.Value);
+            bool eligibleSavedFamily = EffectiveFamily is QueryFamily.Select or QueryFamily.Crosstab
+                || (EffectiveFamily == QueryFamily.Union && (Database.Profile.IsAce ? type is 2 or 4 : type == 4) && options.Value == 0);
+            if (eligibleSavedFamily
+                && plan is not null
+                && _planMetadata is { } savedMeta
+                && _planRef is { } savedPlanRef
+                && !_planIsIdentitySql
+                && !Database.Sql.HasAnyLinkedTables)
+            {
+                if (SelectRoute.TryOpenPrebound(Database, plan, savedMeta, savedPlanRef, type, options.Value, out CallResult preboundResult, openValues, name: _query!.Name, queryEntry: _query!.Entry, allowRecordedDaoBigIntParameters: allowRecordedDaoBigIntParameters))
+                {
+                    result = preboundResult;
+                }
+                else
+                {
+                    ReleasePlan();
+                    _planMade = false;
+                    result = QueryDefinitionCompiler.RenderSql(_query!).Text is { } refreshedText
+                        ? SelectRoute.Open(Database, refreshedText, type, options.Value, openValues, name: _query!.Name, queryEntry: _query!.Entry, allowRecordedDaoBigIntParameters: allowRecordedDaoBigIntParameters)
+                        : Database.OpenSaved(_query!, type, options.Value);
+                }
+            }
+            else
+            {
+                result = eligibleSavedFamily
+                    && plan is not null && QueryDefinitionCompiler.RenderSql(_query!).Text is { } text
+                    ? SelectRoute.Open(Database, text, type, options.Value, openValues, name: _query!.Name, queryEntry: _query!.Entry, allowRecordedDaoBigIntParameters: allowRecordedDaoBigIntParameters)
+                    : Database.OpenSaved(_query!, type, options.Value);
+            }
         }
         Opened |= result.Failure is null;
         return result;
@@ -964,9 +1014,15 @@ internal sealed unsafe class QueryDefObject : DaoObject
     /// The select or action query's SQL bound once (W-06/parser-binder-scan, W-07/actions); works for both Saved
     /// (rendered via <see cref="QuerySql"/>) and Temporary/Draft (raw SQL) QueryDefs.
     /// </summary>
+    private bool IsPlanStale =>
+        _planMade
+        && (_planGeneration != Database.SqlSchemaGeneration
+            || _planCacheGeneration != Database.Session.PlanCache.CurrentSchemaGeneration
+            || !ReferenceEquals(_planHostContext, Database.EffectiveHostContext));
+
     public BoundSelect? Plan()
     {
-        if (_planMade && (_planGeneration != Database.SqlSchemaGeneration || !ReferenceEquals(_planHostContext, Database.EffectiveHostContext)))
+        if (IsPlanStale)
         {
             bool hostContextChanged = !ReferenceEquals(_planHostContext, Database.EffectiveHostContext);
             List<(string Name, ParameterObject Param)>? priorParams = _parameters is not null
@@ -1009,12 +1065,12 @@ internal sealed unsafe class QueryDefObject : DaoObject
             _values = [];
             _parameterTypeMismatch = [];
             _unusableTextParameter = [];
-            _plan?.Dispose();
-            _plan = null;
+            ReleasePlan();
             _action?.Dispose();
             _action = null;
             _planFailure = null;
             _planMade = false;
+            _planCacheGeneration = -1;
             _planHostContext = null;
 
             BoundSelect? rebound = PlanCore();
@@ -1149,12 +1205,27 @@ internal sealed unsafe class QueryDefObject : DaoObject
             alternateNameLookup: name => exactParamNames.Find(name));
     }
 
+    private void ReleasePlan()
+    {
+        BoundSelect? plan = _plan;
+        SelectRecordsetObject.PlanRef? planRef = _planRef;
+        _plan = null;
+        _planMetadata = null;
+        _planRef = null;
+        _planIsIdentitySql = false;
+        if (plan is not null && (planRef is null || planRef.Release()))
+        {
+            plan.Dispose();
+        }
+    }
+
     private BoundSelect? PlanCore()
     {
         if (!_planMade)
         {
             _planMade = true;
             _planGeneration = Database.SqlSchemaGeneration;
+            _planCacheGeneration = Database.Session.PlanCache.CurrentSchemaGeneration;
             _planHostContext = Database.EffectiveHostContext;
             QueryFamily? family = EffectiveFamily;
             if (family is QueryFamily.Select or QueryFamily.Crosstab or QueryFamily.Union or QueryFamily.Delete or QueryFamily.Update or QueryFamily.Append or QueryFamily.MakeTable
@@ -1162,7 +1233,9 @@ internal sealed unsafe class QueryDefObject : DaoObject
             {
                 if (family is QueryFamily.Select or QueryFamily.Crosstab or QueryFamily.Union)
                 {
-                    _plan = BoundSelect.Prepare(text, Database.Sql, out _planFailure);
+                    _planIsIdentitySql = IdentitySqlParser.TryParse(text, out _, out _, out _);
+                    _plan = SelectRoute.PreparePrebound(Database, text, out _planMetadata, out _planFailure);
+                    _planRef = _plan is not null ? new SelectRecordsetObject.PlanRef() : null;
                 }
                 else
                 {
@@ -1375,7 +1448,9 @@ internal sealed unsafe class QueryDefObject : DaoObject
                     _fieldSnapshotMaterialized = true;
                     return null;
                 }
-                using SelectCursor? cursor = SelectCursor.Open(plan, Database.Sql, ResultKind.Snapshot, parameters: null, out SqlFailure? openFail);
+                SqlExecutionOptions execOptions = Database.Session.CreateOnDemandExecutionOptions(usePlanCache: Database.Sql.PlanCache is not null);
+                using ISqlTempStore? tempStore = execOptions.TempStore;
+                using SelectCursor? cursor = SelectCursor.Open(plan, Database.Sql, ResultKind.Snapshot, parameters: null, execOptions, out SqlFailure? openFail);
                 if (cursor is null)
                 {
                     return openFail switch
@@ -1668,7 +1743,7 @@ internal sealed unsafe class QueryDefObject : DaoObject
     {
         if (_parameters is { } existing)
         {
-            if (_planMade && (_planGeneration != Database.SqlSchemaGeneration || !ReferenceEquals(_planHostContext, Database.EffectiveHostContext)))
+            if (IsPlanStale)
             {
                 Plan();
             }
