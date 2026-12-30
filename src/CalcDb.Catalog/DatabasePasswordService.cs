@@ -129,9 +129,9 @@ public static class DatabasePasswordService
         }
 
         byte[] currentPage0;
-        using (PagePin? pin0 = new PageSource(cache, workspace).Pin(0).Pin)
+        using (PinLeaseResult pin0 = new PageSource(cache, workspace).PinLease(0))
         {
-            if (pin0 is null)
+            if (!pin0.Succeeded)
             {
                 return new NewPasswordOutcome(null, null, "NotModelled.NewPassword", "page 0 could not be pinned");
             }
@@ -221,8 +221,8 @@ public static class DatabasePasswordService
             && catalog.ByName(tablesContainer, "MSysACEs").Single is { } acesEntry
             && TableDefSegmentView.Open((uint)acesEntry.Id, p =>
             {
-                using PagePin? pin = source.Pin(p).Pin;
-                return pin?.Bytes.ToArray();
+                using PinLeaseResult pin = source.PinLease(p);
+                return pin.Succeeded ? pin.Bytes.ToArray() : null;
             }, d, 64, out _) is { } acesView
             && TableDefDecoder.Decode(acesView, (uint)acesEntry.Id, d, out _) is { } acesTable)
         {
@@ -330,8 +330,8 @@ public static class DatabasePasswordService
                 {
                     continue;
                 }
-                using PagePin? pagePin = source.Pin(row.Data.Page).Pin;
-                if (pagePin is null || DataPages.CheckedSlot(pagePin.Bytes, row.Data.Row, d, out failure) is not { } slot)
+                using PinLeaseResult pagePin = source.PinLease(row.Data.Page);
+                if (!pagePin.Succeeded || DataPages.CheckedSlot(pagePin.Bytes, row.Data.Row, d, out failure) is not { } slot)
                 {
                     failure ??= $"could not pin page {row.Data.Page}";
                     return false;
@@ -434,8 +434,8 @@ public static class DatabasePasswordService
             && catalog.ByName(tablesContainer, "MSysACEs").Single is { } acesEntry
             && TableDefSegmentView.Open((uint)acesEntry.Id, p =>
             {
-                using PagePin? pin = source.Pin(p).Pin;
-                return pin?.Bytes.ToArray();
+                using PinLeaseResult pin = source.PinLease(p);
+                return pin.Succeeded ? pin.Bytes.ToArray() : null;
             }, d, 64, out _) is { } acesView
             && TableDefDecoder.Decode(acesView, (uint)acesEntry.Id, d, out _) is { } acesTable)
         {

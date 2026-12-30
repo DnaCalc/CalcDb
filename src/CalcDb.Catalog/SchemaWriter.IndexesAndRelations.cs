@@ -2949,8 +2949,8 @@ public sealed partial class SchemaWriter
             return false;
         }
         uint dataPage = freePages[0];
-        using PagePin? dataPin = source.Pin(dataPage).Pin;
-        if (dataPin is null)
+        using PinLeaseResult dataPin = source.PinLease(dataPage);
+        if (!dataPin.Succeeded)
         {
             work.Fail($"MSysObjects data page {dataPage} could not be pinned");
             return false;
@@ -2987,8 +2987,8 @@ public sealed partial class SchemaWriter
 
         foreach (PhysicalIndex pi in objects.PhysicalIndexes)
         {
-            using PagePin? idxPin = source.Pin(pi.RootPage).Pin;
-            if (idxPin is null)
+            using PinLeaseResult idxPin = source.PinLease(pi.RootPage);
+            if (!idxPin.Succeeded)
             {
                 work.Fail($"MSysObjects index page {pi.RootPage} could not be pinned");
                 return false;

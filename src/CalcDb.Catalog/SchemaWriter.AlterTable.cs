@@ -3780,8 +3780,8 @@ public sealed partial class SchemaWriter
     {
         var work = new Work(p);
         var source = new PageSource(_cache, p.Overlay);
-        using PagePin? tdefPin = source.Pin(tdefFirstPage).Pin;
-        if (tdefPin is null)
+        using PinLeaseResult tdefPin = source.PinLease(tdefFirstPage);
+        if (!tdefPin.Succeeded)
         {
             return NotWritten($"{entry.Name} TableDef page {tdefFirstPage} could not be pinned");
         }
@@ -3790,8 +3790,8 @@ public sealed partial class SchemaWriter
         {
             return NotWritten(tdefFail!);
         }
-        using PagePin? objPin = source.Pin(entry.Root.Page).Pin;
-        if (objPin is null)
+        using PinLeaseResult objPin = source.PinLease(entry.Root.Page);
+        if (!objPin.Succeeded)
         {
             return NotWritten($"MSysObjects page {entry.Root.Page} could not be pinned");
         }

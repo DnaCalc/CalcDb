@@ -3161,8 +3161,8 @@ public sealed partial class SchemaWriter
                 }
                 uint oldPage = shrinkSingle.First.Page;
                 byte oldSlot = shrinkSingle.First.Row;
-                using PagePin? oldPin = source.Pin(oldPage).Pin;
-                if (oldPin is null)
+                using PinLeaseResult oldPin = source.PinLease(oldPage);
+                if (!oldPin.Succeeded)
                 {
                     work.Fail($"MSysObjects.LvProp LVAL page {oldPage} could not be pinned");
                     return false;
@@ -3226,8 +3226,8 @@ public sealed partial class SchemaWriter
                     }
                     if (targetPage == oldPage)
                     {
-                        using PagePin? oldPin = source.Pin(oldPage).Pin;
-                        if (oldPin is null)
+                        using PinLeaseResult oldPin = source.PinLease(oldPage);
+                        if (!oldPin.Succeeded)
                         {
                             work.Fail($"MSysObjects.LvProp LVAL page {oldPage} could not be pinned");
                             return false;
@@ -3263,8 +3263,8 @@ public sealed partial class SchemaWriter
                         byte writtenSlot;
                         if (targetPage is { } dstPage)
                         {
-                            using PagePin? dstPin = source.Pin(dstPage).Pin;
-                            if (dstPin is null)
+                            using PinLeaseResult dstPin = source.PinLease(dstPage);
+                            if (!dstPin.Succeeded)
                             {
                                 work.Fail($"MSysObjects.LvProp LVAL page {dstPage} could not be pinned");
                                 return false;
@@ -3317,8 +3317,8 @@ public sealed partial class SchemaWriter
                             writtenSlot = newSlot;
                         }
 
-                        using PagePin? oldPin = source.Pin(oldPage).Pin;
-                        if (oldPin is null)
+                        using PinLeaseResult oldPin = source.PinLease(oldPage);
+                        if (!oldPin.Succeeded)
                         {
                             work.Fail($"MSysObjects.LvProp LVAL page {oldPage} could not be pinned");
                             return false;
@@ -3379,8 +3379,8 @@ public sealed partial class SchemaWriter
                     {
                         return false;
                     }
-                    using PagePin? oldPin = source.Pin(oldPage).Pin;
-                    if (oldPin is null)
+                    using PinLeaseResult oldPin = source.PinLease(oldPage);
+                    if (!oldPin.Succeeded)
                     {
                         work.Fail($"MSysObjects.LvProp LVAL page {oldPage} could not be pinned");
                         return false;
@@ -3670,8 +3670,8 @@ public sealed partial class SchemaWriter
                 }
                 uint oldPage = oldSingle.First.Page;
                 byte oldSlot = oldSingle.First.Row;
-                using PagePin? oldPin = source.Pin(oldPage).Pin;
-                if (oldPin is null)
+                using PinLeaseResult oldPin = source.PinLease(oldPage);
+                if (!oldPin.Succeeded)
                 {
                     work.Fail($"MSysObjects.LvProp LVAL page {oldPage} could not be pinned");
                     return false;
@@ -3684,8 +3684,8 @@ public sealed partial class SchemaWriter
                 }
                 if (!DataPages.IsEmpty(oldCopy, _d, lval: true))
                 {
-                    using PagePin? freeMapPin = source.Pin(lvMaps.FreeMap.Page).Pin;
-                    if (freeMapPin is null)
+                    using PinLeaseResult freeMapPin = source.PinLease(lvMaps.FreeMap.Page);
+                    if (!freeMapPin.Succeeded)
                     {
                         work.Fail($"MSysObjects.LvProp FreeMap page {lvMaps.FreeMap.Page} could not be pinned");
                         return false;
@@ -3818,9 +3818,9 @@ public sealed partial class SchemaWriter
             // evidence/r-q107-ready-gate/ddl-alter-column-and-constraint-edges-accdb-mdb (12d4695c51.a1 accdb-after-g1-addcol
             // TAddPop_Ado step 2): when an overflowed MSysObjects row shrinks (e.g., LvProp moves to LVAL) so it fits back
             // onto its root page, un-overflow it back onto row.Root and delete/release its emptied overflow-target page.
-            using (PagePin? rootPin = source.Pin(objectRow.Page).Pin)
+            using (PinLeaseResult rootPin = source.PinLease(objectRow.Page))
             {
-                if (rootPin is null)
+                if (!rootPin.Succeeded)
                 {
                     work.Fail($"MSysObjects root data page {objectRow.Page} could not be pinned");
                     return false;
@@ -3832,9 +3832,9 @@ public sealed partial class SchemaWriter
                     return false;
                 }
             }
-            using (PagePin? targetPin = source.Pin(existingDataRow.Page).Pin)
+            using (PinLeaseResult targetPin = source.PinLease(existingDataRow.Page))
             {
-                if (targetPin is null)
+                if (!targetPin.Succeeded)
                 {
                     work.Fail($"MSysObjects overflow target page {existingDataRow.Page} could not be pinned");
                     return false;
@@ -3879,9 +3879,9 @@ public sealed partial class SchemaWriter
             }
         }
         bool fitsInPlace;
-        using (PagePin? objPagePin = source.Pin(objectRow.Page).Pin)
+        using (PinLeaseResult objPagePin = source.PinLease(objectRow.Page))
         {
-            if (objPagePin is null)
+            if (!objPagePin.Succeeded)
             {
                 work.Fail($"MSysObjects data page {objectRow.Page} could not be pinned");
                 return false;
@@ -3914,9 +3914,9 @@ public sealed partial class SchemaWriter
         RowLocator? overflowTargetLoc = null;
         foreach (uint candidate in objFreePages)
         {
-            using (PagePin? candPin = source.Pin(candidate).Pin)
+            using (PinLeaseResult candPin = source.PinLease(candidate))
             {
-                if (candPin is not null
+                if (candPin.Succeeded
                     && candPin.Bytes.Length == _d.PageSize
                     && candPin.Bytes[_d.DataPage.Kind.Offset] == 0x01
                     && !DataPages.IsLvalPage(candPin.Bytes, _d)

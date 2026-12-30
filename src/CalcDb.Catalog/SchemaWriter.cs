@@ -766,8 +766,8 @@ public sealed partial class SchemaWriter
 
     private static byte[]? PinCopy(PageSource source, ulong page)
     {
-        using PagePin? pin = source.Pin(page).Pin;
-        return pin?.Bytes.ToArray();
+        using PinLeaseResult pin = source.PinLease(page);
+        return pin.Succeeded ? pin.Bytes.ToArray() : null;
     }
 
     private static void Set(TableDefinition table, NativeValue[] row, string column, NativeValue value) => row[Ordinal(table, column)] = value;

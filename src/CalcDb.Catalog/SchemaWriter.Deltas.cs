@@ -272,8 +272,8 @@ public sealed partial class SchemaWriter
             {
                 return true;
             }
-            using PagePin? pin = source.Pin(candidate).Pin;
-            if (pin is null)
+            using PinLeaseResult pin = source.PinLease(candidate);
+            if (!pin.Succeeded)
             {
                 work.Fail($"MSysObjects.LvProp LVAL page {candidate} could not be pinned");
                 return false;
@@ -314,8 +314,8 @@ public sealed partial class SchemaWriter
         List<(uint Page, int FreeBytes)> withRoom = [];
         foreach (uint candidate in freePages)
         {
-            using PagePin? pin = source.Pin(candidate).Pin;
-            if (pin is not null && DataPages.IsLvalPage(pin.Bytes, _d))
+            using PinLeaseResult pin = source.PinLease(candidate);
+            if (pin.Succeeded && DataPages.IsLvalPage(pin.Bytes, _d))
             {
                 lvalFree.Add(candidate);
                 int freeBytes = (int)_d.DataPage.FreeCount.Read(pin.Bytes);
@@ -356,8 +356,8 @@ public sealed partial class SchemaWriter
             {
                 return true;
             }
-            using PagePin? pin = source.Pin(candidate).Pin;
-            if (pin is null)
+            using PinLeaseResult pin = source.PinLease(candidate);
+            if (!pin.Succeeded)
             {
                 work.Fail($"MSysObjects.LvProp LVAL page {candidate} could not be pinned");
                 return false;
@@ -407,8 +407,8 @@ public sealed partial class SchemaWriter
                 failure = $"MSysObjects.LvProp LVAL chain loops back to page {cur.Page}";
                 return false;
             }
-            using PagePin? pin = source.Pin(cur.Page).Pin;
-            if (pin is null || !DataPages.IsLvalPage(pin.Bytes, d))
+            using PinLeaseResult pin = source.PinLease(cur.Page);
+            if (!pin.Succeeded || !DataPages.IsLvalPage(pin.Bytes, d))
             {
                 failure = $"MSysObjects.LvProp LVAL chain page {cur.Page} is missing or not an LVAL page";
                 return false;
@@ -504,8 +504,8 @@ public sealed partial class SchemaWriter
 
     private bool ApplyMapBit(Work work, PrivateOverlay overlay, RowLocator map, uint page, bool member, out string? failure)
     {
-        using PagePin? pin = new PageSource(_cache, overlay).Pin(map.Page).Pin;
-        if (pin is null)
+        using PinLeaseResult pin = new PageSource(_cache, overlay).PinLease(map.Page);
+        if (!pin.Succeeded)
         {
             failure = $"map page {map.Page} could not be pinned";
             work.Fail(failure);
@@ -1713,8 +1713,8 @@ public sealed partial class SchemaWriter
             {
                 wasOldInFreeMap = true;
             }
-            using PagePin? pin = source.Pin(candidate).Pin;
-            if (pin is not null && DataPages.IsLvalPage(pin.Bytes, _d))
+            using PinLeaseResult pin = source.PinLease(candidate);
+            if (pin.Succeeded && DataPages.IsLvalPage(pin.Bytes, _d))
             {
                 lvalFree.Add(candidate);
                 int freeBytes = (int)_d.DataPage.FreeCount.Read(pin.Bytes);

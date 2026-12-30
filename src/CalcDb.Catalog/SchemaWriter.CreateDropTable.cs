@@ -2977,8 +2977,8 @@ public sealed partial class SchemaWriter
             failure = travFail?.Predicate ?? "usage map could not be read";
             return null;
         }
-        using PagePin? pin = source.Pin(map.Page).Pin;
-        if (pin is not null && DataPages.CheckedSlot(pin.Bytes, map.Row, _d, out _) is { } slotView)
+        using PinLeaseResult pin = source.PinLease(map.Page);
+        if (pin.Succeeded && DataPages.CheckedSlot(pin.Bytes, map.Row, _d, out _) is { } slotView)
         {
             MapDeclaration? decl = MapDeclaration.Decode(pin.Bytes.Slice(slotView.Start, slotView.Length), _d, out _);
             if (decl is { IsInline: false })
@@ -3029,8 +3029,8 @@ public sealed partial class SchemaWriter
     {
         extraBitmapPages = [];
         var source = new PageSource(_cache, _overlay);
-        using PagePin? pin = source.Pin(freeMap.Page).Pin;
-        if (pin is null)
+        using PinLeaseResult pin = source.PinLease(freeMap.Page);
+        if (!pin.Succeeded)
         {
             failure = $"{label}: map page {freeMap.Page} could not be pinned";
             return false;
@@ -3863,8 +3863,8 @@ public sealed partial class SchemaWriter
                 // mdb-after-commit page 23): dropping an existing persisted table whose TDEF was edited earlier in the same
                 // BeginTrans (e.g. DROP INDEX IX_DropMe ON TDropMe -> DROP TABLE TDropMe) discards the in-txn TDEF rewrite
                 // and publishes the pre-txn base TDEF bytes with byte 0 patched to 0x08 (DroppedTableDefKind).
-                using PagePin? basePin = _cache.Pin(plan.Table.FirstPage).Pin;
-                if (basePin is null)
+                using PinLeaseResult basePin = _cache.PinLease(plan.Table.FirstPage);
+                if (!basePin.Succeeded)
                 {
                     return NotWritten($"base TableDef page {plan.Table.FirstPage} could not be pinned for transactional DROP TABLE");
                 }
