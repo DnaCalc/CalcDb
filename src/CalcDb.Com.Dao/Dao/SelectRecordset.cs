@@ -267,7 +267,9 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
 
     private readonly bool _isMaterializedSnapshot;
     private readonly bool _isLazyUnorderedSnapshot;
-    private readonly bool _isZeroCopyEpochSnapshot;
+    private readonly bool _canUseZeroCopyEpochSnapshot;
+    private bool _isZeroCopyEpochSnapshot;
+    private readonly int _fastScalarStandCol;
     private List<LazySnapshotEpoch>? _snapshotEpochs;
     private int _snapshotCapturedCount;
     private int _lastIsolatedSnapshotOrdinal = -1;
@@ -619,11 +621,13 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             && !SelectRoute.ProjectsMemoOrOle(plan);
         FromTempQueryDef = fromTempQueryDef;
         HasFixedCrosstabPivotIn = hasFixedCrosstabPivotIn;
-        _isZeroCopyEpochSnapshot = _isLazyUnorderedSnapshot
+        _canUseZeroCopyEpochSnapshot = _isLazyUnorderedSnapshot
             && singleTableRowSelect
             && plan.Sources.Count == 1
             && plan.Sources[0].Table is not null
             && AllSimpleBaseColumns(cursor.Columns);
+        _isZeroCopyEpochSnapshot = _canUseZeroCopyEpochSnapshot;
+        _fastScalarStandCol = FindZeroAllocStandColumn(cursor.Columns);
         _snapshotEpochs = _isZeroCopyEpochSnapshot ? [] : null;
         _snapshotRows = _isLazyUnorderedSnapshot && !_isZeroCopyEpochSnapshot ? [] : null;
         bool candidateJoin = !singleTableRowSelect
@@ -5083,9 +5087,13 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             Database.RefreshIfPageTimeoutExpired();
         }
         // Hoist invariant recordset guards out of the (row, col) loop (v1.3.1 Perf-4):
-        // when reading a pure base-column single-table local SELECT with no rollback/edit/added-row state,
+        // when reading a pure base-column single-table local SELECT with no rollback/edit/added-row/fallback-rows state,
         // stand RowReader once per row and decode Text/Memo/Decimal/scalars directly via DaoFieldValueCodec.
+        // Gate 4 Finding 1 & 2: require _snapshotRows is null (respecting RegisterView fallback isolation) and disable
+        // for 1-column non-scalar SELECTs (Text/Memo/Binary/OLE/Guid/DT2) so column 0 is never double-decoded.
+        int fastStandCol = _fastScalarStandCol;
         bool canUseFastBaseRowPath = _isSingleTableRowSelect
+            && _snapshotRows is null
             && !Database.Sql.HasLinkedTargetSessions
             && AfterRollbackState == SelectAfterRollback.None
             && !LostCurrentAfterWhereFailure
@@ -5096,8 +5104,8 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             && !IsAppendOnly
             && !_keyset.HasLiveAddedRows
             && AllSimpleBaseColumns(Cursor.Columns)
+            && (fastStandCol >= 0 || colCount > 1)
             && TransactionRefusal("Field.Value") is null;
-        int fastStandCol = -1;
         ColumnDescriptor[]? fastColumns = null;
         IReadOnlyList<ResultColumn> resultColumns = Cursor.Columns;
         if (canUseFastBaseRowPath)
@@ -5105,12 +5113,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             fastColumns = new ColumnDescriptor[colCount];
             for (int c = 0; c < colCount; c++)
             {
-                ColumnDescriptor col = resultColumns[c].SourceColumn!.Column;
-                fastColumns[c] = col;
-                if (fastStandCol < 0 && col.TypeCode is not (NativeTypes.Text or NativeTypes.Memo or NativeTypes.Numeric or NativeTypes.Complex))
-                {
-                    fastStandCol = c;
-                }
+                fastColumns[c] = resultColumns[c].SourceColumn!.Column;
             }
         }
         using var buffer = new DaoGetRowsBuffer();
@@ -7949,6 +7952,25 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
     }
 
     /// <summary>
+    /// Pick the first zero-allocation fixed-width scalar base column (Byte, Integer, Long, BigInt, Currency, Single,
+    /// Double, DateTime, Boolean) for standing <see cref="RowReader"/> without allocating a BSTR or SAFEARRAY
+    /// (Gate 4 Finding 2). Returns -1 if no such column is projected.
+    /// </summary>
+    private static int FindZeroAllocStandColumn(IReadOnlyList<ResultColumn> columns)
+    {
+        for (int i = 0; i < columns.Count; i++)
+        {
+            if (columns[i] is { Origin: ColumnOrigin.BaseColumn, SourceColumn: { SourceIndex: 0, Column: { CalculatedResultType: null } col } }
+                && col.TypeCode is NativeTypes.Boolean or NativeTypes.Byte or NativeTypes.Integer or NativeTypes.Long
+                    or NativeTypes.BigInt or NativeTypes.Currency or NativeTypes.Single or NativeTypes.Double or NativeTypes.DateTime)
+            {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    /// <summary>
     /// Retain newly populated rows of an unordered ACCDB single-table SELECT snapshot (docs/work/qualified.md R-CURSOR-1
     /// CUR-POP; evidence/r-q2-cursor-dao/pop-snapshot-select-noorder-big):
     /// <list type="bullet">
@@ -7998,11 +8020,10 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 _snapshotCapturedCount = populated;
                 return;
             }
-            if (_snapshotEpochs.Count > 0)
-            {
-                return;
-            }
-            _snapshotRows ??= [];
+            // Gate 4 Finding 1: if RegisterView() fails even after earlier epochs existed, materialize all existing
+            // epoch rows [0, _snapshotCapturedCount) from their retained ReadViews into _snapshotRows, dispose all
+            // epochs, disable zero-copy epoch mode, and fall through to materialize the new tail cleanly without gaps.
+            MaterializeExistingEpochsToFallbackRows(currentOrdinal);
         }
         if (_snapshotRows is null)
         {
@@ -8128,13 +8149,119 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         return null;
     }
 
+    private void MaterializeExistingEpochsToFallbackRows(int currentOrdinal)
+    {
+        _snapshotRows ??= [];
+        int existingCount = _snapshotCapturedCount;
+        if (existingCount > 0 && _snapshotEpochs is { Count: > 0 })
+        {
+            bool wasBof = Cursor.Bof;
+            bool wasEof = Cursor.Eof;
+            int colCount = Cursor.Columns.Count;
+            int savedSelectOrdinal = _selectOrdinal;
+            bool positioned = (!wasBof && !wasEof && Cursor.CurrentOrdinal == 0)
+                || Cursor.TryJumpToObserved(0, preserveNoMatch: true)
+                || Cursor.MoveFirst() is MoveOutcome.Moved or MoveOutcome.ReachedBoundary;
+            if (positioned)
+            {
+                for (int i = 0; i < existingCount; i++)
+                {
+                    if (i > 0 && Cursor.MoveNext() != MoveOutcome.Moved)
+                    {
+                        break;
+                    }
+                    _selectOrdinal = i;
+                    var cells = new (NativeVariant Value, SqlFailure? Failure)[colCount];
+                    if (TryResolveIsolatedSnapshotReaderForCurrentRow(out RowReader? isoReader) && isoReader is not null)
+                    {
+                        for (int c = 0; c < colCount; c++)
+                        {
+                            ResultColumn rc = Cursor.Columns[c];
+                            CallResult cr = DaoFieldValueCodec.ReadSelectBaseColumnFromReader(isoReader, rc.SourceColumn!.Column, rc, this, fromCollect: false, fromGetRows: false);
+                            if (cr.Failure is { } fail)
+                            {
+                                SqlFailure sf;
+                                if (fail.Kind == FailureKind.NotModelled)
+                                {
+                                    int sep = fail.Description.IndexOf(':');
+                                    string tag = sep > 0 ? fail.Description[..sep] : "NotModelled.FieldType";
+                                    sf = SqlFailure.Open(SqlPhase.Read, tag, fail.Description);
+                                }
+                                else
+                                {
+                                    sf = SqlFailure.Ace(SqlPhase.Read, fail.Number, fail.Description);
+                                }
+                                cells[c] = (default, sf);
+                            }
+                            else
+                            {
+                                cells[c] = (DaoFieldValueCodec.TakeCell(cr), null);
+                            }
+                        }
+                    }
+                    else
+                    {
+                        for (int c = 0; c < colCount; c++)
+                        {
+                            if (Cursor.Read(c, out NativeVariant v, out SqlFailure? f))
+                            {
+                                cells[c] = (CopySnapshotVariant(v), null);
+                            }
+                            else
+                            {
+                                cells[c] = (default, f);
+                            }
+                        }
+                    }
+                    _snapshotRows.Add(cells);
+                }
+            }
+            _selectOrdinal = savedSelectOrdinal;
+            if (wasEof)
+            {
+                Cursor.MoveLast();
+                Cursor.MoveNext();
+            }
+            else if (wasBof)
+            {
+                Cursor.MoveFirst();
+                Cursor.MovePrevious();
+            }
+            else if (currentOrdinal >= 0 && Cursor.CurrentOrdinal != currentOrdinal)
+            {
+                if (!Cursor.TryJumpToObserved(currentOrdinal, preserveNoMatch: true))
+                {
+                    if (Cursor.MoveFirst() == MoveOutcome.Moved && currentOrdinal > 0)
+                    {
+                        Cursor.Move(currentOrdinal);
+                    }
+                }
+            }
+        }
+        if (_snapshotEpochs is { Count: > 0 })
+        {
+            for (int i = _snapshotEpochs.Count - 1; i >= 0; i--)
+            {
+                _snapshotEpochs[i].Dispose();
+            }
+            _snapshotEpochs.Clear();
+        }
+        _snapshotCapturedCount = 0;
+        _lastIsolatedSnapshotOrdinal = -1;
+        _lastIsolatedSnapshotRowId = null;
+        _isZeroCopyEpochSnapshot = false;
+    }
+
     private RowId? ResolveIsolatedSnapshotRowId()
     {
         if (_lastIsolatedSnapshotOrdinal == _selectOrdinal && _lastIsolatedSnapshotRowId is { } cached)
         {
             return cached;
         }
-        _ = Cursor.Read(0, out _, out _);
+        // Gate 4 Finding 2: prefer a zero-allocation fixed-width scalar column to stand _readers[0] without touching
+        // post-write Text/Memo/Binary/OLE pages when resolving RowId for an isolated snapshot epoch.
+        int standIndex = _fastScalarStandCol >= 0 ? _fastScalarStandCol : 0;
+        _ = Cursor.Read(standIndex, out _, out _);
         RowId? rid = (((IExpressionRow)Cursor).Source(0) as RowReader)?.Current;
         if (rid is not null)
         {
@@ -8262,8 +8389,17 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         _snapshotCapturedCount = 0;
         _lastIsolatedSnapshotOrdinal = -1;
         _lastIsolatedSnapshotRowId = null;
+        _isZeroCopyEpochSnapshot = _canUseZeroCopyEpochSnapshot;
+        if (_isZeroCopyEpochSnapshot)
+        {
+            _snapshotEpochs ??= [];
+        }
         if (_snapshotRows is null || _snapshotRows.Count == 0)
         {
+            if (_isZeroCopyEpochSnapshot)
+            {
+                _snapshotRows = null;
+            }
             return;
         }
         foreach ((NativeVariant Value, SqlFailure? Failure)[] row in _snapshotRows)
@@ -8282,6 +8418,10 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             }
         }
         _snapshotRows.Clear();
+        if (_isZeroCopyEpochSnapshot)
+        {
+            _snapshotRows = null;
+        }
     }
 
     private CallResult Close()

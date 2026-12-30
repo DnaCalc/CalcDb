@@ -230,12 +230,14 @@ internal sealed class EngineState(HostBinding binding) : IPublicationTarget
     /// </summary>
     internal const int MinEffectivePageTimeoutMs = 500;
 
+    private int _pageTimeoutMs = DefaultPageTimeoutMs;
+
     /// <summary>Current effective <c>dbPageTimeout</c> in milliseconds (option 6), configured via <c>DBEngine.SetOption(dbPageTimeout=6, value)</c>.</summary>
-    public int PageTimeoutMs { get; private set; } = DefaultPageTimeoutMs;
+    public int PageTimeoutMs => Volatile.Read(ref _pageTimeoutMs);
 
     /// <summary>Set <c>dbPageTimeout</c> (option 6, in milliseconds); non-positive values (<c>&lt;= 0</c>) restore ACE's default (<see cref="DefaultPageTimeoutMs"/>), and positive values clamp to <see cref="MinEffectivePageTimeoutMs"/>.</summary>
     public void SetPageTimeoutMs(int value) =>
-        PageTimeoutMs = value > 0 ? Math.Max(MinEffectivePageTimeoutMs, value) : DefaultPageTimeoutMs;
+        Volatile.Write(ref _pageTimeoutMs, value > 0 ? Math.Max(MinEffectivePageTimeoutMs, value) : DefaultPageTimeoutMs);
 
     /// <summary>True once <c>DBEngine.Idle</c> has been called since the last <c>CreateQueryDef</c> deferred commit (<c>r-q54-excl-ddl-ix-cmd/dao-dbengine-idle-*</c>).</summary>
     internal bool IdleCalledForDeferredQueryDef { get; set; }

@@ -122,7 +122,7 @@ internal static unsafe class DaoFieldValueCodec
         }
         if (read.Value.Kind == NativeKind.Decimal)
         {
-            if (DecimalRefusal(read.Value.Decimal, column, fromCollect: false) is { } refused)
+            if (DecimalRefusal(read.Value.Decimal, column) is { } refused)
             {
                 return refused;
             }
@@ -245,7 +245,9 @@ internal static unsafe class DaoFieldValueCodec
             }
             if (!v.Decimal.FitsAutomation)
             {
-                return CallResult.Fail(Failure.NotImplemented($"Field.Value of a Decimal beyond VT_DECIMAL ({v.Decimal.Magnitude} at scale {v.Decimal.Scale})"));
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.FieldType",
+                    $"field {column.Name} gives a Decimal value beyond VT_DECIMAL ({v.Decimal.Magnitude} at scale {v.Decimal.Scale})"));
             }
             return CallResult.OfInlineScalar(OwnedVariant.DecimalCell(
                 new DecimalValue(v.Scale, v.Decimal.Negative, v.Decimal.High32, v.Decimal.Low64)));
@@ -352,15 +354,13 @@ internal static unsafe class DaoFieldValueCodec
         _ => null,
     };
 
-    private static CallResult? DecimalRefusal(NativeDecimal value, ColumnDescriptor column, bool fromCollect)
+    private static CallResult? DecimalRefusal(NativeDecimal value, ColumnDescriptor column)
     {
         if (column.CalculatedResultType is null && column.NumericPrecision > 28)
         {
             if (column.NumericPrecision == 38)
             {
-                return fromCollect
-                    ? CallResult.Fail(Failure.Dao(3000, "DAO.Recordset", DaoErrors.DecimalPrecision38))
-                    : FieldFailure(3000, DaoErrors.DecimalPrecision38);
+                return FieldFailure(3000, DaoErrors.DecimalPrecision38);
             }
             return CallResult.Fail(Failure.NotImplemented($"Field.Value of a Decimal column of precision {column.NumericPrecision} (not observed)"));
         }
