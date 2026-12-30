@@ -1037,9 +1037,9 @@ internal sealed class AdoOpenSession : ISqlSessionHost
 /// </summary>
 internal sealed class AdoSqlDatabase(AdoOpenSession session) : ComSqlDatabase(session), ISqlDatabase
 {
-    public PreparedPlanCache? PlanCache => session.ActivePlanCache;
+    public override PreparedPlanCache? PlanCache => session.ActivePlanCache;
 
-    public long SchemaGeneration => session.Transactions.Depth == 0 ? session.PlanCache.CurrentSchemaGeneration : 0;
+    public override long SchemaGeneration => session.Transactions.Depth == 0 ? session.PlanCache.CurrentSchemaGeneration : 0;
 }
 
 /// <summary>

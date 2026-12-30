@@ -19,9 +19,9 @@ namespace CalcDb.Com.Odbc;
 /// </summary>
 internal sealed class OdbcSqlDatabase(OdbcOpenDatabase db) : ComSqlDatabase(db), ISqlDatabase
 {
-    public PreparedPlanCache? PlanCache => db.ActivePlanCache;
+    public override PreparedPlanCache? PlanCache => db.ActivePlanCache;
 
-    public long SchemaGeneration => db.Transactions.Depth == 0 ? db.PlanCache.CurrentSchemaGeneration : 0;
+    public override long SchemaGeneration => db.Transactions.Depth == 0 ? db.PlanCache.CurrentSchemaGeneration : 0;
 }
 
 /// <summary>

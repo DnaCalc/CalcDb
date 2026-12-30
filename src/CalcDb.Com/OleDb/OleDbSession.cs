@@ -84,9 +84,9 @@ internal sealed class OleDbSqlSessionHost : ISqlSessionHost
 /// </summary>
 internal sealed class OleDbSqlDatabase(OleDbSqlSessionHost host, OleDbSessionObject session) : ComSqlDatabase(host), ISqlDatabase
 {
-    public PreparedPlanCache? PlanCache => session.ActivePlanCache;
+    public override PreparedPlanCache? PlanCache => session.ActivePlanCache;
 
-    public long SchemaGeneration => session.Transactions.Depth == 0 ? session.PlanCache.CurrentSchemaGeneration : 0;
+    public override long SchemaGeneration => session.Transactions.Depth == 0 ? session.PlanCache.CurrentSchemaGeneration : 0;
 }
 
 /// <summary>
