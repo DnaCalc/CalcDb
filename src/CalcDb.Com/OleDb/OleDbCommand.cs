@@ -8,6 +8,7 @@ using CalcDb.Isam;
 using CalcDb.Sql;
 using CalcDb.Values;
 using CalcDb.Sql.Spill;
+using CalcDb.Sql.Planning;
 using SqlQueryParameter = CalcDb.Sql.QueryParameter;
 
 namespace CalcDb.Com.OleDb;
@@ -739,12 +740,17 @@ internal sealed unsafe class OleDbCommandObject : ComObject
                 return OleDbHResults.DB_E_CANCELED;
             }
 
-            SqlExecutionOptions execOptions = ComHostSqlExecution.CreateOnDemandOptions(_session.ActivePlanCache);
+            ISqlDatabase selectDb = ComHostSqlExecution.ResolveSelectDatabaseAndPlanCache(
+                _session.Sql,
+                plan,
+                _session.ActivePlanCache,
+                out PreparedPlanCache? effectivePlanCache);
+            SqlExecutionOptions execOptions = ComHostSqlExecution.CreateOnDemandOptions(effectivePlanCache);
             LastSelectExecutionOptions = execOptions;
             using ISqlTempStore? tempStore = execOptions.TempStore;
             using SelectCursor? cursor = SelectCursor.Open(
                 plan,
-                _session.Sql,
+                selectDb,
                 ResultKind.Snapshot,
                 boundVariants,
                 execOptions,
@@ -843,7 +849,7 @@ internal sealed unsafe class OleDbCommandObject : ComObject
                     _session.Transactions.WaitPolicy,
                     out ddlLocks,
                     out SqlFailure? lockFailure,
-                    onCatalogReloaded: _session.InvalidateSqlCache))
+                    onCatalogReloaded: _session.DataSource.InvalidateAllSessionsSqlCache))
             {
                 int lockHr = MapSqlFailureToHr(lockFailure);
                 PublishSqlFailure(lockHr, OleDbIids.ICommand, lockFailure, "DDL execution failed: table is locked.");
@@ -1051,7 +1057,7 @@ internal sealed unsafe class OleDbCommandObject : ComObject
                         out ddlLocks,
                         out pageLocks,
                         out SqlFailure? lockFailure,
-                        onCatalogReloaded: _session.InvalidateSqlCache))
+                        onCatalogReloaded: _session.DataSource.InvalidateAllSessionsSqlCache))
                 {
                     int lockHr = MapSqlFailureToHr(lockFailure);
                     PublishSqlFailure(lockHr, OleDbIids.ICommand, lockFailure, "Command execution failed: external lock conflict.");

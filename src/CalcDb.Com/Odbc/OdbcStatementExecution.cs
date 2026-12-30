@@ -5,6 +5,7 @@ using CalcDb.Sql;
 using CalcDb.Values;
 using static CalcDb.Com.Odbc.OdbcAbiConstants;
 using CalcDb.Sql.Spill;
+using CalcDb.Sql.Planning;
 
 namespace CalcDb.Com.Odbc;
 
@@ -3423,14 +3424,19 @@ internal static unsafe class OdbcStatementExecutor
                     }
                 }
 
-                SqlExecutionOptions execOptions = ComHostSqlExecution.CreateOnDemandOptions(db.ActivePlanCache);
+                ISqlDatabase selectDb = ComHostSqlExecution.ResolveSelectDatabaseAndPlanCache(
+                    db.SqlDatabase,
+                    boundSelect,
+                    db.ActivePlanCache,
+                    out PreparedPlanCache? effectivePlanCache);
+                SqlExecutionOptions execOptions = ComHostSqlExecution.CreateOnDemandOptions(effectivePlanCache);
                 ISqlTempStore? tempStore = execOptions.TempStore;
                 SelectCursor? cursor = null;
                 try
                 {
                     cursor = SelectCursor.Open(
                         boundSelect,
-                        db.SqlDatabase,
+                        selectDb,
                         resultKind,
                         boundParams,
                         execOptions,

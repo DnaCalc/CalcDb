@@ -25,18 +25,21 @@ internal sealed class OleDbSqlSessionHost : ISqlSessionHost
     private readonly OleDbOpenDatabase _database;
     private readonly TransactionCoordinator _transactions;
     private readonly Func<string, bool> _isTableInUse;
-    private readonly Action _onCatalogReloaded;
+    private readonly Action _onLocalSchemaInvalidated;
+    private readonly Action _onCommittedSchemaPublished;
 
     public OleDbSqlSessionHost(
         OleDbOpenDatabase database,
         TransactionCoordinator transactions,
         Func<string, bool> isTableInUse,
-        Action onCatalogReloaded)
+        Action onLocalSchemaInvalidated,
+        Action onCommittedSchemaPublished)
     {
         _database = database;
         _transactions = transactions;
         _isTableInUse = isTableInUse;
-        _onCatalogReloaded = onCatalogReloaded;
+        _onLocalSchemaInvalidated = onLocalSchemaInvalidated;
+        _onCommittedSchemaPublished = onCommittedSchemaPublished;
     }
 
     public CatalogSnapshot Catalog => _database.Session.Catalog;
@@ -64,7 +67,10 @@ internal sealed class OleDbSqlSessionHost : ISqlSessionHost
         _database.Session.OpenSchemaWriter(out failure, _transactions.OverlayOf(Cache));
 
     public void SqlSchemaPublished(ulong extentPages) =>
-        _database.Session.SqlSchemaPublished(extentPages, _isTableInUse, _onCatalogReloaded);
+        _database.Session.SqlSchemaPublished(
+            extentPages,
+            _isTableInUse,
+            _transactions.Depth > 0 ? _onLocalSchemaInvalidated : _onCommittedSchemaPublished);
 
     public IReadOnlyList<Relationship>? Relationships(out string? failure) =>
         _database.Session.Relationships(out failure);
@@ -137,7 +143,7 @@ internal sealed unsafe class OleDbSessionObject : ComObject
             _dataSource = dataSource;
             _dataSource.AddRef();
             addedRef = true;
-            _dataSource.RegisterSession();
+            _dataSource.RegisterSession(this);
             registered = true;
 
             OleDbOpenDatabase db = _dataSource.Database ?? throw new InvalidOperationException("Data source is not initialized.");
@@ -147,7 +153,7 @@ internal sealed unsafe class OleDbSessionObject : ComObject
                 Publisher = db.IsReadOnly ? null : new PoolCoordinatedPublicationTarget(db.FullPath, new LockerAttributedPublicationTarget(db.Session, locker), "OLE DB"),
                 WaitPolicy = LockWaitPolicy.Default,
             };
-            var host = new OleDbSqlSessionHost(db, tx, _ => false, InvalidateSqlCache);
+            var host = new OleDbSqlSessionHost(db, tx, _ => false, InvalidateSqlCache, _dataSource.InvalidateAllSessionsSqlCache);
             sql = new OleDbSqlDatabase(host, this);
             _transactions = tx;
             _sql = sql;
@@ -158,7 +164,7 @@ internal sealed unsafe class OleDbSessionObject : ComObject
             tx?.Dispose();
             if (registered)
             {
-                _dataSource!.UnregisterSession();
+                _dataSource!.UnregisterSession(this);
             }
             if (addedRef)
             {
@@ -356,7 +362,7 @@ internal sealed unsafe class OleDbSessionObject : ComObject
             _planCache.Clear();
             _sql.Dispose();
             _transactions.Dispose();
-            _dataSource.UnregisterSession();
+            _dataSource.UnregisterSession(this);
             _dataSource.Release();
         }
     }
@@ -615,7 +621,7 @@ internal sealed unsafe class OleDbSessionObject : ComObject
         if (_activeTransactionLevel == 0)
         {
             ReleaseAllTxnExternalLocks();
-            InvalidateSqlCache();
+            _dataSource.InvalidateAllSessionsSqlCache();
             NotifyRowsetsTransactionCompleted(committed: true);
         }
         else

@@ -814,17 +814,19 @@ public sealed unsafe class Wave224AdoOdbcPerf6Perf7Tests : IDisposable
 
             // Manual transaction bypass: Transactions.Depth > 0 bypasses committed PlanCache
             Assert.Equal(SQL_SUCCESS, OdbcApi.SQLSetConnectAttrW(hDbc, SQL_ATTR_AUTOCOMMIT, (void*)SQL_AUTOCOMMIT_OFF, 0));
-            fixed (char* pIns = "INSERT INTO TempDrop (K) VALUES (999)")
+            string txInsertSql = "INSERT INTO TempDrop (K) VALUES (999)";
+            fixed (char* pIns = txInsertSql)
             {
-                Assert.Equal(SQL_SUCCESS, OdbcApi.SQLExecDirectW(hStmt, (ushort*)pIns, pIns is null ? 0 : 37));
+                Assert.Equal(SQL_SUCCESS, OdbcApi.SQLExecDirectW(hStmt, (ushort*)pIns, txInsertSql.Length));
             }
             Assert.True(openDb.Transactions.Depth > 0);
             Assert.Null(openDb.ActivePlanCache);
             long hitsInTx = cache.Hits;
             long missesInTx = cache.Misses;
-            fixed (char* pTxSel = "SELECT ID, Val FROM Items WHERE ID = 10")
+            string txSelectSql = "SELECT ID, Val FROM Items WHERE ID = 10";
+            fixed (char* pTxSel = txSelectSql)
             {
-                Assert.Equal(SQL_SUCCESS, OdbcApi.SQLExecDirectW(hStmt, (ushort*)pTxSel, 39));
+                Assert.Equal(SQL_SUCCESS, OdbcApi.SQLExecDirectW(hStmt, (ushort*)pTxSel, txSelectSql.Length));
             }
             Assert.Equal(SQL_SUCCESS, OdbcApi.SQLCloseCursor(hStmt));
             Assert.Equal(hitsInTx, cache.Hits);
@@ -905,15 +907,21 @@ public sealed unsafe class Wave224AdoOdbcPerf6Perf7Tests : IDisposable
             ExecDao(db, "INSERT INTO DivFail (ID, Denom, Label) VALUES (1, 2, 'ok-1')");
             ExecDao(db, "INSERT INTO DivFail (ID, Denom, Label) VALUES (2, 4, 'ok-2')");
             ExecDao(db, "INSERT INTO DivFail (ID, Denom, Label) VALUES (3, 0, 'boom-3')");
+            ExecDao(db, "INSERT INTO DivFail (ID, Denom, Label) VALUES (4, 5, 'ok-4')");
         });
 
-        // Create DECIMAL(10, 2) + GUID table via ADO DDL (Access supports DECIMAL DDL on ADO/OLE DB route)
+        // Create DECIMAL(10, 2) + GUID table and BIGINT table via ADO DDL
         // and insert exact embedded-NUL text ("ab\0cd") and binary byte arrays using ADO parameterized Command.
         AdoConnectionObject conn = OpenAdoConnection(dbPath, out nint connPtr);
         {
             Assert.Null(Dispatch(conn, AdoTypes.Connection, "Execute", Arg("CREATE TABLE DecGuid (ID LONG PRIMARY KEY, DECVAL DECIMAL(10, 2), G GUID)"), Arg(MissingValue), Arg(128)).Failure);
             Assert.Null(Dispatch(conn, AdoTypes.Connection, "Execute", Arg($"INSERT INTO DecGuid (ID, DECVAL, G) VALUES (1, 12345.67, '{{{g1:D}}}')"), Arg(MissingValue), Arg(128)).Failure);
             Assert.Null(Dispatch(conn, AdoTypes.Connection, "Execute", Arg($"INSERT INTO DecGuid (ID, DECVAL, G) VALUES (2, NULL, '{{{g2:D}}}')"), Arg(MissingValue), Arg(128)).Failure);
+
+            Assert.Null(Dispatch(conn, AdoTypes.Connection, "Execute", Arg("CREATE TABLE BigInts (ID LONG PRIMARY KEY, BI BIGINT)"), Arg(MissingValue), Arg(128)).Failure);
+            Assert.Null(Dispatch(conn, AdoTypes.Connection, "Execute", Arg("INSERT INTO BigInts (ID, BI) VALUES (1, 9000000000000)"), Arg(MissingValue), Arg(128)).Failure);
+            Assert.Null(Dispatch(conn, AdoTypes.Connection, "Execute", Arg("INSERT INTO BigInts (ID, BI) VALUES (2, -9223372036854775808)"), Arg(MissingValue), Arg(128)).Failure);
+            Assert.Null(Dispatch(conn, AdoTypes.Connection, "Execute", Arg("INSERT INTO BigInts (ID, BI) VALUES (3, NULL)"), Arg(MissingValue), Arg(128)).Failure);
         }
         {
             AdoCommandObject updCmd = CreateAdoCommand(connPtr, out _);
@@ -1019,6 +1027,34 @@ public sealed unsafe class Wave224AdoOdbcPerf6Perf7Tests : IDisposable
             {
                 VerifyAllScalarGrid(grid.Pointer->Pointer, bin1, bin3);
             }
+            // Gate 4 m-3: Server Static bookmark round-trip remains valid after ReadBatch GetRows
+            Assert.Null(Dispatch(rs, AdoTypes.Recordset, "MoveFirst").Failure);
+            CallResult bm = GetProp(rs, AdoTypes.Recordset, "Bookmark");
+            Assert.Null(bm.Failure);
+            Assert.True(bm.HasScalar ? bm.Scalar.Int64 > 0 : bm.Value!.Pointer->Int64 > 0);
+            bm.ReleaseUntaken();
+            Assert.Null(Dispatch(rs, AdoTypes.Recordset, "Close").Failure);
+        }
+
+        // 3b. Gate 4 m-3: BIGINT (adBigInt 20) via ReadBatch normalizes to scale-0 VT_DECIMAL (including long.MinValue)
+        {
+            AdoRecordsetObject rs = CreateAdoRecordset(out _);
+            Assert.Null(Dispatch(rs, AdoTypes.Recordset, "Open",
+                Arg("SELECT ID, BI FROM BigInts ORDER BY ID"),
+                ArgDispatch(connPtr), Arg(0), Arg(1), Arg(1)).Failure);
+            Assert.True(rs.TryGetReadBatchSelectSource([0, 1], out _));
+
+            CallResult rowsRes = Dispatch(rs, AdoTypes.Recordset, "GetRows", Arg(-1), Arg(MissingValue), Arg(MissingValue));
+            Assert.True(rowsRes.Failure is null, $"BigInts ReadBatch GetRows failed: {rowsRes.Failure}");
+            using (OwnedVariant grid = rowsRes.Value!)
+            {
+                NativeVariant* basePtr = (NativeVariant*)SafeArrays.ElementPointer(grid.Pointer->Pointer, 0, 0);
+                Assert.Equal((ushort)VarType.Decimal, basePtr[1].Vt);
+                Assert.Equal(9000000000000m, OwnedVariant.ReadDecimal(in basePtr[1]).ToDecimal());
+                Assert.Equal((ushort)VarType.Decimal, basePtr[3].Vt);
+                Assert.Equal((decimal)long.MinValue, OwnedVariant.ReadDecimal(in basePtr[3]).ToDecimal());
+                Assert.Equal((ushort)VarType.Null, basePtr[5].Vt);
+            }
             Assert.Null(Dispatch(rs, AdoTypes.Recordset, "Close").Failure);
         }
 
@@ -1065,6 +1101,8 @@ public sealed unsafe class Wave224AdoOdbcPerf6Perf7Tests : IDisposable
                 Assert.Equal(2, (int)basePtr[2].Int64);
                 Assert.Equal("ok-2", ReadBstr(in basePtr[3]));
             }
+            // Gate 4 M-2: row 3 failed WHERE after row 2; cursor MUST land at EOF (NOT skip to row 4 with EOF=False!).
+            Assert.Equal((short)-1, (short)GetProp(rsLimit, AdoTypes.Recordset, "EOF").Scalar.Int64);
             Assert.Null(Dispatch(rsLimit, AdoTypes.Recordset, "Close").Failure);
 
             AdoRecordsetObject rsAll = CreateAdoRecordset(out _);
@@ -1136,6 +1174,233 @@ public sealed unsafe class Wave224AdoOdbcPerf6Perf7Tests : IDisposable
         Assert.Equal((short)-1, (short)r2[8].Int64);
         Assert.Equal(string.Empty, ReadBstr(in r2[9]));
         Assert.Equal(bin3, ReadByteArray(in r2[10]));
+    }
+
+    // --- Gate 4 B-1 & M-1 regression tests ---
+
+    [Fact]
+    public void Gate4_B1_transaction_prepared_select_cannot_poison_committed_PreparedPlanCache_in_OleDb_and_Odbc()
+    {
+        string dbPath = CreateSeedDatabase("gate4-b1-tx-prepare.accdb", db =>
+        {
+            ExecDao(db, "CREATE TABLE T (ID LONG PRIMARY KEY, V LONG)");
+            ExecDao(db, "INSERT INTO T (ID, V) VALUES (1, 10)");
+            ExecDao(db, "INSERT INTO T (ID, V) VALUES (2, 20)");
+        });
+
+        // 1. OLE DB: Prepare inside StartTransaction (BoundSchemaGeneration == 0) -> Abort -> Execute at Depth 0
+        //    must NEVER admit a plan into the committed PlanCache.
+        nint dsUnk = 0, dbProps = 0, dbInit = 0, createSess = 0, sessUnk = 0, createCmd = 0, txLocal = 0, cmdText = 0, cmdPrep = 0;
+        try
+        {
+            Assert.Equal(0, OleDbDataSourceObject.CreateOwn(_adoBinding, 0, ComIids.IUnknown, &dsUnk));
+            Assert.Equal(0, OleDbQi(dsUnk, OleDbIids.IDBProperties, out dbProps));
+            Assert.Equal(0, OleDbQi(dsUnk, OleDbIids.IDBInitialize, out dbInit));
+            Assert.Equal(0, OleDbQi(dsUnk, OleDbIids.IDBCreateSession, out createSess));
+
+            using OwnedVariant dsVal = OwnedVariant.FromText(dbPath);
+            DbProp prop = new()
+            {
+                PropertyId = OleDbPropIds.InitDataSource,
+                Options = OleDbConstants.DBPROPOPTIONS_REQUIRED,
+                Value = *dsVal.Pointer,
+            };
+            DbPropSet propSet = new() { Properties = &prop, PropertyCount = 1, PropertySetGuid = OleDbPropSetGuids.DbInit };
+            Assert.Equal(0, ((delegate* unmanaged<nint, uint, DbPropSet*, int>)(*(nint**)dbProps)[5])(dbProps, 1, &propSet));
+            Assert.Equal(0, ((delegate* unmanaged<nint, int>)(*(nint**)dbInit)[3])(dbInit));
+
+            Guid iidUnknown = ComIids.IUnknown;
+            Assert.Equal(0, ((delegate* unmanaged<nint, nint, Guid*, nint*, int>)(*(nint**)createSess)[3])(createSess, 0, &iidUnknown, &sessUnk));
+            OleDbSessionObject sessionObj = ComObject.Recover<OleDbSessionObject>(sessUnk);
+            Assert.Equal(0, OleDbQi(sessUnk, OleDbIids.IDBCreateCommand, out createCmd));
+            Assert.Equal(0, OleDbQi(sessUnk, OleDbIids.ITransactionLocal, out txLocal));
+
+            uint txLevel = 0;
+            Assert.Equal(0, ((delegate* unmanaged<nint, int, uint, nint, uint*, int>)(*(nint**)txLocal)[7])(
+                txLocal, OleDbConstants.ISOLATIONLEVEL_READCOMMITTED, 0, 0, &txLevel));
+
+            Guid iidCmdText = OleDbIids.ICommandText;
+            Assert.Equal(0, ((delegate* unmanaged<nint, nint, Guid*, nint*, int>)(*(nint**)createCmd)[3])(createCmd, 0, &iidCmdText, &cmdText));
+            Assert.Equal(0, OleDbQi(cmdText, OleDbIids.ICommandPrepare, out cmdPrep));
+            fixed (char* pSql = "SELECT ID, V FROM T WHERE V = 10")
+            {
+                Guid dialect = OleDbDialectGuids.Default;
+                Assert.Equal(0, ((delegate* unmanaged<nint, Guid*, char*, int>)(*(nint**)cmdText)[7])(cmdText, &dialect, pSql));
+            }
+            Assert.Equal(0, ((delegate* unmanaged<nint, uint, int>)(*(nint**)cmdPrep)[3])(cmdPrep, 1));
+
+            // Abort transaction, then execute the transaction-prepared command at Depth == 0
+            Assert.Equal(0, ((delegate* unmanaged<nint, nint, int, int, int>)(*(nint**)txLocal)[4])(txLocal, 0, 0, 0));
+            long ra = -1;
+            nint rs = 0;
+            Guid iidRowset = OleDbIids.IRowset;
+            Assert.Equal(0, ((delegate* unmanaged<nint, nint, Guid*, DbParams*, long*, nint*, int>)(*(nint**)cmdText)[4])(
+                cmdText, 0, &iidRowset, null, &ra, &rs));
+            OleDbRelease(rs);
+
+            Assert.Equal(0, sessionObj.PlanCache.Count);
+            Assert.Equal(0, sessionObj.PlanCache.Hits);
+            Assert.Equal(0, sessionObj.PlanCache.Misses);
+        }
+        finally
+        {
+            OleDbRelease(cmdPrep);
+            OleDbRelease(cmdText);
+            OleDbRelease(txLocal);
+            OleDbRelease(createCmd);
+            OleDbRelease(sessUnk);
+            OleDbRelease(createSess);
+            OleDbRelease(dbInit);
+            OleDbRelease(dbProps);
+            OleDbRelease(dsUnk);
+        }
+
+        // 2. ODBC: uncommitted DDL inside manual tx -> SQLPrepareW -> SQL_ROLLBACK -> SQLExecute at Depth 0
+        //    must NEVER admit the rolled-back overlay plan into committed PlanCache.
+        nint hEnv = 0, hDbc = 0, hStmt = 0, hPrepStmt = 0;
+        try
+        {
+            Assert.Equal(SQL_SUCCESS, OdbcApi.SQLAllocHandle(SQL_HANDLE_ENV, SQL_NULL_HANDLE, &hEnv));
+            Assert.Equal(SQL_SUCCESS, OdbcApi.SQLSetEnvAttr(hEnv, SQL_ATTR_ODBC_VERSION, (void*)SQL_OV_ODBC3_80, 0));
+            Assert.Equal(SQL_SUCCESS, OdbcApi.SQLAllocHandle(SQL_HANDLE_DBC, hEnv, &hDbc));
+
+            string connStr = $"Driver={{CalcDb ODBC Driver}};DBQ={{{dbPath}}};ReadOnly=0;";
+            fixed (char* pIn = connStr)
+            {
+                ushort* pOut = stackalloc ushort[512];
+                short outLen = 0;
+                Assert.Equal(SQL_SUCCESS, OdbcApi.SQLDriverConnectW(hDbc, 0, (ushort*)pIn, (short)connStr.Length, pOut, 512, &outLen, SQL_DRIVER_NOPROMPT));
+            }
+            Assert.Equal(SQL_SUCCESS, OdbcApi.SQLAllocHandle(SQL_HANDLE_STMT, hDbc, &hStmt));
+            Assert.Equal(SQL_SUCCESS, OdbcApi.SQLAllocHandle(SQL_HANDLE_STMT, hDbc, &hPrepStmt));
+
+            Assert.True(OdbcDriver.Handles.TryGet<OdbcConnectionHandle>(SQL_HANDLE_DBC, hDbc, out OdbcConnectionHandle? dbc));
+            OdbcOpenDatabase openDb = dbc!.Database!;
+
+            Assert.Equal(SQL_SUCCESS, OdbcApi.SQLSetConnectAttrW(hDbc, SQL_ATTR_AUTOCOMMIT, (void*)SQL_AUTOCOMMIT_OFF, 0));
+            string txStartDml = "INSERT INTO T (ID, V) VALUES (3, 30)";
+            fixed (char* pDml = txStartDml)
+            {
+                Assert.Equal(SQL_SUCCESS, OdbcApi.SQLExecDirectW(hStmt, (ushort*)pDml, txStartDml.Length));
+            }
+            Assert.True(openDb.Transactions.Depth > 0);
+            Assert.Null(openDb.ActivePlanCache);
+
+            string selSql = "SELECT ID, V FROM T WHERE V = 10";
+            fixed (char* pSel = selSql)
+            {
+                Assert.Equal(SQL_SUCCESS, OdbcApi.SQLPrepareW(hPrepStmt, (ushort*)pSel, selSql.Length));
+            }
+            Assert.True(OdbcDriver.Handles.TryGet<OdbcStatementHandle>(SQL_HANDLE_STMT, hPrepStmt, out OdbcStatementHandle? prepStmtHandle));
+            Assert.Equal(0L, prepStmtHandle!.PreparedStatement!.BoundSelect!.BoundSchemaGeneration);
+
+            // Rollback transaction, switch back to autocommit (Depth == 0), then execute hPrepStmt
+            Assert.Equal(SQL_SUCCESS, OdbcApi.SQLEndTran(SQL_HANDLE_DBC, hDbc, SQL_ROLLBACK));
+            Assert.Equal(SQL_SUCCESS, OdbcApi.SQLSetConnectAttrW(hDbc, SQL_ATTR_AUTOCOMMIT, (void*)SQL_AUTOCOMMIT_ON, 0));
+            Assert.Equal(0, openDb.Transactions.Depth);
+
+            // Executing the tx-prepared (BoundSchemaGeneration == 0) statement at Depth == 0 MUST succeed
+            // without admitting any entry into committed PlanCache (Gate 4 B-1).
+            Assert.Equal(SQL_SUCCESS, OdbcApi.SQLExecute(hPrepStmt));
+            Assert.Equal(SQL_SUCCESS, OdbcApi.SQLCloseCursor(hPrepStmt));
+            Assert.Equal(0, openDb.PlanCache.Count);
+            Assert.Equal(0, openDb.PlanCache.Hits);
+            Assert.Equal(0, openDb.PlanCache.Misses);
+        }
+        finally
+        {
+            if (hPrepStmt != 0) _ = OdbcApi.SQLFreeHandle(SQL_HANDLE_STMT, hPrepStmt);
+            if (hStmt != 0) _ = OdbcApi.SQLFreeHandle(SQL_HANDLE_STMT, hStmt);
+            if (hDbc != 0)
+            {
+                _ = OdbcApi.SQLDisconnect(hDbc);
+                _ = OdbcApi.SQLFreeHandle(SQL_HANDLE_DBC, hDbc);
+            }
+            if (hEnv != 0) _ = OdbcApi.SQLFreeHandle(SQL_HANDLE_ENV, hEnv);
+        }
+    }
+
+    [Fact]
+    public void Gate4_M1_OleDb_sibling_sessions_on_same_DataSource_invalidate_PlanCache_on_DDL()
+    {
+        string dbPath = CreateSeedDatabase("gate4-m1-oledb-siblings.accdb", db =>
+        {
+            ExecDao(db, "CREATE TABLE T (ID LONG PRIMARY KEY, V LONG)");
+            ExecDao(db, "INSERT INTO T (ID, V) VALUES (1, 100)");
+        });
+
+        nint dsUnk = 0, dbProps = 0, dbInit = 0, createSess = 0;
+        nint sess1Unk = 0, sess2Unk = 0, createCmd1 = 0, createCmd2 = 0, cmd1 = 0, cmd2 = 0;
+        try
+        {
+            Assert.Equal(0, OleDbDataSourceObject.CreateOwn(_adoBinding, 0, ComIids.IUnknown, &dsUnk));
+            Assert.Equal(0, OleDbQi(dsUnk, OleDbIids.IDBProperties, out dbProps));
+            Assert.Equal(0, OleDbQi(dsUnk, OleDbIids.IDBInitialize, out dbInit));
+            Assert.Equal(0, OleDbQi(dsUnk, OleDbIids.IDBCreateSession, out createSess));
+
+            using OwnedVariant dsVal = OwnedVariant.FromText(dbPath);
+            DbProp prop = new()
+            {
+                PropertyId = OleDbPropIds.InitDataSource,
+                Options = OleDbConstants.DBPROPOPTIONS_REQUIRED,
+                Value = *dsVal.Pointer,
+            };
+            DbPropSet propSet = new() { Properties = &prop, PropertyCount = 1, PropertySetGuid = OleDbPropSetGuids.DbInit };
+            Assert.Equal(0, ((delegate* unmanaged<nint, uint, DbPropSet*, int>)(*(nint**)dbProps)[5])(dbProps, 1, &propSet));
+            Assert.Equal(0, ((delegate* unmanaged<nint, int>)(*(nint**)dbInit)[3])(dbInit));
+
+            Guid iidUnknown = ComIids.IUnknown;
+            Guid iidCmdText = OleDbIids.ICommandText;
+            Guid iidRowset = OleDbIids.IRowset;
+            Guid iidNull = Guid.Empty;
+            Guid dialect = OleDbDialectGuids.Default;
+
+            Assert.Equal(0, ((delegate* unmanaged<nint, nint, Guid*, nint*, int>)(*(nint**)createSess)[3])(createSess, 0, &iidUnknown, &sess1Unk));
+            Assert.Equal(0, ((delegate* unmanaged<nint, nint, Guid*, nint*, int>)(*(nint**)createSess)[3])(createSess, 0, &iidUnknown, &sess2Unk));
+            OleDbSessionObject s1 = ComObject.Recover<OleDbSessionObject>(sess1Unk);
+            OleDbSessionObject s2 = ComObject.Recover<OleDbSessionObject>(sess2Unk);
+
+            Assert.Equal(0, OleDbQi(sess1Unk, OleDbIids.IDBCreateCommand, out createCmd1));
+            Assert.Equal(0, OleDbQi(sess2Unk, OleDbIids.IDBCreateCommand, out createCmd2));
+            Assert.Equal(0, ((delegate* unmanaged<nint, nint, Guid*, nint*, int>)(*(nint**)createCmd1)[3])(createCmd1, 0, &iidCmdText, &cmd1));
+            Assert.Equal(0, ((delegate* unmanaged<nint, nint, Guid*, nint*, int>)(*(nint**)createCmd2)[3])(createCmd2, 0, &iidCmdText, &cmd2));
+
+            // Warm Session 2's PlanCache
+            fixed (char* pSel = "SELECT ID, V FROM T")
+            {
+                Assert.Equal(0, ((delegate* unmanaged<nint, Guid*, char*, int>)(*(nint**)cmd2)[7])(cmd2, &dialect, pSel));
+            }
+            long ra = -1;
+            nint rs = 0;
+            Assert.Equal(0, ((delegate* unmanaged<nint, nint, Guid*, DbParams*, long*, nint*, int>)(*(nint**)cmd2)[4])(cmd2, 0, &iidRowset, null, &ra, &rs));
+            OleDbRelease(rs);
+            Assert.Equal(1, s2.PlanCache.Count);
+            long s2GenBefore = s2.PlanCache.CurrentSchemaGeneration;
+
+            // Execute DDL on Session 1 -> MUST invalidate Session 2's PlanCache as well as Session 1's!
+            fixed (char* pDdl = "CREATE INDEX IX_Sibling_V ON T (V)")
+            {
+                Assert.Equal(0, ((delegate* unmanaged<nint, Guid*, char*, int>)(*(nint**)cmd1)[7])(cmd1, &dialect, pDdl));
+            }
+            Assert.Equal(0, ((delegate* unmanaged<nint, nint, Guid*, DbParams*, long*, nint*, int>)(*(nint**)cmd1)[4])(cmd1, 0, &iidNull, null, &ra, null));
+
+            Assert.True(s1.PlanCache.CurrentSchemaGeneration > 1);
+            Assert.True(s2.PlanCache.CurrentSchemaGeneration > s2GenBefore);
+            Assert.Equal(0, s2.PlanCache.Count);
+        }
+        finally
+        {
+            OleDbRelease(cmd2);
+            OleDbRelease(cmd1);
+            OleDbRelease(createCmd2);
+            OleDbRelease(createCmd1);
+            OleDbRelease(sess2Unk);
+            OleDbRelease(sess1Unk);
+            OleDbRelease(createSess);
+            OleDbRelease(dbInit);
+            OleDbRelease(dbProps);
+            OleDbRelease(dsUnk);
+        }
     }
 
     // --- Raw OLE DB vtable helpers ---

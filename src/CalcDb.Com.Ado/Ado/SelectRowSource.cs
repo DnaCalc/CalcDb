@@ -1020,10 +1020,12 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
         Span<NativeVariant> destination,
         bool stopAtLimit,
         out int rowsRead,
+        out bool postLimitSeekFailed,
         out MappedProviderError? seekProviderError,
         out Failure? failure)
     {
         rowsRead = 0;
+        postLimitSeekFailed = false;
         seekProviderError = null;
         failure = null;
 
@@ -1036,16 +1038,32 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
 
         int colCount = _columns.Length;
         _session.Sql.ClearLastLinkedError();
-        bool ok = _cursor.ReadBatch(maxRows, destination, out int batchRead, out SqlFailure? batchFail);
+        bool ok;
+        int batchRead;
+        SqlFailure? batchFail;
+        try
+        {
+            ok = _cursor.ReadBatch(maxRows, destination, out batchRead, out batchFail);
+        }
+        catch
+        {
+            // Gate 4 M-3: SelectCursor.ReadBatch clears only a failing partial row on throw; clear every slot
+            // up to maxRows * colCount (unwritten slots are VT_EMPTY) so zero owned variants ever leak.
+            ClearVariants(destination, maxRows * colCount);
+            throw;
+        }
         int writtenCells = batchRead * colCount;
 
-        if (!ok && stopAtLimit && batchRead == maxRows && _cursor.FetchFailure is not null && ReferenceEquals(batchFail, _cursor.FetchFailure))
+        if (!ok && stopAtLimit && batchRead == maxRows && _cursor.FetchFailure is { } postLimitFetch && ReferenceEquals(batchFail, postLimitFetch))
         {
-            // All requested limit rows succeeded; only the post-limit MoveNext hit a WHERE FetchFailure.
-            // Preserve exact per-row AdoBulk.GetRows semantics where AdvancePositionAfterBulk absorbs that probe.
+            // Gate 4 M-2: all requested limit rows succeeded and only the post-limit MoveNext hit a WHERE FetchFailure
+            // (which already consumed any one-shot IPendingWhereSource failure). Record the failure state and signal
+            // AdvancePositionAfterBulk not to re-probe TrySeekView(startIndex + maxRows).
             ok = true;
             batchFail = null;
             _cursorIndex = -1;
+            _ = RecordAndMapFetchFailure(postLimitFetch);
+            postLimitSeekFailed = true;
         }
         else if (!ok)
         {
@@ -1129,13 +1147,19 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
                 {
                     case VarType.Empty:
                     case VarType.Null:
-                    case VarType.I2:
-                    case VarType.I4:
                     case VarType.Currency:
-                    case VarType.R4:
                     case VarType.R8:
                     case VarType.Date:
                     case VarType.Decimal:
+                        break;
+                    case VarType.I2:
+                        cell = new NativeVariant { Vt = (ushort)VarType.I2, Int64 = (ushort)(short)cell.Int64 };
+                        break;
+                    case VarType.I4:
+                        cell = new NativeVariant { Vt = (ushort)VarType.I4, Int64 = (uint)(int)cell.Int64 };
+                        break;
+                    case VarType.R4:
+                        cell = new NativeVariant { Vt = (ushort)VarType.R4, Int64 = (uint)(int)cell.Int64 };
                         break;
                     case VarType.Bool:
                         {

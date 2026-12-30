@@ -1773,10 +1773,10 @@ internal sealed unsafe partial class RecordsetObject : AdoObject
         }
     }
 
-    internal void AdvancePositionAfterBulk(int nextViewIndex)
+    internal void AdvancePositionAfterBulk(int nextViewIndex, bool alreadyFailedSeek = false)
     {
         ResetServerValueReadState();
-        if (TrySeekView(nextViewIndex, out _))
+        if (!alreadyFailedSeek && TrySeekView(nextViewIndex, out _))
         {
             _bof = false;
             _eof = false;

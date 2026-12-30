@@ -133,6 +133,7 @@ internal static unsafe class AdoBulk
                 // matching SelectCursor.ReadBatch's exact row-major layout.
                 NativeVariant* basePtr = colCount > 0 ? (NativeVariant*)SafeArrays.ElementPointer(psaDirect, 0, 0) : null;
                 long totalCells = (long)rowCount * colCount;
+                bool directPostLimitSeekFailed = false;
                 if (useSelectReadBatch && basePtr is not null && totalCells <= int.MaxValue)
                 {
                     if (!batchSelectSource!.TryReadBatchFrom(
@@ -141,6 +142,7 @@ internal static unsafe class AdoBulk
                             new Span<NativeVariant>(basePtr, (int)totalCells),
                             stopAtLimit: true,
                             out int batchRead,
+                            out directPostLimitSeekFailed,
                             out MappedProviderError? batchSeekProvErr,
                             out Failure? batchFail))
                     {
@@ -188,7 +190,7 @@ internal static unsafe class AdoBulk
                         }
                     }
                 }
-                rs.AdvancePositionAfterBulk(startIndex + rowCount);
+                rs.AdvancePositionAfterBulk(startIndex + rowCount, alreadyFailedSeek: directPostLimitSeekFailed);
                 rs.ClearConnectionErrors();
                 OwnedVariant ownedDirect = OwnedVariant.TakeArray(psaDirect, VarType.Variant);
                 psaDirect = 0;
@@ -210,12 +212,14 @@ internal static unsafe class AdoBulk
         using var staged = new PooledVariantBuffer();
         int current = startIndex;
         int fetchedRows = 0;
+        bool postLimitSeekFailed = false;
 
         if (useSelectReadBatch)
         {
             int maxChunkRows = Math.Max(1, PooledVariantBuffer.ChunkSize / colCount);
             int rentCells = maxChunkRows * colCount;
             NativeVariant[] chunkBuf = ArrayPool<NativeVariant>.Shared.Rent(rentCells);
+            int activeChunkCells = 0;
             try
             {
                 while (fetchedRows < limit)
@@ -226,6 +230,7 @@ internal static unsafe class AdoBulk
                     int wantCells = wantRows * colCount;
                     Span<NativeVariant> chunkSpan = chunkBuf.AsSpan(0, wantCells);
                     chunkSpan.Clear();
+                    activeChunkCells = wantCells;
 
                     if (!batchSelectSource!.TryReadBatchFrom(
                             current,
@@ -233,9 +238,11 @@ internal static unsafe class AdoBulk
                             chunkSpan,
                             stopAtLimit,
                             out int batchRead,
+                            out bool chunkPostLimitSeekFailed,
                             out MappedProviderError? seekProvErr,
                             out Failure? batchFail))
                     {
+                        activeChunkCells = 0;
                         if (seekProvErr is { } seekErr)
                         {
                             rs.ReportProviderError(seekErr);
@@ -249,13 +256,21 @@ internal static unsafe class AdoBulk
 
                     if (batchRead == 0)
                     {
+                        activeChunkCells = 0;
                         break;
                     }
 
-                    rs.EnsureServerStaticBookmarksRange(current, batchRead);
+                    // Gate 4 M-3: transfer ownership of all owned variants into staged BEFORE bookmark registration.
                     staged.AddRange(chunkSpan[..(batchRead * colCount)]);
+                    activeChunkCells = 0;
+                    rs.EnsureServerStaticBookmarksRange(current, batchRead);
                     fetchedRows += batchRead;
                     current += batchRead;
+                    if (chunkPostLimitSeekFailed)
+                    {
+                        postLimitSeekFailed = true;
+                        break;
+                    }
 
                     if (batchRead < wantRows)
                     {
@@ -265,6 +280,11 @@ internal static unsafe class AdoBulk
             }
             finally
             {
+                if (activeChunkCells > 0)
+                {
+                    PooledVariantBuffer.ClearOwnedSpan(chunkBuf.AsSpan(0, activeChunkCells));
+                    chunkBuf.AsSpan(0, activeChunkCells).Clear();
+                }
                 ArrayPool<NativeVariant>.Shared.Return(chunkBuf);
             }
         }
@@ -312,7 +332,7 @@ internal static unsafe class AdoBulk
                 NativeVariant* basePtr = (NativeVariant*)SafeArrays.ElementPointer(psa, 0, 0);
                 staged.TransferAllTo(basePtr, (long)fetchedRows * colCount);
             }
-            rs.AdvancePositionAfterBulk(current);
+            rs.AdvancePositionAfterBulk(current, alreadyFailedSeek: postLimitSeekFailed);
             rs.ClearConnectionErrors();
             OwnedVariant owned = OwnedVariant.TakeArray(psa, VarType.Variant);
             psa = 0;
@@ -818,12 +838,25 @@ internal static unsafe class AdoBulk
                 {
                     if (_current is null || _offset == ChunkSize)
                     {
-                        NativeVariant[] next = ArrayPool<NativeVariant>.Shared.Rent(ChunkSize);
-                        if (_current is not null)
+                        NativeVariant[]? next = null;
+                        try
                         {
-                            (_completed ??= []).Add(_current);
-                            _current = null;
-                            _offset = 0;
+                            // Gate 4 M-3: park completed chunk BEFORE renting so _completed.Add throw never leaks a rented array.
+                            if (_current is not null)
+                            {
+                                (_completed ??= []).Add(_current);
+                                _current = null;
+                                _offset = 0;
+                            }
+                            next = ArrayPool<NativeVariant>.Shared.Rent(ChunkSize);
+                        }
+                        catch
+                        {
+                            if (next is not null)
+                            {
+                                ArrayPool<NativeVariant>.Shared.Return(next);
+                            }
+                            throw;
                         }
                         _current = next;
                         _offset = 0;
@@ -842,6 +875,8 @@ internal static unsafe class AdoBulk
                 throw;
             }
         }
+
+        internal static void ClearOwnedSpan(ReadOnlySpan<NativeVariant> span) => ClearSpan(span);
 
         public void TransferAllTo(NativeVariant* dest, long expectedCount)
         {
