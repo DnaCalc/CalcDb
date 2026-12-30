@@ -93,6 +93,8 @@ internal sealed unsafe class OleDbDataSourceObject : ComObject
     private static readonly nint SupportErrorInfoVtable = OleDbErrorPublisher.BuildSupportErrorInfoVtable(&InterfaceSupportsErrorInfoEntry);
 
     private readonly OleDbDataSourceProperties _properties = new();
+    private readonly Lock _sessionsGate = new();
+    private readonly HashSet<OleDbSessionObject> _sessions = new(ReferenceEqualityComparer.Instance);
     private OleDbOpenDatabase? _database;
     private int _activeSessions;
 
@@ -160,9 +162,44 @@ internal sealed unsafe class OleDbDataSourceObject : ComObject
         return -1;
     }
 
-    internal void RegisterSession() => Interlocked.Increment(ref _activeSessions);
+    internal void RegisterSession(OleDbSessionObject session)
+    {
+        lock (_sessionsGate)
+        {
+            _sessions.Add(session);
+        }
+        Interlocked.Increment(ref _activeSessions);
+    }
 
-    internal void UnregisterSession() => Interlocked.Decrement(ref _activeSessions);
+    internal void UnregisterSession(OleDbSessionObject session)
+    {
+        lock (_sessionsGate)
+        {
+            _sessions.Remove(session);
+        }
+        Interlocked.Decrement(ref _activeSessions);
+    }
+
+    /// <summary>
+    /// Invalidates cached decoded TableDefs and <see cref="CalcDb.Sql.Planning.PreparedPlanCache"/> across every
+    /// active <see cref="OleDbSessionObject"/> sharing this <see cref="OleDbDataSourceObject"/> (Gate 4 M-1, Perf-7).
+    /// </summary>
+    internal void InvalidateAllSessionsSqlCache()
+    {
+        OleDbSessionObject[] snapshot;
+        lock (_sessionsGate)
+        {
+            if (_sessions.Count == 0)
+            {
+                return;
+            }
+            snapshot = [.. _sessions];
+        }
+        foreach (OleDbSessionObject session in snapshot)
+        {
+            session.InvalidateSqlCache();
+        }
+    }
 
     private int InitializeCore()
     {

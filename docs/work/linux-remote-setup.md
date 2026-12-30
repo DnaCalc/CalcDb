@@ -43,8 +43,8 @@ Attach both GitHub repositories to the Antigravity project's resources so the sc
      - `ROSLYNSKILLS_MAX_DAEMON_HOSTS=3` (down from default `8`, cleanly fitting `CalcDb.Sql.slnf` + `CalcDb.Isam.slnf` + `RoslynSkills.slnx`)
      - `ROSLYNSKILLS_DAEMON_IDLE_TIMEOUT_MINUTES=60` (up from default `30`, avoiding cold reloads across pauses/reviews)
    - `~/.bashrc` and `~/.profile` strip Ubuntu's non-interactive early-return guard and export `DOTNET_ROOT`, `DOTNET_CLI_TELEMETRY_OPTOUT=1`, `DOTNET_NOLOGO=1`, `DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1`, and `PATH`.
-6. **Pre-restoring `CalcDb.Sql.slnf` and `CalcDb.Isam.slnf`:**
-   - Running `dotnet restore` for both cross-platform solution filters inside `env-setup.sh` warms `~/.nuget/packages` and generates `obj/project.assets.json` before Turn 1 (preventing `WorkspaceAutoRestore` stalls on the first MCP call and allowing `dotnet build --no-restore` / `dotnet test --no-restore` immediately).
+6. **Pre-restoring `CalcDb.Sql.slnf`, `CalcDb.Isam.slnf`, `CalcDb.Evidence.Tests`, and `CalcDb.Corpus.Tests`:**
+   - Running `dotnet restore` for both cross-platform solution filters plus `CalcDb.Evidence.Tests` and `CalcDb.Corpus.Tests` inside `env-setup.sh` warms `~/.nuget/packages` and generates `obj/project.assets.json` before Turn 1 (preventing `WorkspaceAutoRestore` stalls on the first MCP call and allowing `dotnet build --no-restore` / `dotnet test --no-restore` immediately across all 8 portable test suites).
    - Never start a background Roslyn daemon inside `env-setup.sh` (provisioning teardown can terminate background processes and leave stale sockets).
 7. **MCP vs. `roscli` on Antigravity-hosted Remote Agents vs. self-hosted Linux:**
    - **Antigravity cloud-hosted Remote Agents** does **not** load custom `mcp_config.json` / local `stdio` MCP servers (even when `env-setup.sh` writes `~/.gemini/{config,antigravity}/mcp_config.json` before Turn 1). In cloud Remote Agents sessions, use **`roscli`** against the same warm `RoslynSkills.WorkspaceHost` daemon (being optimized specifically for CLI use in that environment).
@@ -260,12 +260,16 @@ for RC in "$HOME/.bashrc" "$HOME/.profile"; do
   done
 done
 
-# 7. Pre-restore CalcDb cross-platform solution filters so Turn 1 starts with warm NuGet & project.assets.json
+# 7. Pre-restore CalcDb cross-platform solution filters and portable test projects so Turn 1 starts with warm NuGet & project.assets.json
 CALCDB_DIR="$HOME/DnaCalc/CalcDb"
 if [ -d "$CALCDB_DIR" ]; then
-  for SLNF in CalcDb.Sql.slnf CalcDb.Isam.slnf; do
-    if [ -f "$CALCDB_DIR/$SLNF" ]; then
-      "$DOTNET_DIR/dotnet" restore "$CALCDB_DIR/$SLNF" --nologo -v q
+  for TARGET in \
+    CalcDb.Sql.slnf \
+    CalcDb.Isam.slnf \
+    tests/CalcDb.Evidence.Tests/CalcDb.Evidence.Tests.csproj \
+    tests/CalcDb.Corpus.Tests/CalcDb.Corpus.Tests.csproj; do
+    if [ -f "$CALCDB_DIR/$TARGET" ]; then
+      "$DOTNET_DIR/dotnet" restore "$CALCDB_DIR/$TARGET" --nologo -v q
     fi
   done
 fi

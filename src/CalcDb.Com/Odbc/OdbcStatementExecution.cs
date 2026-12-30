@@ -4,6 +4,8 @@ using CalcDb.Isam;
 using CalcDb.Sql;
 using CalcDb.Values;
 using static CalcDb.Com.Odbc.OdbcAbiConstants;
+using CalcDb.Sql.Spill;
+using CalcDb.Sql.Planning;
 
 namespace CalcDb.Com.Odbc;
 
@@ -185,6 +187,7 @@ internal sealed class OdbcGetDataCursor
 internal sealed unsafe class OdbcResultCursor : IDisposable
 {
     private readonly SelectCursor? _cursor;
+    private readonly ISqlTempStore? _tempStore;
     private readonly object?[][]? _inMemoryRows;
     private readonly bool _isScrollable;
     private readonly long _maxRows; // 0 = unlimited
@@ -213,9 +216,11 @@ internal sealed unsafe class OdbcResultCursor : IDisposable
         SelectCursor cursor,
         OdbcColumnMetadata[] columns,
         bool isScrollable,
-        nuint maxRows)
+        nuint maxRows,
+        ISqlTempStore? tempStore = null)
     {
         _cursor = cursor;
+        _tempStore = tempStore;
         Columns = columns;
         _isScrollable = isScrollable;
         _maxRows = maxRows > unchecked((nuint)long.MaxValue) ? long.MaxValue : (long)maxRows;
@@ -254,6 +259,7 @@ internal sealed unsafe class OdbcResultCursor : IDisposable
     }
 
     public OdbcColumnMetadata[] Columns { get; }
+    internal LazySqlTempStore? LazyTempStore => _tempStore as LazySqlTempStore;
     public bool IsScrollable => _isScrollable;
     public long CurrentRowsetStartOneBased => _rowsetStartOneBased;
     public long CurrentRowsetLength => _rowsetLength;
@@ -904,6 +910,7 @@ internal sealed unsafe class OdbcResultCursor : IDisposable
         _scratchVariant?.Dispose();
         _scratchVariant = null;
         _cursor?.Dispose();
+        _tempStore?.Dispose();
     }
 }
 
@@ -3417,21 +3424,62 @@ internal static unsafe class OdbcStatementExecutor
                     }
                 }
 
-                SelectCursor? cursor = SelectCursor.Open(boundSelect, db.SqlDatabase, resultKind, boundParams, out SqlFailure? openFail);
-                if (cursor is null)
+                ISqlDatabase selectDb = ComHostSqlExecution.ResolveSelectDatabaseAndPlanCache(
+                    db.SqlDatabase,
+                    boundSelect,
+                    db.ActivePlanCache,
+                    out PreparedPlanCache? effectivePlanCache);
+                SqlExecutionOptions execOptions = ComHostSqlExecution.CreateOnDemandOptions(effectivePlanCache);
+                ISqlTempStore? tempStore = execOptions.TempStore;
+                SelectCursor? cursor = null;
+                try
                 {
-                    failedSets++;
-                    string mappedState = PostSqlFailureAndReturnState(stmt, openFail!, rowNumber: s + 1, columnNumber: SQL_NO_COLUMN_NUMBER);
-                    if (statusArr is not null)
+                    cursor = SelectCursor.Open(
+                        boundSelect,
+                        selectDb,
+                        resultKind,
+                        boundParams,
+                        execOptions,
+                        out SqlFailure? openFail,
+                        cancellationToken: opOwner.Token);
+                    if (cursor is null)
                     {
-                        statusArr[s] = SQL_PARAM_ERROR;
+                        tempStore?.Dispose();
+                        tempStore = null;
+                        if (openFail is { IsNotModelled: true }
+                            && string.Equals(openFail.NotModelled, "NotModelled.Canceled", StringComparison.Ordinal))
+                        {
+                            for (int rem = s; rem < paramSetCount; rem++)
+                            {
+                                if (statusArr is not null) statusArr[rem] = SQL_PARAM_UNUSED;
+                                receipts.Add(new OdbcParameterSetReceipt(rem, OdbcParameterSetDisposition.Canceled, 0, "HY008", 0, "Operation canceled."));
+                            }
+                            if (processedPtr is not null) *processedPtr = (nuint)(processedSets - 1);
+                            stmt.LastRowCount = -1;
+                            stmt.LastParameterSetReceipts = receipts;
+                            return RetireCanceledOperation(stmt, opOwner, "SELECT CURSOR", SQL_DIAG_SELECT_CURSOR, clearBeforePost: failedSets == 0);
+                        }
+                        failedSets++;
+                        string mappedState = PostSqlFailureAndReturnState(stmt, openFail!, rowNumber: s + 1, columnNumber: SQL_NO_COLUMN_NUMBER);
+                        if (statusArr is not null)
+                        {
+                            statusArr[s] = SQL_PARAM_ERROR;
+                        }
+                        receipts.Add(new OdbcParameterSetReceipt(s, OdbcParameterSetDisposition.Failed, 0, mappedState, openFail!.IsNotModelled ? 0 : openFail.Number, openFail.Message));
+                        continue;
                     }
-                    receipts.Add(new OdbcParameterSetReceipt(s, OdbcParameterSetDisposition.Failed, 0, mappedState, openFail!.IsNotModelled ? 0 : openFail.Number, openFail.Message));
-                    continue;
-                }
 
-                plan.RefreshColumnsFromCursor(cursor);
-                openedCursors.Add(new OdbcResultCursor(cursor, plan.Columns, isScrollable, stmt.MaxRows));
+                    plan.RefreshColumnsFromCursor(cursor);
+                    openedCursors.Add(new OdbcResultCursor(cursor, plan.Columns, isScrollable, stmt.MaxRows, tempStore));
+                    cursor = null;
+                    tempStore = null;
+                }
+                catch
+                {
+                    cursor?.Dispose();
+                    tempStore?.Dispose();
+                    throw;
+                }
                 succeededSets++;
                 if (statusArr is not null)
                 {

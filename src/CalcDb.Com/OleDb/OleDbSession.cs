@@ -10,6 +10,8 @@ using CalcDb.Isam.Transactions;
 using CalcDb.Storage;
 using CalcDb.Values;
 using CalcDb.Values.Scalar;
+using CalcDb.Sql;
+using CalcDb.Sql.Planning;
 
 namespace CalcDb.Com.OleDb;
 
@@ -23,18 +25,21 @@ internal sealed class OleDbSqlSessionHost : ISqlSessionHost
     private readonly OleDbOpenDatabase _database;
     private readonly TransactionCoordinator _transactions;
     private readonly Func<string, bool> _isTableInUse;
-    private readonly Action _onCatalogReloaded;
+    private readonly Action _onLocalSchemaInvalidated;
+    private readonly Action _onCommittedSchemaPublished;
 
     public OleDbSqlSessionHost(
         OleDbOpenDatabase database,
         TransactionCoordinator transactions,
         Func<string, bool> isTableInUse,
-        Action onCatalogReloaded)
+        Action onLocalSchemaInvalidated,
+        Action onCommittedSchemaPublished)
     {
         _database = database;
         _transactions = transactions;
         _isTableInUse = isTableInUse;
-        _onCatalogReloaded = onCatalogReloaded;
+        _onLocalSchemaInvalidated = onLocalSchemaInvalidated;
+        _onCommittedSchemaPublished = onCommittedSchemaPublished;
     }
 
     public CatalogSnapshot Catalog => _database.Session.Catalog;
@@ -62,12 +67,26 @@ internal sealed class OleDbSqlSessionHost : ISqlSessionHost
         _database.Session.OpenSchemaWriter(out failure, _transactions.OverlayOf(Cache));
 
     public void SqlSchemaPublished(ulong extentPages) =>
-        _database.Session.SqlSchemaPublished(extentPages, _isTableInUse, _onCatalogReloaded);
+        _database.Session.SqlSchemaPublished(
+            extentPages,
+            _isTableInUse,
+            _transactions.Depth > 0 ? _onLocalSchemaInvalidated : _onCommittedSchemaPublished);
 
     public IReadOnlyList<Relationship>? Relationships(out string? failure) =>
         _database.Session.Relationships(out failure);
 
     public bool IsTableInUse(string tableName) => _isTableInUse(tableName);
+}
+
+/// <summary>
+/// <see cref="ComSqlDatabase"/> subclass exposing <see cref="OleDbSessionObject.ActivePlanCache"/> and
+/// <see cref="ISqlDatabase.SchemaGeneration"/> without modifying unowned <c>CalcDb.Com.Core</c> (Perf-7, W-L5, W-14).
+/// </summary>
+internal sealed class OleDbSqlDatabase(OleDbSqlSessionHost host, OleDbSessionObject session) : ComSqlDatabase(host), ISqlDatabase
+{
+    public PreparedPlanCache? PlanCache => session.ActivePlanCache;
+
+    public long SchemaGeneration => session.Transactions.Depth == 0 ? session.PlanCache.CurrentSchemaGeneration : 0;
 }
 
 /// <summary>
@@ -90,6 +109,7 @@ internal sealed unsafe class OleDbSessionObject : ComObject
 
     private readonly OleDbDataSourceObject _dataSource;
     private readonly TransactionCoordinator _transactions;
+    private readonly PreparedPlanCache _planCache = new();
     private readonly ComSqlDatabase _sql;
     private readonly List<WeakReference<OleDbRowsetObject>> _rowsets = [];
     private readonly Lock _txnLockGate = new();
@@ -123,7 +143,7 @@ internal sealed unsafe class OleDbSessionObject : ComObject
             _dataSource = dataSource;
             _dataSource.AddRef();
             addedRef = true;
-            _dataSource.RegisterSession();
+            _dataSource.RegisterSession(this);
             registered = true;
 
             OleDbOpenDatabase db = _dataSource.Database ?? throw new InvalidOperationException("Data source is not initialized.");
@@ -133,8 +153,8 @@ internal sealed unsafe class OleDbSessionObject : ComObject
                 Publisher = db.IsReadOnly ? null : new PoolCoordinatedPublicationTarget(db.FullPath, new LockerAttributedPublicationTarget(db.Session, locker), "OLE DB"),
                 WaitPolicy = LockWaitPolicy.Default,
             };
-            var host = new OleDbSqlSessionHost(db, tx, _ => false, () => _sql?.Forget());
-            sql = new ComSqlDatabase(host);
+            var host = new OleDbSqlSessionHost(db, tx, _ => false, InvalidateSqlCache, _dataSource.InvalidateAllSessionsSqlCache);
+            sql = new OleDbSqlDatabase(host, this);
             _transactions = tx;
             _sql = sql;
         }
@@ -144,7 +164,7 @@ internal sealed unsafe class OleDbSessionObject : ComObject
             tx?.Dispose();
             if (registered)
             {
-                _dataSource!.UnregisterSession();
+                _dataSource!.UnregisterSession(this);
             }
             if (addedRef)
             {
@@ -159,9 +179,17 @@ internal sealed unsafe class OleDbSessionObject : ComObject
     public bool IsReadOnly => _dataSource.Database?.IsReadOnly ?? true;
     internal TransactionCoordinator Transactions => _transactions;
     internal ComSqlDatabase Sql => _sql;
+    internal PreparedPlanCache PlanCache => _planCache;
+    internal PreparedPlanCache? ActivePlanCache => _transactions.Depth == 0 ? _planCache : null;
     public int ActiveTransactionLevel => _activeTransactionLevel;
     public bool HasUnresolvedOutcome => _hasUnresolvedOutcome;
     public string? LastRefusalReason { get; private set; }
+
+    internal void InvalidateSqlCache()
+    {
+        _sql?.Forget();
+        _planCache.InvalidateSchema();
+    }
 
     /// <summary>
     /// Retain external companion DDL exclusive table locks for the lifetime of an active OLE DB manual transaction
@@ -331,9 +359,10 @@ internal sealed unsafe class OleDbSessionObject : ComObject
         finally
         {
             ReleaseAllTxnExternalLocks();
+            _planCache.Clear();
             _sql.Dispose();
             _transactions.Dispose();
-            _dataSource.UnregisterSession();
+            _dataSource.UnregisterSession(this);
             _dataSource.Release();
         }
     }
@@ -592,12 +621,12 @@ internal sealed unsafe class OleDbSessionObject : ComObject
         if (_activeTransactionLevel == 0)
         {
             ReleaseAllTxnExternalLocks();
-            _sql.Forget();
+            _dataSource.InvalidateAllSessionsSqlCache();
             NotifyRowsetsTransactionCompleted(committed: true);
         }
         else
         {
-            _sql.Forget();
+            InvalidateSqlCache();
             RefreshRowsetsCursors();
         }
 
@@ -655,7 +684,7 @@ internal sealed unsafe class OleDbSessionObject : ComObject
             {
                 ReleaseAllTxnExternalLocks();
             }
-            _sql.Forget();
+            InvalidateSqlCache();
             if (_activeTransactionLevel == 0)
             {
                 NotifyRowsetsTransactionCompleted(committed: false);
@@ -729,12 +758,12 @@ internal sealed unsafe class OleDbSessionObject : ComObject
         if (_activeTransactionLevel == 0)
         {
             ReleaseAllTxnExternalLocks();
-            _sql.Forget();
+            InvalidateSqlCache();
             NotifyRowsetsTransactionCompleted(committed: false);
         }
         else
         {
-            _sql.Forget();
+            InvalidateSqlCache();
             RefreshRowsetsCursors();
         }
 

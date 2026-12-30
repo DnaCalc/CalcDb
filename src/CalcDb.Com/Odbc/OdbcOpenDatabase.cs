@@ -6,11 +6,23 @@ using CalcDb.Isam;
 using CalcDb.Isam.Edit;
 using CalcDb.Isam.Transactions;
 using CalcDb.Sql;
+using CalcDb.Sql.Planning;
 using CalcDb.Storage;
 using CalcDb.Storage.Windows;
 using CalcDb.Values.Scalar;
 
 namespace CalcDb.Com.Odbc;
+
+/// <summary>
+/// <see cref="ComSqlDatabase"/> subclass exposing <see cref="OdbcOpenDatabase.ActivePlanCache"/> and
+/// <see cref="ISqlDatabase.SchemaGeneration"/> without modifying unowned <c>CalcDb.Com.Core</c> (Perf-7, W-L6, W-14).
+/// </summary>
+internal sealed class OdbcSqlDatabase(OdbcOpenDatabase db) : ComSqlDatabase(db), ISqlDatabase
+{
+    public PreparedPlanCache? PlanCache => db.ActivePlanCache;
+
+    public long SchemaGeneration => db.Transactions.Depth == 0 ? db.PlanCache.CurrentSchemaGeneration : 0;
+}
 
 /// <summary>
 /// Owned open database handle held by a connected <see cref="OdbcConnectionHandle"/> directly over shared
@@ -132,6 +144,7 @@ internal sealed class OdbcOpenDatabase : ISqlSessionHost, IDisposable
 
     private readonly OdbcPathCoordinator _pathCoordinator;
     private readonly ComDatabaseSession _session;
+    private readonly PreparedPlanCache _planCache = new();
     private readonly ComSqlDatabase _sqlDatabase;
     private readonly Func<string, bool>? _isTableInUse;
     private readonly Lock _externalRefreshGate = new();
@@ -169,7 +182,7 @@ internal sealed class OdbcOpenDatabase : ISqlSessionHost, IDisposable
         _session = session;
         Transactions = transactions;
         _isTableInUse = isTableInUse;
-        _sqlDatabase = new ComSqlDatabase(this);
+        _sqlDatabase = new OdbcSqlDatabase(this);
 
         file.OnPagesWritten = (pages, extentPages) => _pathCoordinator.NotifyDiskWrite(this, pages, extentPages);
         _pathCoordinator.Register(this);
@@ -206,6 +219,8 @@ internal sealed class OdbcOpenDatabase : ISqlSessionHost, IDisposable
     public ISqlDatabase SqlDatabase => _sqlDatabase;
     public ISqlSchemaDatabase SqlSchemaDatabase => _sqlDatabase;
     internal ComSqlDatabase ComSql => _sqlDatabase;
+    internal PreparedPlanCache PlanCache => _planCache;
+    internal PreparedPlanCache? ActivePlanCache => Transactions.Depth == 0 ? _planCache : null;
 
     public QueryCatalog? Queries
     {
@@ -543,19 +558,14 @@ internal sealed class OdbcOpenDatabase : ISqlSessionHost, IDisposable
         // committed _session._extentPages or broadcasting uncommitted DDL to sibling connections (Gate 4 Finding 1).
         if (Transactions.Depth > 0)
         {
-            ClearOverlaySchemaCache();
-            _sqlDatabase.Forget();
+            InvalidateSqlCache();
             return;
         }
 
         _session.SqlSchemaPublished(
             extentPages,
             IsTableInUse,
-            onCatalogReloaded: () =>
-            {
-                ClearOverlaySchemaCache();
-                _sqlDatabase.Forget();
-            });
+            onCatalogReloaded: InvalidateSqlCache);
         _pathCoordinator.NotifySchemaChanged(this);
     }
 
@@ -603,6 +613,7 @@ internal sealed class OdbcOpenDatabase : ISqlSessionHost, IDisposable
     {
         ClearOverlaySchemaCache();
         _sqlDatabase.Forget();
+        _planCache.InvalidateSchema();
     }
 
     public IReadOnlyList<Relationship>? Relationships(out string? failure)
@@ -814,6 +825,7 @@ internal sealed class OdbcOpenDatabase : ISqlSessionHost, IDisposable
         {
             ReleaseAllTxnExternalLocks();
             ClearOverlaySchemaCache(forceDisposeAll: true);
+            _planCache.Clear();
             _sqlDatabase.Dispose();
             Transactions.Dispose();
             _session.DisposeAll();

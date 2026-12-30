@@ -40,9 +40,9 @@ function ConvertFrom-UtcTimestamp([string] $Value) {
 }
 
 # Landing checks: the first run of each name decides the first-pass rate; filtered runs are iterations, not landings.
-$ledger = Join-Path $env:LOCALAPPDATA "CalcDb\landing-runs.tsv"
+$ledger = if (-not [string]::IsNullOrEmpty($env:LOCALAPPDATA)) { Join-Path $env:LOCALAPPDATA "CalcDb\landing-runs.tsv" } else { $null }
 $sinceUtc = ([DateTime] $Since).ToUniversalTime()
-$runs = if (Test-Path $ledger) { @(Import-Csv $ledger -Delimiter "`t" | Where-Object { (ConvertFrom-UtcTimestamp $_.utc) -ge $sinceUtc -and $_.filtered -eq 'False' }) } else { @() }
+$runs = if ($ledger -and (Test-Path $ledger)) { @(Import-Csv $ledger -Delimiter "`t" | Where-Object { (ConvertFrom-UtcTimestamp $_.utc) -ge $sinceUtc -and $_.filtered -eq 'False' }) } else { @() }
 # A landing is a run in the check worktree (mode branch or files); a child's -InPlace self-checks are its own
 # iterations and are counted apart (2026-11-25: their reruns had pulled the landing rate below its line).
 $landingRuns = @($runs | Where-Object mode -ne 'inplace')
@@ -59,9 +59,10 @@ $baselines = @(git -C $repo log --since="$Since" --reverse --format=%s -- docs/w
 
 $status = Select-String (Join-Path $repo 'docs/work/register.md') -Pattern '\| (done|partial|ready|blocked|not started)[^|]*\|' |
     ForEach-Object { $_.Matches[0].Groups[1].Value } | Group-Object | ForEach-Object { "$($_.Name) $($_.Count)" }
-$bins = Join-Path $env:LOCALAPPDATA "CalcDb\compare-bin"
-$snapshots = if (Test-Path $bins) { @(Get-ChildItem $bins -Directory).Count } else { 0 }
-$exports = @(Get-ChildItem $env:TEMP -Directory -Filter 'calcdb-land-*' | Where-Object Name -ne 'calcdb-land-out').Count
+$bins = if (-not [string]::IsNullOrEmpty($env:LOCALAPPDATA)) { Join-Path $env:LOCALAPPDATA "CalcDb\compare-bin" } else { $null }
+$snapshots = if ($bins -and (Test-Path $bins)) { @(Get-ChildItem $bins -Directory).Count } else { 0 }
+$tempDir = if (-not [string]::IsNullOrEmpty($env:TEMP)) { $env:TEMP } else { [System.IO.Path]::GetTempPath() }
+$exports = if (Test-Path $tempDir) { @(Get-ChildItem $tempDir -Directory -Filter 'calcdb-land-*' | Where-Object Name -ne 'calcdb-land-out').Count } else { 0 }
 
 function Pct($x) { "{0:P0}" -f $x }
 "## Indicators since $Since ($commits commits)"

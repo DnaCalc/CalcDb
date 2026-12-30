@@ -6,7 +6,10 @@ using CalcDb.Format;
 using CalcDb.Foundation;
 using CalcDb.Isam;
 using CalcDb.Sql;
+using CalcDb.Sql.Spill;
 using CalcDb.Values;
+using CalcDb.Values.Scalar;
+using CalcDb.Values.Windows;
 
 namespace CalcDb.Com.Ado;
 
@@ -62,6 +65,8 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
     private readonly AdoOpenSession _session;
     private readonly BoundSelect _plan;
     private readonly SelectCursor _cursor;
+    private readonly ISqlTempStore? _tempStore;
+    private readonly SqlExecutionOptions _executionOptions;
     private readonly AdoFieldDescriptor[] _columns;
     private readonly string[] _heldTables;
     private readonly AdoSelectContext _context;
@@ -79,6 +84,8 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
         AdoOpenSession session,
         BoundSelect plan,
         SelectCursor cursor,
+        ISqlTempStore? tempStore,
+        SqlExecutionOptions executionOptions,
         AdoFieldDescriptor[] columns,
         string[] heldTables,
         int knownCount,
@@ -90,6 +97,8 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
         _session = session;
         _plan = plan;
         _cursor = cursor;
+        _tempStore = tempStore;
+        _executionOptions = executionOptions;
         _columns = columns;
         _heldTables = heldTables;
         _context = context;
@@ -100,6 +109,10 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
         _knownCount = knownCount;
         _cursorIndex = cursor.Eof ? -1 : 0;
     }
+
+    internal SqlExecutionOptions ExecutionOptions => _executionOptions;
+
+    internal LazySqlTempStore? LazyTempStore => _tempStore as LazySqlTempStore;
 
     public AdoSelectContext Context => _context;
 
@@ -223,11 +236,26 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
             }
         }
         // Snapshot ResultKind allows MoveFirst even on ForwardOnly ADO cursors (r-oledb-odbc/fetch-moves #37).
+        SqlExecutionOptions execOptions = AdoSqlExecution.CreateOnDemandOptions(session.ActivePlanCache);
+        ISqlTempStore? tempStore = execOptions.TempStore;
         SelectCursor? cursor;
         try
         {
             session.Sql.ClearLastLinkedError();
-            cursor = SelectCursor.Open(plan, session.Sql, ResultKind.Snapshot, boundParams, cancellationToken, out failure);
+            cursor = SelectCursor.Open(
+                plan,
+                session.Sql,
+                ResultKind.Snapshot,
+                boundParams,
+                execOptions,
+                out failure,
+                cancellationToken: cancellationToken);
+        }
+        catch
+        {
+            tempStore?.Dispose();
+            plan.Dispose();
+            throw;
         }
         finally
         {
@@ -235,6 +263,7 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
         }
         if (cursor is null)
         {
+            tempStore?.Dispose();
             if (session.TryLinkedTargetRefusal(failure!, out refusal))
             {
                 plan.Dispose();
@@ -251,21 +280,31 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
             return null;
         }
 
-        bool allowFixedChar = !context.IsMdb
-            && context.Route == AdoSelectRoute.RecordsetOpenSql
-            && context.CursorLocation == 3
-            && context.CursorType == 3
-            && context.LockType == 1;
-        AdoFieldDescriptor[] columns = BuildSelectColumns(session, plan, cursor, out AdoSelectShape shape, allowFixedChar);
+        try
+        {
+            bool allowFixedChar = !context.IsMdb
+                && context.Route == AdoSelectRoute.RecordsetOpenSql
+                && context.CursorLocation == 3
+                && context.CursorType == 3
+                && context.LockType == 1;
+            AdoFieldDescriptor[] columns = BuildSelectColumns(session, plan, cursor, out AdoSelectShape shape, allowFixedChar);
 
-        string[] heldTables = [.. plan.Sources.Where(s => s.TableName.Length > 0).Select(s => s.TableName).Distinct(StringComparer.OrdinalIgnoreCase)];
-        bool hasSavedQueryFromSource = !plan.HasSubqueryFromSource
-            && plan.Sources.Count == 1
-            && plan.Sources[0].TableName.Length == 0
-            && !string.IsNullOrEmpty(plan.Sources[0].ScopeName)
-            && session.FindSavedQuery(plan.Sources[0].ScopeName) is not null;
-        int knownCount = cursor.Eof ? 0 : -1;
-        return new SelectRowSource(session, plan, cursor, columns, heldTables, knownCount, context, shape, isSavedQuery, hasSavedQueryFromSource);
+            string[] heldTables = [.. plan.Sources.Where(s => s.TableName.Length > 0).Select(s => s.TableName).Distinct(StringComparer.OrdinalIgnoreCase)];
+            bool hasSavedQueryFromSource = !plan.HasSubqueryFromSource
+                && plan.Sources.Count == 1
+                && plan.Sources[0].TableName.Length == 0
+                && !string.IsNullOrEmpty(plan.Sources[0].ScopeName)
+                && session.FindSavedQuery(plan.Sources[0].ScopeName) is not null;
+            int knownCount = cursor.Eof ? 0 : -1;
+            return new SelectRowSource(session, plan, cursor, tempStore, execOptions, columns, heldTables, knownCount, context, shape, isSavedQuery, hasSavedQueryFromSource);
+        }
+        catch
+        {
+            cursor.Dispose();
+            tempStore?.Dispose();
+            plan.Dispose();
+            throw;
+        }
     }
 
     internal static bool TryPrepareColumns(AdoOpenSession session, string sql, out AdoFieldDescriptor[] columns)
@@ -460,36 +499,7 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
         }
         if (_cursor.FetchFailure is { } fetch)
         {
-            MappedProviderError? mapped = null;
-            Failure? unmodelled = null;
-            if (_session.TryLinkedTargetRefusal(fetch, out unmodelled))
-            {
-                // Keep mapped null so unmodelled refusal surfaces instead of 3078.
-            }
-            else if (fetch.Number == 11 && !_isSavedQuery)
-            {
-                if (_context.CursorLocation == 2)
-                {
-                    mapped = AdoSqlErrors.DivisionByZeroOnRowset();
-                }
-                else
-                {
-                    unmodelled = Failure.NotModelled(
-                        "NotModelled.AdoClientCursorFetchDivZero",
-                        "Division by zero during client-cursor SQL SELECT materialization has no retained ACE record");
-                }
-            }
-            else
-            {
-                mapped = AdoSqlErrors.TryMap(fetch, _isSavedQuery, out unmodelled, isSelect: true);
-            }
-            IsLastSeekSticky = _stickyAtOpen
-                || fetch.IsNotModelled
-                || (ReferenceEquals(_lastFetchFailure, fetch) && _lastFetchRecordCount == _cursor.RecordCount);
-            _lastFetchFailure = fetch;
-            _lastFetchRecordCount = _cursor.RecordCount;
-            LastSeekProviderError = mapped;
-            failure = mapped?.ComFailure ?? unmodelled;
+            failure = RecordAndMapFetchFailure(fetch);
             return false;
         }
         _lastFetchFailure = null;
@@ -543,7 +553,7 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
         }
 
         // Base table Guid, Precision-38 Decimal, or Complex columns: SelectCursor.Read already stood
-        // on the row before evaluating BoundExpression, so read directly through the positioned IRecordCursor.
+        // on the row before evaluating ExpressionProgram / ExpressionEvaluator, so read directly through the positioned IRecordCursor.
         // Base table Binary (204) and OLE (205) columns now flow through CalcDb.Sql -> AdoFieldValues.FromSqlVariant.
         if (desc.IsBaseTableColumn && desc.BaseColumn is { } baseCol
             && baseCol.TypeCode is NativeTypes.Guid or NativeTypes.Numeric or NativeTypes.Complex)
@@ -929,9 +939,316 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
         return false;
     }
 
+    private Failure? RecordAndMapFetchFailure(SqlFailure fetch)
+    {
+        MappedProviderError? mapped = null;
+        Failure? unmodelled = null;
+        if (_session.TryLinkedTargetRefusal(fetch, out unmodelled))
+        {
+            // Keep mapped null so unmodelled refusal surfaces instead of 3078.
+        }
+        else if (fetch.Number == 11 && !_isSavedQuery)
+        {
+            if (_context.CursorLocation == 2)
+            {
+                mapped = AdoSqlErrors.DivisionByZeroOnRowset();
+            }
+            else
+            {
+                unmodelled = Failure.NotModelled(
+                    "NotModelled.AdoClientCursorFetchDivZero",
+                    "Division by zero during client-cursor SQL SELECT materialization has no retained ACE record");
+            }
+        }
+        else
+        {
+            mapped = AdoSqlErrors.TryMap(fetch, _isSavedQuery, out unmodelled, isSelect: true);
+        }
+        IsLastSeekSticky = _stickyAtOpen
+            || fetch.IsNotModelled
+            || (ReferenceEquals(_lastFetchFailure, fetch) && _lastFetchRecordCount == _cursor.RecordCount);
+        _lastFetchFailure = fetch;
+        _lastFetchRecordCount = _cursor.RecordCount;
+        LastSeekProviderError = mapped;
+        return mapped?.ComFailure ?? unmodelled;
+    }
+
+    /// <summary>
+    /// Returns <see langword="true"/> when <see cref="SelectCursor.ReadBatch"/> can bulk-read all columns in ordinal
+    /// order for a server-side <c>GetRows</c> call with exact ADO coercion parity (Perf-4, W-09, W-14).
+    /// Excludes client cursors, column subsets/reorders, fixed NCHAR (130), DATETIME2 (135), non-base expressions
+    /// (whose row-level SQL errors coerce to <c>VT_EMPTY</c>), and base GUID/Numeric/Complex columns that read
+    /// directly from <see cref="IRecordCursor"/>.
+    /// </summary>
+    internal bool CanUseReadBatchFastPath(bool isClientCursor, int[] colOrdinals)
+    {
+        if (isClientCursor || colOrdinals.Length == 0 || colOrdinals.Length != _columns.Length)
+        {
+            return false;
+        }
+        for (int c = 0; c < colOrdinals.Length; c++)
+        {
+            if (colOrdinals[c] != c)
+            {
+                return false;
+            }
+            AdoFieldDescriptor desc = _columns[c];
+            if (desc.MetadataRefusal is not null
+                || !desc.IsBaseTableColumn
+                || desc.AdoType is 130 or 135
+                || desc.BaseColumn is { TypeCode: NativeTypes.Guid or NativeTypes.Numeric or NativeTypes.Complex })
+            {
+                return false;
+            }
+            if (desc.AdoType is 204 or 205 && !IsRecordedBinaryOrOleRead(desc.AdoType, out _))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /// <summary>
+    /// Bulk-reads up to <paramref name="maxRows"/> rows starting at <paramref name="startIndex"/> into
+    /// <paramref name="destination"/> (row-major <c>(row * Columns.Length) + col</c>) via
+    /// <see cref="SelectCursor.ReadBatch"/> and applies exact server-cursor ADO wire normalizations in-place.
+    /// Guarantees zero leaked <c>BSTR</c>/<c>SAFEARRAY</c> payloads on every failure or exception path.
+    /// </summary>
+    internal bool TryReadBatchFrom(
+        int startIndex,
+        int maxRows,
+        Span<NativeVariant> destination,
+        bool stopAtLimit,
+        out int rowsRead,
+        out bool postLimitSeekFailed,
+        out MappedProviderError? seekProviderError,
+        out Failure? failure)
+    {
+        rowsRead = 0;
+        postLimitSeekFailed = false;
+        seekProviderError = null;
+        failure = null;
+
+        if (!TrySeek(startIndex, out Failure? seekFail))
+        {
+            seekProviderError = LastSeekProviderError;
+            failure = seekFail;
+            return false;
+        }
+
+        int colCount = _columns.Length;
+        _session.Sql.ClearLastLinkedError();
+        bool ok;
+        int batchRead;
+        SqlFailure? batchFail;
+        try
+        {
+            ok = _cursor.ReadBatch(maxRows, destination, out batchRead, out batchFail);
+        }
+        catch
+        {
+            // Gate 4 M-3: SelectCursor.ReadBatch clears only a failing partial row on throw; clear every slot
+            // up to maxRows * colCount (unwritten slots are VT_EMPTY) so zero owned variants ever leak.
+            ClearVariants(destination, maxRows * colCount);
+            throw;
+        }
+        int writtenCells = batchRead * colCount;
+
+        if (!ok && stopAtLimit && batchRead == maxRows && _cursor.FetchFailure is { } postLimitFetch && ReferenceEquals(batchFail, postLimitFetch))
+        {
+            // Gate 4 M-2: all requested limit rows succeeded and only the post-limit MoveNext hit a WHERE FetchFailure
+            // (which already consumed any one-shot IPendingWhereSource failure). Record the failure state and signal
+            // AdvancePositionAfterBulk not to re-probe TrySeekView(startIndex + maxRows).
+            ok = true;
+            batchFail = null;
+            _cursorIndex = -1;
+            _ = RecordAndMapFetchFailure(postLimitFetch);
+            postLimitSeekFailed = true;
+        }
+        else if (!ok)
+        {
+            ClearVariants(destination, writtenCells);
+            if (_cursor.FetchFailure is { } fetch && ReferenceEquals(batchFail, fetch))
+            {
+                _cursorIndex = -1;
+                failure = RecordAndMapFetchFailure(fetch);
+                seekProviderError = LastSeekProviderError;
+            }
+            else
+            {
+                _cursorIndex = _cursor.Eof ? -1 : startIndex + batchRead;
+                if (_session.TryLinkedTargetRefusal(batchFail!, out failure))
+                {
+                    return false;
+                }
+                if (batchFail is { Number: 3021 })
+                {
+                    failure = AdoObject.AdoFailure(AdoErrors.NoCurrentRecord, "ADODB.Field", AdoTypes.Field.Iid);
+                }
+                else if (batchFail!.IsNotModelled)
+                {
+                    failure = Failure.NotModelled(batchFail.NotModelled!, batchFail.Message);
+                }
+                else
+                {
+                    MappedProviderError? mapped = AdoSqlErrors.TryMap(batchFail, _isSavedQuery, out Failure? unmodelled, isSelect: true);
+                    failure = mapped?.ComFailure ?? unmodelled;
+                }
+            }
+            return false;
+        }
+        else
+        {
+            int nextIndex = startIndex + batchRead;
+            if (_cursor.Eof)
+            {
+                if (_knownCount < 0)
+                {
+                    _knownCount = nextIndex;
+                }
+                _cursorIndex = -1;
+            }
+            else
+            {
+                _cursorIndex = nextIndex;
+            }
+        }
+
+        try
+        {
+            if (!NormalizeBatchCellsForAdo(destination, batchRead, out failure))
+            {
+                ClearVariants(destination, writtenCells);
+                return false;
+            }
+        }
+        catch
+        {
+            ClearVariants(destination, writtenCells);
+            throw;
+        }
+
+        rowsRead = batchRead;
+        return true;
+    }
+
+    private bool NormalizeBatchCellsForAdo(Span<NativeVariant> destination, int rowCount, out Failure? refusal)
+    {
+        refusal = null;
+        int colCount = _columns.Length;
+        for (int r = 0; r < rowCount; r++)
+        {
+            int rowBase = r * colCount;
+            for (int c = 0; c < colCount; c++)
+            {
+                ref NativeVariant cell = ref destination[rowBase + c];
+                AdoFieldDescriptor desc = _columns[c];
+                switch ((VarType)cell.Vt)
+                {
+                    case VarType.Empty:
+                    case VarType.Null:
+                    case VarType.Currency:
+                    case VarType.R8:
+                    case VarType.Date:
+                    case VarType.Decimal:
+                        break;
+                    case VarType.I2:
+                        cell = new NativeVariant { Vt = (ushort)VarType.I2, Int64 = (ushort)(short)cell.Int64 };
+                        break;
+                    case VarType.I4:
+                        cell = new NativeVariant { Vt = (ushort)VarType.I4, Int64 = (uint)(int)cell.Int64 };
+                        break;
+                    case VarType.R4:
+                        cell = new NativeVariant { Vt = (ushort)VarType.R4, Int64 = (uint)(int)cell.Int64 };
+                        break;
+                    case VarType.Bool:
+                        {
+                            bool b = (short)cell.Int64 != 0;
+                            cell = desc.AdoType == 2
+                                ? new NativeVariant { Vt = (ushort)VarType.I2, Int64 = b ? (ushort)0xFFFF : 0 }
+                                : new NativeVariant { Vt = (ushort)VarType.Bool, Int64 = b ? 0xFFFF : 0 };
+                            break;
+                        }
+                    case VarType.UI1:
+                        // Server cursor widens Byte (VT_UI1) to VT_I2 (r-ado-1b/fields-meta-mdb).
+                        cell = new NativeVariant { Vt = (ushort)VarType.I2, Int64 = (byte)cell.Int64 };
+                        break;
+                    case VarType.I8:
+                        if (desc.AdoType != 20)
+                        {
+                            refusal = Failure.NotModelled(
+                                "NotModelled.AdoSqlInt64FieldType",
+                                $"ADO Field.Value of SQL VT_I8 for ADO field type {desc.AdoType} ('{desc.Name}') is not recorded");
+                            return false;
+                        }
+                        {
+                            long v64 = cell.Int64;
+                            bool negative = v64 < 0;
+                            ulong mag = negative ? unchecked((ulong)(-(v64 + 1)) + 1UL) : (ulong)v64;
+                            using OwnedVariant dec = OwnedVariant.FromDecimal(new DecimalValue(0, negative, 0, mag));
+                            NativeVariant rawDec = default;
+                            dec.TransferTo(&rawDec);
+                            cell = rawDec;
+                            break;
+                        }
+                    case VarType.Bstr:
+                        if (cell.Pointer == 0)
+                        {
+                            cell.Pointer = Bstrs.FromUnits(0, 0, static (_, _) => { });
+                        }
+                        break;
+                    case VarType.Array | VarType.UI1:
+                        if (desc.AdoType is not (204 or 205))
+                        {
+                            refusal = Failure.NotModelled(
+                                "NotModelled.AdoSqlBinaryFieldType",
+                                $"ADO Field.Value of SQL VT_ARRAY|VT_UI1 for ADO field type {desc.AdoType} ('{desc.Name}') is not recorded");
+                            return false;
+                        }
+                        if (cell.Pointer == 0)
+                        {
+                            refusal = Failure.NotModelled(
+                                "NotModelled.AdoSqlBinaryNullArray",
+                                $"ADO Field.Value of null SQL VT_ARRAY|VT_UI1 SAFEARRAY for '{desc.Name}' is not recorded");
+                            return false;
+                        }
+                        {
+                            (int Lower, int Count)[] shape = SafeArrays.Shape(cell.Pointer);
+                            if (shape.Length != 1 || shape[0].Lower != 0 || shape[0].Count <= 0)
+                            {
+                                refusal = Failure.NotModelled(
+                                    "NotModelled.AdoSqlBinaryArrayShape",
+                                    $"ADO Field.Value of SQL VT_ARRAY|VT_UI1 with shape dims={shape.Length}, lower={(shape.Length > 0 ? shape[0].Lower : 0)}, count={(shape.Length > 0 ? shape[0].Count : 0)} for '{desc.Name}' is not recorded");
+                                return false;
+                            }
+                            break;
+                        }
+                    default:
+                        refusal = Failure.NotImplemented($"ADO Field.Value of SQL VarType {(VarType)cell.Vt}");
+                        return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    private static void ClearVariants(Span<NativeVariant> span, int count)
+    {
+        for (int i = 0; i < count; i++)
+        {
+            NativeVariant v = span[i];
+            span[i] = default;
+            if (v.Vt != 0)
+            {
+                OleAut.VariantClear(&v);
+            }
+        }
+    }
+
     public void Dispose()
     {
         _cursor.Dispose();
+        _tempStore?.Dispose();
         _plan.Dispose();
     }
 

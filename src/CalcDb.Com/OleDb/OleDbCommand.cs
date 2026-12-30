@@ -7,6 +7,8 @@ using CalcDb.Foundation;
 using CalcDb.Isam;
 using CalcDb.Sql;
 using CalcDb.Values;
+using CalcDb.Sql.Spill;
+using CalcDb.Sql.Planning;
 using SqlQueryParameter = CalcDb.Sql.QueryParameter;
 
 namespace CalcDb.Com.OleDb;
@@ -90,6 +92,7 @@ internal sealed unsafe class OleDbCommandObject : ComObject
 
     internal OleDbAccessorManager Accessors => _accessors;
     internal long PropertyGeneration => _propertyGeneration;
+    internal SqlExecutionOptions? LastSelectExecutionOptions { get; private set; }
 
     /// <summary>Optional test hook to arm cancellation right before execution begins (for deterministic cancel tests).</summary>
     internal void ArmCancelBeforeNextExecute() => Volatile.Write(ref _cancelPendingBeforeStart, 1);
@@ -737,7 +740,22 @@ internal sealed unsafe class OleDbCommandObject : ComObject
                 return OleDbHResults.DB_E_CANCELED;
             }
 
-            using SelectCursor? cursor = SelectCursor.Open(plan, _session.Sql, ResultKind.Snapshot, boundVariants, ct, out SqlFailure? openFailure);
+            ISqlDatabase selectDb = ComHostSqlExecution.ResolveSelectDatabaseAndPlanCache(
+                _session.Sql,
+                plan,
+                _session.ActivePlanCache,
+                out PreparedPlanCache? effectivePlanCache);
+            SqlExecutionOptions execOptions = ComHostSqlExecution.CreateOnDemandOptions(effectivePlanCache);
+            LastSelectExecutionOptions = execOptions;
+            using ISqlTempStore? tempStore = execOptions.TempStore;
+            using SelectCursor? cursor = SelectCursor.Open(
+                plan,
+                selectDb,
+                ResultKind.Snapshot,
+                boundVariants,
+                execOptions,
+                out SqlFailure? openFailure,
+                cancellationToken: ct);
             if (cursor is null)
             {
                 if (ct.IsCancellationRequested)
@@ -831,7 +849,7 @@ internal sealed unsafe class OleDbCommandObject : ComObject
                     _session.Transactions.WaitPolicy,
                     out ddlLocks,
                     out SqlFailure? lockFailure,
-                    onCatalogReloaded: () => _session.Sql.Forget()))
+                    onCatalogReloaded: _session.DataSource.InvalidateAllSessionsSqlCache))
             {
                 int lockHr = MapSqlFailureToHr(lockFailure);
                 PublishSqlFailure(lockHr, OleDbIids.ICommand, lockFailure, "DDL execution failed: table is locked.");
@@ -1039,7 +1057,7 @@ internal sealed unsafe class OleDbCommandObject : ComObject
                         out ddlLocks,
                         out pageLocks,
                         out SqlFailure? lockFailure,
-                        onCatalogReloaded: () => _session.Sql.Forget()))
+                        onCatalogReloaded: _session.DataSource.InvalidateAllSessionsSqlCache))
                 {
                     int lockHr = MapSqlFailureToHr(lockFailure);
                     PublishSqlFailure(lockHr, OleDbIids.ICommand, lockFailure, "Command execution failed: external lock conflict.");
