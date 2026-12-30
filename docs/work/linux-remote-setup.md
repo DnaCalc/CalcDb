@@ -46,8 +46,9 @@ Attach both GitHub repositories to the Antigravity project's resources so the sc
 6. **Pre-restoring `CalcDb.Sql.slnf` and `CalcDb.Isam.slnf`:**
    - Running `dotnet restore` for both cross-platform solution filters inside `env-setup.sh` warms `~/.nuget/packages` and generates `obj/project.assets.json` before Turn 1 (preventing `WorkspaceAutoRestore` stalls on the first MCP call and allowing `dotnet build --no-restore` / `dotnet test --no-restore` immediately).
    - Never start a background Roslyn daemon inside `env-setup.sh` (provisioning teardown can terminate background processes and leave stale sockets).
-7. **MCP attachment timing (`this session` vs `new session`):**
-   - Antigravity discovers MCP servers (`call_mcp_tool` → `roslynskills`) only at **conversation start** (after `env-setup.sh` completes before Turn 1). If configured mid-session, `roscli` talks to the exact same warm `WorkspaceHost` daemon until a new session is started.
+7. **MCP vs. `roscli` on Antigravity-hosted Remote Agents vs. self-hosted Linux:**
+   - **Antigravity cloud-hosted Remote Agents** does **not** load custom `mcp_config.json` / local `stdio` MCP servers (even when `env-setup.sh` writes `~/.gemini/{config,antigravity}/mcp_config.json` before Turn 1). In cloud Remote Agents sessions, use **`roscli`** against the same warm `RoslynSkills.WorkspaceHost` daemon (being optimized specifically for CLI use in that environment).
+   - **Self-hosted Linux** (Antigravity App → Connect over SSH, local Linux/WSL2, or `agy` CLI) reads `mcp_config.json` at conversation start and attaches `roslynskills` MCP (`call_mcp_tool`) natively.
 
 ---
 
@@ -315,7 +316,7 @@ PY
 ## 4. High-Performance C# / RoslynSkills Workflow on This 4-vCPU / 15 GiB Linux VM
 
 - **Pin `CalcDb.Sql.slnf` for `w14b/engine-core`:** [CalcDb.Sql.slnf](../../CalcDb.Sql.slnf) already includes all cross-platform engine projects (`Foundation`, `Values`, `Format`, `Storage`, `Isam`, `Catalog`, `Expressions`, `Sql`, `Expressions.Tests`, `Sql.Tests`). Reuse that single `workspace_path` across Writer → Gate 4 Reviewer → Fix so every turn shares one warm daemon (`~7 ms` search, `~1.5 s` semantic diagnostics) instead of loading full `CalcDb.slnx`.
-- **Inner-loop discipline on 4 vCPUs:** Edit with `roslyn_edit_transaction` + `roslyn_diag_snapshot`; verify with targeted `dotnet test <proj> --no-restore --filter ...`. Avoid running multiple concurrent `dotnet test` suites alongside a cold Roslyn workspace load.
+- **Inner-loop discipline on 4 vCPUs:** Edit with `roscli edit.transaction` + `roscli diag.get_workspace_snapshot` on cloud-hosted Remote Agents (or `roslyn_edit_transaction` + `roslyn_diag_snapshot` via MCP on self-hosted Linux/SSH); verify with targeted `dotnet test <proj> --no-restore --filter ...`. Avoid running multiple concurrent `dotnet test` suites alongside a cold Roslyn workspace load.
 - **Iterating on `DNAKode/RoslynSkills` (`main`):**
   1. Edit directly on `main` in `/home/antigravity/DNAKode/RoslynSkills`.
   2. Test with `dotnet test tests/RoslynSkills.Cli.Tests/RoslynSkills.Cli.Tests.csproj --verbosity minimal` (once `<RollForward>LatestMajor</RollForward>` is in `Directory.Build.props`, no env override is needed).
