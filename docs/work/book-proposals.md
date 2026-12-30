@@ -480,3 +480,84 @@ entries (NativeTextKeyTests: 15,097 of 15,133 match, the rest the kana residual 
 | **`RC66-AD-06`** | `NotModelled.JoinTop` (`Wave 219B`) | `SELECT TOP N` over a join without `ORDER BY` (`r-q123` Q5): SQL leaves which `N` rows come first undefined; CalcDb returns a deterministic `N`-row prefix of its join output (which can differ from ACE's nested-loop prefix once hash join or join reordering runs). | Exact row count `min(N, totalJoinRows)`; every returned row is a valid member of the full join; `TOP 0` remains ACE `3141`. |
 | **`RC66-AD-07`** | `NotModelled.RepresentativeSpelling` (`Wave 219B`) | `GROUP BY`, `SELECT DISTINCT`, distinct `UNION`, and `TRANSFORM` over collation-equal strings with differing case/accent/trailing-space spelling outside recorded single-table General Snapshot shapes (`r-q123` Q6: even ACE 16 itself emits `("alpha", "Äpfel", "beta")` for `GROUP BY` vs `("alpha", "äpfel", "BETA")` for `SELECT DISTINCT` on the same 24-row join). | Exact group/distinct counts and aggregates; returned spelling is always one of the actual collation-equal input values; Memo `> 255` ACE `3163` (`DISTINCT`) and 255-char truncation (`UNION`) preserved. |
 
+## II-10 (Expressions): Immutable compiled `ExpressionProgram` bytecode VM & per-execution evaluator (v1.4.0, 2026-12-30)
+
+- **Book v1.3.** `I-10`/`II-10` specifies expression binding, type promotion, error propagation, and host-function
+  resolution, leaving the execution representation open (earlier CalcDb builds interpreted bound AST nodes directly per
+  row).
+- **Implemented (`W-14B`, `origin/w14b/engine-core` + `154ad113`).** Expressions compile once at bind/template time into
+  an immutable, shareable bytecode `ExpressionProgram` (flat instruction array + constant pool + static `UsesSubqueries` /
+  `UsesDomainFunctions` / `HasVolatileOrHostCall` / `HasHostBoundPrograms` flags) and execute through a lightweight,
+  per-execution disposable `ExpressionEvaluator` holding transient scratch slots and host-function bindings with explicit
+  `ReleaseHostFunctions()` cleanup. Programs without host bindings are safely shared across `PreparedPlanCache` entries
+  and concurrent cursors; host-bound programs bypass plan caching cleanly.
+- **Proposed text (for Book v1.4 `I-10`/`II-10`).** Specify the split between **immutable compiled `ExpressionProgram`**
+  (shareable across cached plans and concurrent executions, carrying static purity/host-binding metadata for
+  `SemanticContract` and `PreparedPlanCache` admission) and **per-execution disposable `ExpressionEvaluator`** (owning
+  evaluation scratch state and explicit host-callback lifetime release).
+
+## II-07 & II-12 (Snapshots & External Refresh): Zero-copy `ReadView`-per-`PublishedSerial` snapshots and lock-free `ExternalPollThrottle` (v1.4.0, 2026-12-30)
+
+- **Book v1.3.** `II-07` (`CUR-POP`) requires Snapshot cursors to freeze each row at the moment it is populated while
+  avoiding blocking concurrent publications, and `II-09` (`PageTimeout`) requires Dynaset cursors to refresh externally
+  committed disk pages once `dbPageTimeout` elapses. Book v1.3 does not separate disk-refresh timestamps from external
+  poll-scheduling state or specify COW `ReadView` epoch retention for unordered SQL snapshots.
+- **Implemented (`W222-Win`, `e3905fc0`, `Perf-1` & `Perf-2`).**
+  1. **Zero-copy snapshot epochs:** Eligible lazy unordered SQL snapshots retain one copy-on-write `PageCache.ReadView`
+     per distinct `PublishedSerial` across populated ordinal ranges `[StartOrdinal, EndOrdinal)` instead of eagerly
+     copying decoded cells into per-row heap arrays. When no newer publication has occurred, reads hit live pages
+     directly; when a publication advances `PublishedSerial`, reads resolve through the epoch's retained `ReadView`
+     overlay (preserving full `CUR-POP` isolation with zero cell copies on `MoveLast` and single-pass decode on
+     `GetRows`). If `RegisterView()` cannot register a new view, existing epochs materialize cleanly into fallback
+     row buffers with no gaps.
+  2. **Lock-free `ExternalPollThrottle`:** Separate `_lastDiskRefreshTickMs` (updated strictly when `RefreshFromDisk`
+     runs) from `_nextExternalPollTickMs` (reset on local writes). A clean check schedules the next OS metadata probe
+     at `now + pageTimeoutMs`, and a pending external-write check schedules the next probe at
+     `now + (pageTimeoutMs - ageMs)`, reducing long-uptime Dynaset per-cell OS syscalls to zero while preserving exact
+     `dbPageTimeout` visibility (clamping positive `DBEngine.SetOption(dbPageTimeout)` to `MinEffectivePageTimeoutMs = 500`
+     per `r-q100` / `r-lock-mixed-engine`).
+- **Proposed text (for Book v1.4 `II-07`, `II-09`, `II-12`).** Document `ReadView`-per-`PublishedSerial` epoch retention
+  (with lossless fallback materialization on view-registration failure) as the reference realization of `CUR-POP` lazy
+  snapshots, and document two-timestamp `ExternalPollThrottle` scheduling for `dbPageTimeout` refresh checks.
+
+## II-03 & II-11 (Spillable Operators): On-demand `64 MiB` resident budget with `LazySqlTempStore` (v1.4.0, 2026-12-30)
+
+- **Book v1.3.** `II-11` specifies spillable `GraceHashJoin`, `TopNHeap`, `HashAggregate`, and external `Sort` over
+  `ISqlTempStore` (`W-14`), but does not mandate lazy temp-store instantiation or a default resident budget decoupled
+  from forced spill.
+- **Implemented (`W224B`, `42d3c780` & `872a73d2`, `Perf-6` & `Perf-7`).** Every COM execution surface (DAO, ADO, OLE DB,
+  and ODBC) opens `SelectCursor` with on-demand `SqlExecutionOptions` (`64 MiB` default resident budget,
+  `OnDemandSpillOnly = true`) backed by a `LazySqlTempStore` wrapping an OS temporary file
+  (`FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE` on Windows). Resident queries create **zero** OS temp files;
+  only operators that exceed the resident budget instantiate the backing temp store, which callers deterministically
+  dispose strictly *after* `SelectCursor.Dispose()` on both success and open-failure paths. Paired with session-scoped
+  `PreparedPlanCache` (bypassed inside `Transactions.Depth > 0`, on linked-table databases, and on host-bound or
+  transaction-prepared `BoundSchemaGeneration == 0` queries, and invalidated across sibling sessions on any DDL
+  including deferred DAO catalog mutations).
+- **Proposed text (for Book v1.4 `II-03`, `II-11`, `II-12`).** Record the on-demand `64 MiB` `LazySqlTempStore` contract
+  (zero OS files for resident queries; caller-owned disposal strictly after cursor disposal) and the `PreparedPlanCache`
+  admission/invalidation invariants (`Depth == 0`, `BoundSchemaGeneration > 0`, non-host-bound, cross-session & deferred
+  DDL invalidation, and direct prebound `QueryDef` execution without SQL re-rendering).
+
+## II-12, A-02, & A-03: Sealed ACE 16 empirical contracts (`r-q124..r-q129`, `5,523 -> 5,690` captures) (v1.4.0, 2026-12-30)
+
+- **Book v1.3.** Records `5,523` sealed ACE 16 captures across `200` folders in `00-book-release.md`, `A-02`, and `A-03`.
+- **Evidence (`W221-Win` & `W223-Win`, `88` new `Complete` captures + `12` frozen fixtures, all in `probes/compare-set-wide.json` and `docs/work/qualified.md`):**
+  - **`r-q124-getrows-ceiling` (`16` records, `1,298` calls, `0` ACCDB/MDB diffs — implemented in `v1.4.0`):** Exact x64
+    `GetRows` `3035` ceiling (`cols * NumRows * 24 > uint.MaxValue`), `SafeArrayRedim` unshrunk cliff
+    (`rows > 0 && (NumRows - actualRows) * cols * 24 >= 2^31`), `rows == 0` never unshrinks, and `3035` precedes
+    `3021` on empty/BOF/EOF across `1..10` cols × cursors `1, 2, 4, 8` & `Options=256`.
+  - **`r-q125-sql-clauses` (`14`), `r-q126-order-agg-union` (`12`), `r-q127-dao-ado-cursor` (`16`),
+    `r-q128-ddl-targeted` (`16`, full kept pages), `r-q129-expr-funcs` (`14`) — ready-gated for `v1.4.1` (`M1`–`M5`):**
+    Qualify parenthesized preserved-side `ON` + `WHERE` (`3072`), all 9 invalid parenthesized join trees (`3296`),
+    `LEFT JOIN` NULL-extended `DELETE SPk.*` (`RecordsAffected=1`, `0` deleted), `MinEmptyText` (`""` treated as `Null`
+    in both `MIN` and `MAX`), `UNION ALL` `MovePrevious` / `GetRows(N)` row-failure delivery,
+    `ADODB.Recordset.Open(actionSql)` refusing `adExecuteNoRecords` (`0x800A0BB9`), `Jet OLEDB:Page Timeout = 0`
+    refusal (`0x80040E21`), orphan FK DDL `3379` + deferred `MSysObjects`/`MSysACEs` rollback-counter flush, byte-identical
+    DAO vs ADO `DROP CONSTRAINT` images outside `CatalogDate`, and ACE 16's `0xC0000005` crash on
+    `Recordset.FindFirst("CLng = ?")` (which CalcDb refuses cleanly).
+- **Proposed text (for Book v1.4 `00-book-release.md`, `II-11`, `II-12`, `A-02`, `A-03`).** Update the sealed capture
+  inventory (`5,523 -> 5,690+` captures), fold the `r-q124` `GetRows` ceiling/unshrunk-array equations into `II-12`,
+  fold `RC66-AD-01..07` + `AcceptedDifferenceRegistry` governance into `II-11`/`A-03`, and incorporate the `r-q125..r-q129`
+  rules once `M1`–`M5` land in `v1.4.1`.
+
