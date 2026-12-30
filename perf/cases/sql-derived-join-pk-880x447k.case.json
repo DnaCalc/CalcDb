@@ -7,7 +7,7 @@
     "W-14",
     "T-EVID-38"
   ],
-  "semanticTwin": "w-01-dao-cost/sql-derived-join-pk-880x447k",
+  "semanticTwin": "paired-ace16/sql-derived-join-pk-880x447k",
   "fixture": {
     "fileName": "derived-join-880x447k-v1.accdb",
     "sha256": "",

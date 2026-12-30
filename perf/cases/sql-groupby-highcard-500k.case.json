@@ -7,7 +7,7 @@
     "W-14",
     "T-EVID-38"
   ],
-  "semanticTwin": "w-01-dao-cost/sql-groupby-highcard-500k",
+  "semanticTwin": "paired-ace16/sql-groupby-highcard-500k",
   "fixture": {
     "fileName": "big-500k-v1.accdb",
     "sha256": "",

@@ -8,7 +8,7 @@
     "T-INT-63",
     "T-EVID-35"
   ],
-  "semanticTwin": "w-01-dao-cost/sql-dynaset-movenext-loop-100k",
+  "semanticTwin": "paired-ace16/sql-dynaset-movenext-loop-100k",
   "fixture": {
     "fileName": "wide-100k-v1.accdb",
     "sha256": "",

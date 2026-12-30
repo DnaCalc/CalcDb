@@ -7,7 +7,7 @@
     "W-14",
     "T-EVID-38"
   ],
-  "semanticTwin": "w-01-dao-cost/sql-star-join-4way-200k",
+  "semanticTwin": "paired-ace16/sql-star-join-4way-200k",
   "fixture": {
     "fileName": "star-join-4way-200k-v1.accdb",
     "sha256": "",

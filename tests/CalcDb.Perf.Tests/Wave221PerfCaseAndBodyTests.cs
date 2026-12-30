@@ -33,7 +33,7 @@ public sealed class Wave221PerfCaseAndBodyTests
         PerformanceCase.CurrentSchema,
         "test-" + body,
         ["II-15", "W-01", "W-14"],
-        "w-01-dao-cost/test",
+        "paired-ace16/test",
         new CaseFixture("test.accdb", "", 0, "synthetic", recipe),
         "Wide100k",
         4,

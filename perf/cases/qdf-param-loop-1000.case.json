@@ -8,7 +8,7 @@
     "T-OBJ-75",
     "T-INT-63"
   ],
-  "semanticTwin": "w-01-dao-cost/qdf-param-loop-1000",
+  "semanticTwin": "paired-ace16/qdf-param-loop-1000",
   "fixture": {
     "fileName": "qdf-param-1000-v1.accdb",
     "sha256": "",
