@@ -1744,6 +1744,35 @@ internal sealed unsafe partial class RecordsetObject : AdoObject
         return val;
     }
 
+    internal SelectRowSource? SelectSourceForDiagnostics => _rows as SelectRowSource;
+
+    internal bool TryGetReadBatchSelectSource(int[] colOrdinals, out SelectRowSource? selectSource)
+    {
+        if (!IsClientCursor
+            && _viewMap is null
+            && (_chunkConsumedOrdinals is null || _chunkConsumedOrdinals.Count == 0)
+            && _rows is SelectRowSource srs
+            && srs.CanUseReadBatchFastPath(IsClientCursor, colOrdinals))
+        {
+            selectSource = srs;
+            return true;
+        }
+        selectSource = null;
+        return false;
+    }
+
+    internal void EnsureServerStaticBookmarksRange(int startIndex, int count)
+    {
+        if (!IsServerStaticBookmarkMode || count <= 0)
+        {
+            return;
+        }
+        for (int i = 0; i < count; i++)
+        {
+            EnsureServerStaticBookmark(startIndex + i);
+        }
+    }
+
     internal void AdvancePositionAfterBulk(int nextViewIndex)
     {
         ResetServerValueReadState();

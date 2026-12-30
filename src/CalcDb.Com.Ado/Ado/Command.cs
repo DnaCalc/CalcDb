@@ -2,6 +2,7 @@ using CalcDb.Com.Com;
 using CalcDb.Com.Declarations;
 using CalcDb.Com.Host;
 using CalcDb.Foundation;
+using CalcDb.Sql.Spill;
 using CalcDb.Values;
 
 namespace CalcDb.Com.Ado;
@@ -2148,7 +2149,9 @@ internal static unsafe class AdoCommandParameters
         NativeVariant?[] probeParams = [copy];
         try
         {
-            using CalcDb.Sql.SelectCursor? cursor = CalcDb.Sql.SelectCursor.Open(probePlan, session.Sql, CalcDb.Sql.ResultKind.Snapshot, probeParams, out CalcDb.Sql.SqlFailure? openFail);
+            SqlExecutionOptions execOptions = AdoSqlExecution.CreateOnDemandOptions(session.ActivePlanCache);
+            using ISqlTempStore? tempStore = execOptions.TempStore;
+            using CalcDb.Sql.SelectCursor? cursor = CalcDb.Sql.SelectCursor.Open(probePlan, session.Sql, CalcDb.Sql.ResultKind.Snapshot, probeParams, execOptions, out CalcDb.Sql.SqlFailure? openFail);
             if (cursor is null)
             {
                 refusal = Failure.NotModelled("NotModelled.AdoParamConjunctiveProbe", openFail?.Message ?? "Conjunctive parameter probe open failed");

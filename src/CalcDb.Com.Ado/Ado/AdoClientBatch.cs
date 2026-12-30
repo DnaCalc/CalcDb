@@ -8,6 +8,7 @@ using CalcDb.Isam;
 using CalcDb.Isam.Edit;
 using CalcDb.Isam.Transactions;
 using CalcDb.Sql;
+using CalcDb.Sql.Spill;
 using CalcDb.Storage;
 using CalcDb.Values;
 
@@ -507,7 +508,9 @@ internal sealed unsafe class ClientRowBuffer
                 return null;
             }
 
-            using SelectCursor? select = SelectCursor.Open(plan, session.SqlWithViews, ResultKind.Snapshot, null, out failure);
+            SqlExecutionOptions execOptions = AdoSqlExecution.CreateOnDemandOptions(session.ActivePlanCache);
+            using ISqlTempStore? tempStore = execOptions.TempStore;
+            using SelectCursor? select = SelectCursor.Open(plan, session.SqlWithViews, ResultKind.Snapshot, null, execOptions, out failure);
             if (select is null)
             {
                 providerError = AdoSqlErrors.TryMap(failure!, isSavedQuery, out refusal, isSelect: !isSavedQuery);

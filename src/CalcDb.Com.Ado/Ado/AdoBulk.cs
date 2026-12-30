@@ -113,6 +113,7 @@ internal static unsafe class AdoBulk
 
         int colCount = colOrdinals.Length;
         int limit = maxRows == -1 ? int.MaxValue : maxRows;
+        bool useSelectReadBatch = rs.TryGetReadBatchSelectSource(colOrdinals, out SelectRowSource? batchSelectSource);
 
         // Direct SAFEARRAY fill when the remaining view row count is known upfront (zero intermediate buffer allocations).
         if (rs.TryGetKnownViewCount(out int knownTotal))
@@ -128,31 +129,63 @@ internal static unsafe class AdoBulk
             try
             {
                 // OLE Automation 2D SAFEARRAY [0+colCount, 0+rowCount] is column-major: dimension 1 (column) varies
-                // fastest, so element (c, r) sits at basePtr + (long)r * colCount + c (Perf-4, v1.3.1-master-plan.md §4.2).
+                // fastest, so element (c, r) sits at basePtr + (long)r * colCount + c (Perf-4, v1.3.1-master-plan.md §4.2),
+                // matching SelectCursor.ReadBatch's exact row-major layout.
                 NativeVariant* basePtr = colCount > 0 ? (NativeVariant*)SafeArrays.ElementPointer(psaDirect, 0, 0) : null;
-                for (int r = 0; r < rowCount; r++)
+                long totalCells = (long)rowCount * colCount;
+                if (useSelectReadBatch && basePtr is not null && totalCells <= int.MaxValue)
                 {
-                    if (!rs.TrySeekView(startIndex + r, out MappedProviderError? seekProvErr, out Failure? seekFail))
+                    if (!batchSelectSource!.TryReadBatchFrom(
+                            startIndex,
+                            rowCount,
+                            new Span<NativeVariant>(basePtr, (int)totalCells),
+                            stopAtLimit: true,
+                            out int batchRead,
+                            out MappedProviderError? batchSeekProvErr,
+                            out Failure? batchFail))
                     {
                         OleAut.SafeArrayDestroy(psaDirect);
                         psaDirect = 0;
-                        if (seekProvErr is { } seekErr)
+                        if (batchSeekProvErr is { } seekErr)
                         {
                             rs.ReportProviderError(seekErr);
                         }
-                        return CallResult.Fail(seekFail ?? (seekProvErr is { } pe ? pe.ComFailure : Failure.NotImplemented("Recordset.GetRows seek failure")));
+                        return CallResult.Fail(batchFail ?? (batchSeekProvErr is { } pe ? pe.ComFailure : Failure.NotImplemented("Recordset.GetRows seek failure")));
                     }
-                    NativeVariant* rowPtr = basePtr + (long)r * colCount;
-                    for (int c = 0; c < colCount; c++)
+                    if (batchRead != rowCount)
                     {
-                        CallResult val = rs.ReadCurrentRowCellResult(colOrdinals[c], out Failure? readFail);
-                        if (readFail is not null)
+                        OleAut.SafeArrayDestroy(psaDirect);
+                        psaDirect = 0;
+                        return CallResult.Fail(Failure.NotImplemented("Recordset.GetRows seek failure"));
+                    }
+                    rs.EnsureServerStaticBookmarksRange(startIndex, rowCount);
+                }
+                else
+                {
+                    for (int r = 0; r < rowCount; r++)
+                    {
+                        if (!rs.TrySeekView(startIndex + r, out MappedProviderError? seekProvErr, out Failure? seekFail))
                         {
                             OleAut.SafeArrayDestroy(psaDirect);
                             psaDirect = 0;
-                            return CallResult.Fail(readFail);
+                            if (seekProvErr is { } seekErr)
+                            {
+                                rs.ReportProviderError(seekErr);
+                            }
+                            return CallResult.Fail(seekFail ?? (seekProvErr is { } pe ? pe.ComFailure : Failure.NotImplemented("Recordset.GetRows seek failure")));
                         }
-                        TransferCell(val, rowPtr + c);
+                        NativeVariant* rowPtr = basePtr + (long)r * colCount;
+                        for (int c = 0; c < colCount; c++)
+                        {
+                            CallResult val = rs.ReadCurrentRowCellResult(colOrdinals[c], out Failure? readFail);
+                            if (readFail is not null)
+                            {
+                                OleAut.SafeArrayDestroy(psaDirect);
+                                psaDirect = 0;
+                                return CallResult.Fail(readFail);
+                            }
+                            TransferCell(val, rowPtr + c);
+                        }
                     }
                 }
                 rs.AdvancePositionAfterBulk(startIndex + rowCount);
@@ -178,32 +211,92 @@ internal static unsafe class AdoBulk
         int current = startIndex;
         int fetchedRows = 0;
 
-        while (fetchedRows < limit)
+        if (useSelectReadBatch)
         {
-            if (!rs.TrySeekView(current, out MappedProviderError? seekProvErr, out Failure? seekFail))
+            int maxChunkRows = Math.Max(1, PooledVariantBuffer.ChunkSize / colCount);
+            int rentCells = maxChunkRows * colCount;
+            NativeVariant[] chunkBuf = ArrayPool<NativeVariant>.Shared.Rent(rentCells);
+            try
             {
-                if (seekProvErr is { } seekErr)
+                while (fetchedRows < limit)
                 {
-                    rs.ReportProviderError(seekErr);
-                }
-                if (seekFail is not null || seekProvErr is not null)
-                {
-                    return CallResult.Fail(seekFail ?? seekProvErr!.Value.ComFailure);
-                }
-                break;
-            }
+                    int remainingLimit = limit - fetchedRows;
+                    int wantRows = Math.Min(maxChunkRows, remainingLimit);
+                    bool stopAtLimit = wantRows == remainingLimit && limit != int.MaxValue;
+                    int wantCells = wantRows * colCount;
+                    Span<NativeVariant> chunkSpan = chunkBuf.AsSpan(0, wantCells);
+                    chunkSpan.Clear();
 
-            for (int c = 0; c < colCount; c++)
-            {
-                CallResult val = rs.ReadCurrentRowCellResult(colOrdinals[c], out Failure? readFail);
-                if (readFail is not null)
-                {
-                    return CallResult.Fail(readFail);
+                    if (!batchSelectSource!.TryReadBatchFrom(
+                            current,
+                            wantRows,
+                            chunkSpan,
+                            stopAtLimit,
+                            out int batchRead,
+                            out MappedProviderError? seekProvErr,
+                            out Failure? batchFail))
+                    {
+                        if (seekProvErr is { } seekErr)
+                        {
+                            rs.ReportProviderError(seekErr);
+                        }
+                        if (batchFail is not null || seekProvErr is not null)
+                        {
+                            return CallResult.Fail(batchFail ?? seekProvErr!.Value.ComFailure);
+                        }
+                        break;
+                    }
+
+                    if (batchRead == 0)
+                    {
+                        break;
+                    }
+
+                    rs.EnsureServerStaticBookmarksRange(current, batchRead);
+                    staged.AddRange(chunkSpan[..(batchRead * colCount)]);
+                    fetchedRows += batchRead;
+                    current += batchRead;
+
+                    if (batchRead < wantRows)
+                    {
+                        break;
+                    }
                 }
-                staged.Add(TakeCell(val));
             }
-            fetchedRows++;
-            current++;
+            finally
+            {
+                ArrayPool<NativeVariant>.Shared.Return(chunkBuf);
+            }
+        }
+        else
+        {
+            while (fetchedRows < limit)
+            {
+                if (!rs.TrySeekView(current, out MappedProviderError? seekProvErr, out Failure? seekFail))
+                {
+                    if (seekProvErr is { } seekErr)
+                    {
+                        rs.ReportProviderError(seekErr);
+                    }
+                    if (seekFail is not null || seekProvErr is not null)
+                    {
+                        return CallResult.Fail(seekFail ?? seekProvErr!.Value.ComFailure);
+                    }
+                    break;
+                }
+
+                for (int c = 0; c < colCount; c++)
+                {
+                    CallResult val = rs.ReadCurrentRowCellResult(colOrdinals[c], out Failure? readFail);
+                    if (readFail is not null)
+                    {
+                        return CallResult.Fail(readFail);
+                    }
+                    staged.Add(TakeCell(val));
+                }
+                fetchedRows++;
+                current++;
+            }
         }
 
         if (fetchedRows == 0)
@@ -714,6 +807,40 @@ internal static unsafe class AdoBulk
                 _offset = 0;
             }
             _current[_offset++] = value;
+        }
+
+        public void AddRange(Span<NativeVariant> source)
+        {
+            int idx = 0;
+            try
+            {
+                while (idx < source.Length)
+                {
+                    if (_current is null || _offset == ChunkSize)
+                    {
+                        NativeVariant[] next = ArrayPool<NativeVariant>.Shared.Rent(ChunkSize);
+                        if (_current is not null)
+                        {
+                            (_completed ??= []).Add(_current);
+                            _current = null;
+                            _offset = 0;
+                        }
+                        _current = next;
+                        _offset = 0;
+                    }
+                    int take = Math.Min(source.Length - idx, ChunkSize - _offset);
+                    source.Slice(idx, take).CopyTo(_current.AsSpan(_offset, take));
+                    source.Slice(idx, take).Clear();
+                    _offset += take;
+                    idx += take;
+                }
+            }
+            catch
+            {
+                ClearSpan(source[idx..]);
+                source[idx..].Clear();
+                throw;
+            }
         }
 
         public void TransferAllTo(NativeVariant* dest, long expectedCount)

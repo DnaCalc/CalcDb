@@ -17,6 +17,7 @@ using CalcDb.Storage.Windows;
 using CalcDb.Values;
 using CalcDb.Values.Scalar;
 using CalcDb.Values.Windows;
+using CalcDb.Sql.Planning;
 
 namespace CalcDb.Com.Ado;
 
@@ -310,6 +311,7 @@ internal sealed class AdoOpenSession : ISqlSessionHost
     private readonly SharedComSession _shared;
     private readonly List<RecordsetObject> _openRecordsets = [];
     private readonly List<CommandObject> _boundCommands = [];
+    private readonly PreparedPlanCache _planCache = new();
     private ComSqlDatabase? _sql;
     private AdoSqlViewDatabase? _sqlWithViews;
     private QueryCatalog? _queries;
@@ -401,7 +403,13 @@ internal sealed class AdoOpenSession : ISqlSessionHost
 
     public TransactionCoordinator Transactions { get; }
 
-    public ComSqlDatabase Sql => _sql ??= new ComSqlDatabase(this);
+    /// <summary>Session-scoped bounded LRU SQL plan cache (Perf-7, II-11 §32).</summary>
+    internal PreparedPlanCache PlanCache => _planCache;
+
+    /// <summary>Active plan cache at depth 0; bypassed inside explicit transactions so uncommitted overlays never pollute committed plans.</summary>
+    internal PreparedPlanCache? ActivePlanCache => Transactions.Depth == 0 ? _planCache : null;
+
+    public ComSqlDatabase Sql => _sql ??= new AdoSqlDatabase(this);
 
     /// <summary>
     /// Map a linked-table bind/open/execute failure (recorded in <see cref="ComSqlDatabase.LastLinkedError"/>)
@@ -657,6 +665,7 @@ internal sealed class AdoOpenSession : ISqlSessionHost
         _sqlWithViews = null;
         _queries = null;
         _queriesFailure = null;
+        _planCache.InvalidateSchema();
     }
 
     public void SqlSchemaPublished(ulong extentPages)
@@ -1006,6 +1015,7 @@ internal sealed class AdoOpenSession : ISqlSessionHost
             cmd.OnConnectionClosed();
         }
         _boundCommands.Clear();
+        _planCache.Clear();
         _sql?.Dispose();
         _sql = null;
         ReleaseAllTxnExternalPageLocks();
@@ -1019,6 +1029,17 @@ internal sealed class AdoOpenSession : ISqlSessionHost
         }
         OpenInitValues.Clear();
     }
+}
+
+/// <summary>
+/// <see cref="ComSqlDatabase"/> subclass exposing <see cref="AdoOpenSession.ActivePlanCache"/> and
+/// <see cref="ISqlDatabase.SchemaGeneration"/> without modifying unowned <c>CalcDb.Com.Core</c> (Perf-7, W-09, W-14).
+/// </summary>
+internal sealed class AdoSqlDatabase(AdoOpenSession session) : ComSqlDatabase(session), ISqlDatabase
+{
+    public PreparedPlanCache? PlanCache => session.ActivePlanCache;
+
+    public long SchemaGeneration => session.Transactions.Depth == 0 ? session.PlanCache.CurrentSchemaGeneration : 0;
 }
 
 /// <summary>
@@ -1047,6 +1068,10 @@ internal sealed class AdoSqlViewDatabase(AdoOpenSession session) : ISqlDatabase
 
     public TableDefinition? OpenComplexFlatTable(int flatTableId, out string? failure) =>
         session.Sql.OpenComplexFlatTable(flatTableId, out failure);
+
+    public PreparedPlanCache? PlanCache => session.ActivePlanCache;
+
+    public long SchemaGeneration => session.Transactions.Depth == 0 ? session.PlanCache.CurrentSchemaGeneration : 0;
 }
 
 /// <summary>
