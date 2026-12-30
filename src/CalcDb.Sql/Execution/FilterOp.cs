@@ -9,19 +9,127 @@ using CalcDb.Values;
 namespace CalcDb.Sql.Execution;
 
 /// <summary>
-/// Reusable <see cref="ITupleExpressionRow"/> adapter bridging a single-table <see cref="RowReader"/>, materialized
-/// tuple values/flags, complex expansion slots, parameters, and outer correlated values into
-/// <see cref="ExpressionEvaluator"/> without per-row allocations (Master Plan §5.3, C-8).
+/// Zero-per-row-allocation <see cref="IRecordCursor"/> adapter serving <see cref="CoveringIndexScanOp"/> materialized
+/// slot values directly into <see cref="ExpressionEvaluator"/> without opening a <see cref="RowReader"/> or reading
+/// base table data pages (Master Plan §5.3, Wave R6 Gate 4 B-2).
+/// </summary>
+internal sealed unsafe class CoveringTupleRecordCursor(
+    TableDefinition table,
+    IReadOnlyDictionary<int, int> physicalToSlot) : IRecordCursor
+{
+    private NativeVariant[]? _values;
+
+    public void BindValues(NativeVariant[]? values) => _values = values;
+
+    public TableDefinition Table => table;
+
+    public bool Bof => _values is null;
+
+    public bool Eof => _values is null;
+
+    public bool NoMatch => false;
+
+    public long RecordCount => _values is null ? 0 : 1;
+
+    public MoveOutcome MoveFirst() => MoveOutcome.NotSupported;
+
+    public MoveOutcome MoveLast() => MoveOutcome.NotSupported;
+
+    public MoveOutcome MoveNext() => MoveOutcome.NotSupported;
+
+    public MoveOutcome MovePrevious() => MoveOutcome.NotSupported;
+
+    public MoveOutcome Move(long rows) => MoveOutcome.NotSupported;
+
+    public byte[]? GetBookmark(out CursorFailure? failure)
+    {
+        failure = CursorFailure.NoCurrentRecord;
+        return null;
+    }
+
+    public CursorFailure? SetBookmark(ReadOnlySpan<byte> bookmark) => CursorFailure.NoCurrentRecord;
+
+    public FieldResult Read(ColumnDescriptor column)
+    {
+        if (_values is null
+            || !physicalToSlot.TryGetValue(column.PhysicalNumber, out int slot)
+            || (uint)slot >= (uint)_values.Length)
+        {
+            return FieldResult.Of(NativeValue.Fail($"column {column.Name} (physical {column.PhysicalNumber}) is not in covering index slots"));
+        }
+        return FieldResult.Of(VariantToNativeValue(_values[slot], column));
+    }
+
+    public TextFieldRead ReadText(ColumnDescriptor column) => new(Read(column));
+
+    public void Dispose()
+    {
+    }
+
+    private static NativeValue VariantToNativeValue(in NativeVariant v, ColumnDescriptor column)
+    {
+        switch ((VarType)v.Vt)
+        {
+            case VarType.Null:
+                return NativeValue.Null;
+            case VarType.Bool:
+                return new NativeValue(NativeKind.Boolean) { Boolean = (short)v.Int64 != 0 };
+            case VarType.UI1:
+                return new NativeValue(NativeKind.Byte) { Integer = (byte)v.Int64 };
+            case VarType.I2:
+                return new NativeValue(NativeKind.Integer) { Integer = (short)v.Int64 };
+            case VarType.I4:
+                return new NativeValue(NativeKind.Long) { Integer = (int)v.Int64 };
+            case VarType.I8:
+                return new NativeValue(NativeKind.BigInt) { Integer = v.Int64 };
+            case VarType.Currency:
+                return new NativeValue(NativeKind.Currency) { Integer = v.Int64 };
+            case VarType.R4:
+                return new NativeValue(NativeKind.Single) { Bits = (uint)v.Int64 };
+            case VarType.R8:
+                return new NativeValue(NativeKind.Double) { Bits = (ulong)v.Int64 };
+            case VarType.Date:
+                return new NativeValue(NativeKind.DateTime) { Bits = (ulong)v.Int64 };
+            case VarType.Bstr when column.TypeCode == NativeTypes.Guid:
+            {
+                ReadOnlySpan<char> chars = v.Pointer == 0 ? ReadOnlySpan<char>.Empty : Bstrs.Chars(v.Pointer);
+                if (chars.Length >= 8
+                    && chars.StartsWith("{guid ", StringComparison.OrdinalIgnoreCase)
+                    && chars[^1] == '}'
+                    && Guid.TryParse(chars[6..^1], out Guid g))
+                {
+                    var bytes = new byte[16];
+                    _ = g.TryWriteBytes(bytes);
+                    return new NativeValue(NativeKind.Guid) { Bytes = bytes };
+                }
+                return NativeValue.Fail($"invalid covering GUID value for column {column.Name}");
+            }
+            case VarType.Bstr:
+                return new NativeValue(NativeKind.Text)
+                {
+                    Text = v.Pointer == 0 ? string.Empty : Bstrs.Chars(v.Pointer).ToString(),
+                };
+            default:
+                return NativeValue.Fail($"unsupported covering variant type {(VarType)v.Vt} for column {column.Name}");
+        }
+    }
+}
+
+/// <summary>
+/// Reusable <see cref="ITupleExpressionRow"/> adapter bridging a single-table <see cref="IRecordCursor"/>
+/// (<see cref="RowReader"/> or <see cref="CoveringTupleRecordCursor"/>), materialized tuple values/flags,
+/// complex expansion slots, parameters, and outer correlated values into <see cref="ExpressionEvaluator"/>
+/// without per-row allocations (Master Plan §5.3, C-8).
 /// </summary>
 internal sealed class OperatorExpressionRow(PhysicalExecutionContext context) : ITupleExpressionRow
 {
-    private RowReader? _reader;
+    private IRecordCursor? _reader;
     private NativeVariant[]? _tupleValues;
     private ColumnSemanticFlags[]? _tupleFlags;
     private NativeVariant[]? _complexValues;
     private ColumnSemanticFlags[]? _complexFlags;
 
-    public void BindReader(RowReader? reader) => _reader = reader;
+    public void BindReader(IRecordCursor? reader) => _reader = reader;
 
     public void BindTuple(NativeVariant[]? values, ColumnSemanticFlags[]? flags)
     {

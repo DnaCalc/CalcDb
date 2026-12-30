@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Runtime.InteropServices;
+using CalcDb.Expressions;
 using CalcDb.Foundation;
 using CalcDb.Values;
 
@@ -76,6 +77,8 @@ public sealed class AggregateGroupState : IDisposable
     public int CompletedCellCount { get; set; }
 
     public long OrderToken { get; }
+
+    internal int ResidentIndex { get; set; } = -1;
 
     public void Dispose()
     {
@@ -288,7 +291,7 @@ public static class AggregateStateCodec
         for (int a = 0; a < aggCount; a++)
         {
             ReadOnlySpan<byte> slot = accSpan.Slice(a * FixedAccumulatorBytes, FixedAccumulatorBytes);
-            if (!IsValidDecimal(slot[40..]) || !IsValidDecimal(slot[54..]) || slot[68] > 1)
+            if (!IsValidDecimal(slot[40..]) || !IsValidDecimal(slot[54..]) || slot[68] > 3)
             {
                 failure = SqlFailure.TempWork(SqlPhase.Open, "TempWork.CorruptAggregateAccumulator", $"corrupt Decimal or flag byte in aggregate slot {a}");
                 return false;
@@ -393,7 +396,12 @@ public sealed class SpillableAggregateStore : IDisposable
     private readonly TempCodecContext _codecContext;
     private readonly CancellationToken _cancellation;
 
-    private readonly List<ResidentEntry> _residentSorted = [];
+    private readonly List<ResidentEntry> _residentEntries = [];
+    private int[]? _hashBuckets;
+    private int[]? _hashNext;
+    private ulong[]? _entryHashes;
+    private readonly List<int> _unhashableIndices = [];
+    private readonly ulong _hashSeed;
     private readonly List<TempRunManifest> _runs = [];
     private readonly List<BudgetLease> _runDirLeases = [];
     private readonly SqlExecutionBudget.OperatorScope _operatorScope;
@@ -402,6 +410,8 @@ public sealed class SpillableAggregateStore : IDisposable
     private ulong _nextStateVersion = 1;
     private long _maxObservedFrameBytes = AggregateStateCodec.EnvelopeHeaderBytes;
     private uint _nextRunId = 1;
+    private readonly VarType[] _seenCompositeKeyTypes;
+    private bool _sawMixedCompositeTypes;
     private bool _disposed;
 
     private struct ResidentEntry
@@ -437,7 +447,9 @@ public sealed class SpillableAggregateStore : IDisposable
         _budget = budget;
         _tempStore = tempStore;
         _options = options ?? new SqlExecutionOptions { Budget = budget, TempStore = tempStore };
+        _hashSeed = _options.HashSeed;
         _cancellation = cancellation;
+        _seenCompositeKeyTypes = keyCount > 0 ? new VarType[keyCount] : [];
 
         long reserveBytes = Math.Min(4096, budget.CleanupReserveBytes);
         _ = budget.TryReserve(BudgetAccount.CleanupReserve, reserveBytes, out _cleanupLease);
@@ -449,7 +461,7 @@ public sealed class SpillableAggregateStore : IDisposable
             maxRecordFrameBytes: _options.MaxRecordFrameBytes);
     }
 
-    public int ResidentGroupCount => _residentSorted.Count;
+    public int ResidentGroupCount => _residentEntries.Count;
 
     public int SpilledRunCount => _runs.Count;
 
@@ -492,9 +504,9 @@ public sealed class SpillableAggregateStore : IDisposable
         }
 
         // 1. Check resident dirty map first (holds latest StateVersion for any resident group).
-        if (TryFindResidentIndex(groupKeys, out int resIdx, out int insertPos, out failure))
+        if (TryFindResidentIndex(groupKeys, out int resIdx, out ulong keyHash, out bool hasKeyHash, out failure))
         {
-            group = _residentSorted[resIdx].State;
+            group = _residentEntries[resIdx].State;
             return true;
         }
         if (failure is not null)
@@ -507,28 +519,18 @@ public sealed class SpillableAggregateStore : IDisposable
         AggregateGroupState? reloaded = null;
         if (_runs.Count > 0)
         {
-            if (_residentSorted.Count > 0 && _budget.OrdinaryRemainingBytes < _maxObservedFrameBytes)
+            if (_residentEntries.Count > 0 && _budget.OrdinaryRemainingBytes < _maxObservedFrameBytes)
             {
                 if (!EvictResidentBatch(out failure))
-                {
-                    return false;
-                }
-                _ = TryFindResidentIndex(groupKeys, out _, out insertPos, out failure);
-                if (failure is not null)
                 {
                     return false;
                 }
             }
             if (!TryLoadLatestFromRuns(groupKeys, out reloaded, out failure))
             {
-                if (failure?.Kind == SqlFailureKind.ResourceLimit && _residentSorted.Count > 0)
+                if (failure?.Kind == SqlFailureKind.ResourceLimit && _residentEntries.Count > 0)
                 {
                     if (!EvictResidentBatch(out failure))
-                    {
-                        return false;
-                    }
-                    _ = TryFindResidentIndex(groupKeys, out _, out insertPos, out failure);
-                    if (failure is not null)
                     {
                         return false;
                     }
@@ -564,11 +566,11 @@ public sealed class SpillableAggregateStore : IDisposable
 
         long needBytes = EstimateGroupBytes(group);
         long requiredHeadroom = checked(needBytes + (2 * RunDirectoryEntryBytes));
-        bool needEvict = _residentSorted.Count > 0 && _budget.OrdinaryRemainingBytes < requiredHeadroom;
+        bool needEvict = _residentEntries.Count > 0 && _budget.OrdinaryRemainingBytes < requiredHeadroom;
         BudgetLease lease = default;
         if (needEvict || !_budget.TryReserve(BudgetAccount.OperatorState, needBytes, out lease))
         {
-            if (_residentSorted.Count > 0)
+            if (_residentEntries.Count > 0)
             {
                 if (!EvictResidentBatch(out failure))
                 {
@@ -586,15 +588,6 @@ public sealed class SpillableAggregateStore : IDisposable
                         $"aggregate group state ({needBytes} bytes) exceeds ordinary execution budget");
                     return false;
                 }
-                // Recompute sorted insertion position after eviction cleared resident map.
-                _ = TryFindResidentIndex(groupKeys, out _, out insertPos, out failure);
-                if (failure is not null)
-                {
-                    _budget.Release(ref lease);
-                    group.Dispose();
-                    group = null;
-                    return false;
-                }
             }
             else
             {
@@ -608,7 +601,7 @@ public sealed class SpillableAggregateStore : IDisposable
             }
         }
 
-        _residentSorted.Insert(insertPos, new ResidentEntry { State = group, Lease = lease });
+        AddResidentEntry(group, lease, keyHash, hasKeyHash);
         return true;
     }
 
@@ -636,42 +629,36 @@ public sealed class SpillableAggregateStore : IDisposable
 
         // Resize resident group's budget charge BEFORE mutating Accumulators/CompletedCellCount/StateVersion
         // so failed reservations never leave partially mutated state or double-free ownership (Gate 4 F-1).
-        for (int i = 0; i < _residentSorted.Count; i++)
+        int resIdx = group.ResidentIndex;
+        if ((uint)resIdx < (uint)_residentEntries.Count && ReferenceEquals(_residentEntries[resIdx].State, group))
         {
-            if (ReferenceEquals(_residentSorted[i].State, group))
+            ResidentEntry re = _residentEntries[resIdx];
+            NativeVariant oldCellVal = group.Accumulators[cellIndex].Value;
+            NativeVariant newCellVal = updatedAccumulator.Value;
+            long oldCellBytes = TempRecordCodec.EstimateOwnedBytes(new ReadOnlySpan<NativeVariant>(in oldCellVal));
+            long newCellBytes = TempRecordCodec.EstimateOwnedBytes(new ReadOnlySpan<NativeVariant>(in newCellVal));
+            long updatedBytes = checked(EstimateGroupBytes(group) - oldCellBytes + newCellBytes);
+            if (!_budget.TryResize(ref re.Lease, updatedBytes))
             {
-                ResidentEntry re = _residentSorted[i];
-                NativeVariant oldCellVal = group.Accumulators[cellIndex].Value;
-                NativeVariant newCellVal = updatedAccumulator.Value;
-                long oldCellBytes = TempRecordCodec.EstimateOwnedBytes(new ReadOnlySpan<NativeVariant>(in oldCellVal));
-                long newCellBytes = TempRecordCodec.EstimateOwnedBytes(new ReadOnlySpan<NativeVariant>(in newCellVal));
-                long updatedBytes = checked(EstimateGroupBytes(group) - oldCellBytes + newCellBytes);
-                if (!_budget.TryResize(ref re.Lease, updatedBytes))
+                // Evict OTHER resident groups first while preserving this active group.
+                if (_residentEntries.Count > 1 && EvictResidentBatch(out failure, pinnedGroup: group))
                 {
-                    // Evict OTHER resident groups first while preserving this active group.
-                    if (_residentSorted.Count > 1 && EvictResidentBatch(out failure, pinnedGroup: group))
+                    if (!_budget.TryResize(ref re.Lease, updatedBytes))
                     {
-                        if (!_budget.TryResize(ref re.Lease, updatedBytes))
-                        {
-                            failure = SqlFailure.ResourceExceeded(SqlPhase.Open, "Resource.AggregateBudgetExceeded", "aggregate group value growth exceeds budget");
-                            return false;
-                        }
-                    }
-                    else
-                    {
-                        failure ??= SqlFailure.ResourceExceeded(SqlPhase.Open, "Resource.AggregateBudgetExceeded", "aggregate group value growth exceeds budget");
+                        failure = SqlFailure.ResourceExceeded(SqlPhase.Open, "Resource.AggregateBudgetExceeded", "aggregate group value growth exceeds budget");
                         return false;
                     }
                 }
-                for (int j = 0; j < _residentSorted.Count; j++)
+                else
                 {
-                    if (ReferenceEquals(_residentSorted[j].State, group))
-                    {
-                        _residentSorted[j] = re;
-                        break;
-                    }
+                    failure ??= SqlFailure.ResourceExceeded(SqlPhase.Open, "Resource.AggregateBudgetExceeded", "aggregate group value growth exceeds budget");
+                    return false;
                 }
-                break;
+            }
+            int updatedIdx = group.ResidentIndex;
+            if ((uint)updatedIdx < (uint)_residentEntries.Count && ReferenceEquals(_residentEntries[updatedIdx].State, group))
+            {
+                _residentEntries[updatedIdx] = re;
             }
         }
 
@@ -693,32 +680,13 @@ public sealed class SpillableAggregateStore : IDisposable
     public bool EvictAllResident(out SqlFailure? failure) => EvictResidentBatch(out failure);
 
     /// <summary>
-    /// Re-sort resident groups in place after a runtime fallback from composite <see cref="IndexKeys"/> comparison to
-    /// per-column <see cref="RelationalOrder"/> comparison (matching resident <c>TryResortGroupsRelational</c>).
+    /// Re-indexes resident groups in O(G) after a runtime fallback from composite <see cref="IndexKeys"/> comparison to
+    /// per-column <see cref="RelationalOrder"/> comparison (eliminating O(G^2) insertion-sort fallback).
     /// </summary>
     internal bool TryResortResidentAfterComparerFallback(out SqlFailure? failure)
     {
         failure = null;
-        for (int i = 1; i < _residentSorted.Count; i++)
-        {
-            ResidentEntry cur = _residentSorted[i];
-            int j = i - 1;
-            while (j >= 0)
-            {
-                if (!_comparer.TryCompare(cur.State.Keys, _residentSorted[j].State.Keys, out int cmp, out failure))
-                {
-                    _residentSorted[j + 1] = cur;
-                    return false;
-                }
-                if (cmp >= 0)
-                {
-                    break;
-                }
-                _residentSorted[j + 1] = _residentSorted[j];
-                j--;
-            }
-            _residentSorted[j + 1] = cur;
-        }
+        RebuildResidentHashIndex();
         return true;
     }
 
@@ -734,7 +702,7 @@ public sealed class SpillableAggregateStore : IDisposable
             failure = SqlFailure.TempWork(SqlPhase.Open, "TempWork.AggregateStoreDisposed", "aggregate store has been disposed");
             return false;
         }
-        if (TryFindResidentIndex(sourceGroup.Keys, out _, out int insertPos, out failure))
+        if (TryFindResidentIndex(sourceGroup.Keys, out _, out ulong keyHash, out bool hasKeyHash, out failure))
         {
             failure = SqlFailure.TempWork(SqlPhase.Open, "TempWork.DuplicateImportGroup", "duplicate group key during aggregate store fallback transfer");
             return false;
@@ -772,11 +740,11 @@ public sealed class SpillableAggregateStore : IDisposable
 
         long needBytes = EstimateGroupBytes(imported);
         long requiredHeadroom = checked(needBytes + (2 * RunDirectoryEntryBytes));
-        bool needEvict = _residentSorted.Count > 0 && _budget.OrdinaryRemainingBytes < requiredHeadroom;
+        bool needEvict = _residentEntries.Count > 0 && _budget.OrdinaryRemainingBytes < requiredHeadroom;
         BudgetLease lease = default;
         if (needEvict || !_budget.TryReserve(BudgetAccount.OperatorState, needBytes, out lease))
         {
-            if (_residentSorted.Count > 0)
+            if (_residentEntries.Count > 0)
             {
                 if (!EvictResidentBatch(out failure))
                 {
@@ -792,13 +760,6 @@ public sealed class SpillableAggregateStore : IDisposable
                         $"aggregate group state ({needBytes} bytes) exceeds ordinary execution budget");
                     return false;
                 }
-                _ = TryFindResidentIndex(imported.Keys, out _, out insertPos, out failure);
-                if (failure is not null)
-                {
-                    _budget.Release(ref lease);
-                    imported.Dispose();
-                    return false;
-                }
             }
             else
             {
@@ -811,7 +772,7 @@ public sealed class SpillableAggregateStore : IDisposable
             }
         }
 
-        _residentSorted.Insert(insertPos, new ResidentEntry { State = imported, Lease = lease });
+        AddResidentEntry(imported, lease, keyHash, hasKeyHash);
         return true;
     }
 
@@ -827,9 +788,9 @@ public sealed class SpillableAggregateStore : IDisposable
             return false;
         }
 
-        var toEvict = new List<ResidentEntry>(_residentSorted.Count);
+        var toEvict = new List<ResidentEntry>(_residentEntries.Count);
         ResidentEntry? keptPinned = null;
-        foreach (ResidentEntry entry in _residentSorted)
+        foreach (ResidentEntry entry in _residentEntries)
         {
             if (ReferenceEquals(entry.State, pinnedGroup))
             {
@@ -843,6 +804,10 @@ public sealed class SpillableAggregateStore : IDisposable
         if (toEvict.Count == 0)
         {
             return true;
+        }
+        if (toEvict.Count > 1 && !TrySortEntriesInKeyOrder(toEvict, out failure))
+        {
+            return false;
         }
 
         if (!_budget.TryReserve(BudgetAccount.ResidentDirectories, RunDirectoryEntryBytes, out BudgetLease dirLease))
@@ -928,13 +893,15 @@ public sealed class SpillableAggregateStore : IDisposable
         EvictionCount++;
 
         // Retire evicted resident entries ONLY after the run is published.
-        _residentSorted.Clear();
+        ClearResidentEntriesKeepNone();
         if (keptPinned is { } pinned)
         {
-            _residentSorted.Add(pinned);
+            bool hasPinnedHash = TryComputeKeyHash(pinned.State.Keys, out ulong pinnedHash);
+            AddResidentEntry(pinned.State, pinned.Lease, pinnedHash, hasPinnedHash);
         }
         for (int i = 0; i < toEvict.Count; i++)
         {
+            toEvict[i].State.ResidentIndex = -1;
             toEvict[i].State.Dispose();
             BudgetLease l = toEvict[i].Lease;
             _budget.Release(ref l);
@@ -1132,38 +1099,44 @@ public sealed class SpillableAggregateStore : IDisposable
         }
         if (_runs.Count == 0)
         {
-            for (int i = 0; i < _residentSorted.Count; i++)
+            if (_residentEntries.Count > 1 && !TrySortEntriesInKeyOrder(_residentEntries, out failure))
+            {
+                return false;
+            }
+            for (int i = 0; i < _residentEntries.Count; i++)
             {
                 if (_cancellation.IsCancellationRequested)
                 {
                     failure = SettleOnCancel();
                     return false;
                 }
-                AggregateGroupState s = _residentSorted[i].State;
-                BudgetLease l = _residentSorted[i].Lease;
+                AggregateGroupState s = _residentEntries[i].State;
+                s.ResidentIndex = -1;
+                BudgetLease l = _residentEntries[i].Lease;
                 _budget.Release(ref l);
-                _residentSorted[i] = default;
+                _residentEntries[i] = default;
                 SqlFailure? cbFail = onGroup(s);
                 s.Dispose();
                 if (cbFail is not null)
                 {
                     failure = cbFail;
-                    for (int j = i + 1; j < _residentSorted.Count; j++)
+                    for (int j = i + 1; j < _residentEntries.Count; j++)
                     {
-                        _residentSorted[j].State.Dispose();
-                        BudgetLease rem = _residentSorted[j].Lease;
+                        _residentEntries[j].State.ResidentIndex = -1;
+                        _residentEntries[j].State.Dispose();
+                        BudgetLease rem = _residentEntries[j].Lease;
                         _budget.Release(ref rem);
                     }
-                    _residentSorted.Clear();
+                    ClearResidentEntriesKeepNone();
                     return false;
                 }
             }
-            _residentSorted.Clear();
+            ClearResidentEntriesKeepNone();
             return true;
         }
 
         // Flush remaining resident groups or merge resident + runs cleanly.
-        if (_residentSorted.Count > 0 && !EvictResidentBatch(out failure))
+        if (_residentEntries.Count > 0 && !EvictResidentBatch(out failure))
         {
             return false;
         }
@@ -1333,36 +1306,291 @@ public sealed class SpillableAggregateStore : IDisposable
         }
     }
 
-    private bool TryFindResidentIndex(ReadOnlySpan<NativeVariant> groupKeys, out int foundIndex, out int insertPos, out SqlFailure? failure)
+    private bool TryComputeKeyHash(ReadOnlySpan<NativeVariant> groupKeys, out ulong hash)
+    {
+        if (_comparer.UseCompositeIndexKeys)
+        {
+            if (_sawMixedCompositeTypes || _comparer.Collation is not DatabaseCollation dbCol || groupKeys.Length == 0)
+            {
+                hash = 0;
+                return false;
+            }
+            for (int k = 0; k < groupKeys.Length; k++)
+            {
+                var vt = (VarType)groupKeys[k].Vt;
+                if (vt == VarType.Null)
+                {
+                    continue;
+                }
+                if (_seenCompositeKeyTypes[k] == VarType.Empty)
+                {
+                    _seenCompositeKeyTypes[k] = vt;
+                }
+                else if (_seenCompositeKeyTypes[k] != vt)
+                {
+                    // Mixed runtime VarTypes under UseCompositeIndexKeys would encode to incompatible composite bytes
+                    // even when SqlKeyComparer equates them via RelationalOrder (e.g. VT_I4 vs VT_R8); route to
+                    // _unhashableIndices so resident lookup always verifies via SqlKeyComparer (Gate 4 M-7).
+                    _sawMixedCompositeTypes = true;
+                    hash = 0;
+                    return false;
+                }
+            }
+            Span<byte> keyBuf = stackalloc byte[CalcDb.Format.IndexKeys.MaxUnshortenedKey];
+            if (CompositeSqlKeys.TryEncodeFinishedKey(groupKeys, _comparer.Columns, dbCol, keyBuf, out int len, out _))
+            {
+                hash = RelationalHash.HashBytes(keyBuf[..len], _hashSeed);
+                return true;
+            }
+            // Do not mix RelationalHash buckets with composite-key buckets; route to _unhashableIndices (Gate 4 M-7).
+            hash = 0;
+            return false;
+        }
+        return RelationalHash.TryHashTuple(groupKeys, _comparer.Collation, _hashSeed, out hash, _comparer.Columns);
+    }
+
+    private bool TryFindResidentIndex(
+        ReadOnlySpan<NativeVariant> groupKeys,
+        out int foundIndex,
+        out ulong computedHash,
+        out bool hasHash,
+        out SqlFailure? failure)
     {
         foundIndex = -1;
         failure = null;
-        int lo = 0, hi = _residentSorted.Count;
-        while (lo < hi)
+        hasHash = TryComputeKeyHash(groupKeys, out computedHash);
+        if (_residentEntries.Count == 0)
         {
-            int mid = (lo + hi) / 2;
-            if (!_comparer.TryCompare(groupKeys, _residentSorted[mid].State.Keys, out int cmp, out failure))
+            return false;
+        }
+        if (hasHash && _hashBuckets is not null)
+        {
+            int bucket = (int)(computedHash & (ulong)(_hashBuckets.Length - 1));
+            for (int idx = _hashBuckets[bucket]; idx != -1; idx = _hashNext![idx])
             {
-                insertPos = lo;
+                if (_entryHashes![idx] != computedHash)
+                {
+                    continue;
+                }
+                if (!_comparer.TryAreSqlKeysEqual(groupKeys, _residentEntries[idx].State.Keys, out bool eq, out failure))
+                {
+                    return false;
+                }
+                if (eq)
+                {
+                    foundIndex = idx;
+                    return true;
+                }
+            }
+            for (int u = 0; u < _unhashableIndices.Count; u++)
+            {
+                int idx = _unhashableIndices[u];
+                if (!_comparer.TryAreSqlKeysEqual(groupKeys, _residentEntries[idx].State.Keys, out bool eq, out failure))
+                {
+                    return false;
+                }
+                if (eq)
+                {
+                    foundIndex = idx;
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        // Unhashable fallback (e.g., non-DatabaseCollation exotic variant): verify against all resident entries.
+        for (int idx = 0; idx < _residentEntries.Count; idx++)
+        {
+            if (!_comparer.TryAreSqlKeysEqual(groupKeys, _residentEntries[idx].State.Keys, out bool eq, out failure))
+            {
                 return false;
             }
-            if (cmp == 0)
+            if (eq)
             {
-                foundIndex = mid;
-                insertPos = mid;
+                foundIndex = idx;
                 return true;
             }
-            if (cmp < 0)
+        }
+        return false;
+    }
+
+    private void AddResidentEntry(AggregateGroupState state, BudgetLease lease, ulong hash, bool hasHash)
+    {
+        int idx = _residentEntries.Count;
+        state.ResidentIndex = idx;
+        _residentEntries.Add(new ResidentEntry { State = state, Lease = lease });
+
+        if (!hasHash)
+        {
+            _unhashableIndices.Add(idx);
+            return;
+        }
+
+        if (_hashBuckets is null)
+        {
+            _hashBuckets = new int[16];
+            Array.Fill(_hashBuckets, -1);
+            _hashNext = new int[16];
+            _entryHashes = new ulong[16];
+        }
+        if (idx >= _hashNext!.Length)
+        {
+            int newCap = Math.Max(_hashNext.Length * 2, idx + 1);
+            Array.Resize(ref _hashNext, newCap);
+            Array.Resize(ref _entryHashes, newCap);
+        }
+        _entryHashes![idx] = hash;
+        if (_residentEntries.Count * 4 > _hashBuckets.Length * 3)
+        {
+            RehashBuckets(_hashBuckets.Length * 2);
+        }
+        else
+        {
+            int bucket = (int)(hash & (ulong)(_hashBuckets.Length - 1));
+            _hashNext[idx] = _hashBuckets[bucket];
+            _hashBuckets[bucket] = idx;
+        }
+    }
+
+    private void RehashBuckets(int newBucketCount)
+    {
+        int[] nextBuckets = new int[newBucketCount];
+        Array.Fill(nextBuckets, -1);
+        ulong mask = (ulong)(newBucketCount - 1);
+        int count = _residentEntries.Count;
+        if (_hashNext is null || _hashNext.Length < count)
+        {
+            Array.Resize(ref _hashNext, Math.Max(16, count));
+        }
+        HashSet<int>? unhashable = _unhashableIndices.Count > 0 ? [.. _unhashableIndices] : null;
+        for (int i = 0; i < count; i++)
+        {
+            if (unhashable is not null && unhashable.Contains(i))
             {
-                hi = mid;
+                continue;
+            }
+            int b = (int)(_entryHashes![i] & mask);
+            _hashNext![i] = nextBuckets[b];
+            nextBuckets[b] = i;
+        }
+        _hashBuckets = nextBuckets;
+    }
+
+    private void RebuildResidentHashIndex()
+    {
+        _unhashableIndices.Clear();
+        if (!_comparer.UseCompositeIndexKeys)
+        {
+            _sawMixedCompositeTypes = false;
+            Array.Clear(_seenCompositeKeyTypes);
+        }
+        int count = _residentEntries.Count;
+        if (count == 0)
+        {
+            if (_hashBuckets is not null)
+            {
+                Array.Fill(_hashBuckets, -1);
+            }
+            return;
+        }
+        int bucketCap = 16;
+        while (bucketCap * 3 < count * 4)
+        {
+            bucketCap <<= 1;
+        }
+        _hashBuckets = new int[bucketCap];
+        Array.Fill(_hashBuckets, -1);
+        _hashNext = new int[Math.Max(16, count)];
+        _entryHashes = new ulong[Math.Max(16, count)];
+        ulong mask = (ulong)(bucketCap - 1);
+        for (int i = 0; i < count; i++)
+        {
+            _residentEntries[i].State.ResidentIndex = i;
+            if (TryComputeKeyHash(_residentEntries[i].State.Keys, out ulong h))
+            {
+                _entryHashes[i] = h;
+                int b = (int)(h & mask);
+                _hashNext[i] = _hashBuckets[b];
+                _hashBuckets[b] = i;
             }
             else
             {
-                lo = mid + 1;
+                _unhashableIndices.Add(i);
             }
         }
-        insertPos = lo;
-        return false;
+    }
+
+    private void ClearResidentEntriesKeepNone()
+    {
+        _residentEntries.Clear();
+        _unhashableIndices.Clear();
+        if (_hashBuckets is not null)
+        {
+            Array.Fill(_hashBuckets, -1);
+        }
+    }
+
+    private bool TrySortEntriesInKeyOrder(List<ResidentEntry> entries, out SqlFailure? failure)
+    {
+        failure = null;
+        int n = entries.Count;
+        if (n <= 1)
+        {
+            return true;
+        }
+        var work = new ResidentEntry[n];
+        var src = entries.ToArray();
+        if (!MergeSortEntries(src, work, 0, n, out failure))
+        {
+            return false;
+        }
+        for (int i = 0; i < n; i++)
+        {
+            entries[i] = src[i];
+        }
+        return true;
+    }
+
+    private bool MergeSortEntries(ResidentEntry[] arr, ResidentEntry[] tmp, int lo, int hi, out SqlFailure? failure)
+    {
+        failure = null;
+        int len = hi - lo;
+        if (len <= 1)
+        {
+            return true;
+        }
+        int mid = lo + (len / 2);
+        if (!MergeSortEntries(arr, tmp, lo, mid, out failure)
+            || !MergeSortEntries(arr, tmp, mid, hi, out failure))
+        {
+            return false;
+        }
+        int i = lo, j = mid, k = lo;
+        while (i < mid && j < hi)
+        {
+            if (!_comparer.TryCompare(arr[i].State.Keys, arr[j].State.Keys, out int cmp, out failure))
+            {
+                return false;
+            }
+            if (cmp <= 0)
+            {
+                tmp[k++] = arr[i++];
+            }
+            else
+            {
+                tmp[k++] = arr[j++];
+            }
+        }
+        while (i < mid)
+        {
+            tmp[k++] = arr[i++];
+        }
+        while (j < hi)
+        {
+            tmp[k++] = arr[j++];
+        }
+        Array.Copy(tmp, lo, arr, lo, len);
+        return true;
     }
 
     private bool TryLoadLatestFromRuns(
@@ -1455,13 +1683,17 @@ public sealed class SpillableAggregateStore : IDisposable
 
     private void SettleAllResources()
     {
-        for (int i = 0; i < _residentSorted.Count; i++)
+        for (int i = 0; i < _residentEntries.Count; i++)
         {
-            _residentSorted[i].State?.Dispose();
-            BudgetLease l = _residentSorted[i].Lease;
+            if (_residentEntries[i].State is { } st)
+            {
+                st.ResidentIndex = -1;
+                st.Dispose();
+            }
+            BudgetLease l = _residentEntries[i].Lease;
             _budget.Release(ref l);
         }
-        _residentSorted.Clear();
+        ClearResidentEntriesKeepNone();
 
         foreach (TempRunManifest run in _runs)
         {

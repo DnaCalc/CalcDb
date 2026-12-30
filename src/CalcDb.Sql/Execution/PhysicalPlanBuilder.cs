@@ -8,7 +8,7 @@ using CalcDb.Values;
 
 namespace CalcDb.Sql.Execution;
 
-/// <summary>Summary metadata describing an instantiated Family 1 <see cref="IPhysicalOperator"/> pipeline.</summary>
+/// <summary>Summary metadata describing an instantiated Family 1 / Family 2 <see cref="IPhysicalOperator"/> pipeline.</summary>
 public readonly record struct Family1PipelineInfo(
     PhysicalOperatorKind LeafKind,
     bool UsesIndexSeek,
@@ -17,13 +17,17 @@ public readonly record struct Family1PipelineInfo(
     bool UsesComplexUnnest,
     bool MaterializesOutputRows,
     int? PhysicalIndexNumber,
-    string SourceTableName);
+    string SourceTableName,
+    bool UsesStreamDistinct = false,
+    bool UsesStreamAggregate = false,
+    bool UsesTopNHeap = false);
 
 /// <summary>
-/// Compiles and instantiates live executable Family 1 <see cref="IPhysicalOperator"/> trees from an executable
-/// <see cref="PhysicalPlanNode"/> (<c>TableScan</c>, <c>IndexSeek</c>, <c>MultiIndexSeek</c>,
-/// <c>CoveringIndexScan</c>, <c>IndexOnlyExtrema</c> + <c>ComplexUnnest</c> + <c>Filter</c> + <c>Project</c>;
-/// Master Plan §5.3).
+/// Compiles and instantiates live executable Family 1 + Family 2 <see cref="IPhysicalOperator"/> trees from an
+/// executable <see cref="PhysicalPlanNode"/> (<c>TableScan</c>, <c>IndexSeek</c>, <c>MultiIndexSeek</c>,
+/// <c>CoveringIndexScan</c>, <c>IndexOnlyExtrema</c>, <c>ComplexUnnest</c>, <c>Filter</c>, <c>Project</c>,
+/// <c>Sort</c>, <c>TopNHeap</c>, <c>Distinct</c> [<see cref="HashDistinctOp"/> / <see cref="StreamDistinctOp"/>],
+/// and <c>Aggregate</c> [<see cref="HashAggregateOp"/> / <see cref="StreamAggregateOp"/>]; Master Plan §§5.3–5.4).
 /// </summary>
 public static class PhysicalPlanBuilder
 {
@@ -55,6 +59,38 @@ public static class PhysicalPlanBuilder
     }
 
     /// <summary>
+    /// Returns true if <paramref name="root"/> consists solely of Family 1 and Family 2 physical operators
+    /// (<c>Sort</c>, <c>TopNHeap</c>, <c>Distinct</c>, <c>Aggregate</c> over Family 1 scans/filters/projections).
+    /// </summary>
+    public static bool IsFamily1Or2PlanTree(PhysicalPlanNode root)
+    {
+        ArgumentNullException.ThrowIfNull(root);
+        switch (root.Kind)
+        {
+            case PhysicalOperatorKind.TableScan:
+            case PhysicalOperatorKind.IndexSeek:
+            case PhysicalOperatorKind.MultiIndexSeek:
+            case PhysicalOperatorKind.CoveringIndexScan:
+            case PhysicalOperatorKind.IndexOnlyExtrema:
+                return root.Children.IsDefaultOrEmpty;
+
+            case PhysicalOperatorKind.Filter:
+            case PhysicalOperatorKind.Project:
+            case PhysicalOperatorKind.ComplexUnnest:
+            case PhysicalOperatorKind.Sort:
+            case PhysicalOperatorKind.TopNHeap:
+            case PhysicalOperatorKind.Distinct:
+            case PhysicalOperatorKind.Aggregate:
+                return !root.Children.IsDefaultOrEmpty
+                    && root.Children.Length == 1
+                    && IsFamily1Or2PlanTree(root.Children[0]);
+
+            default:
+                return false;
+        }
+    }
+
+    /// <summary>
     /// Attempts to instantiate a live <see cref="IPhysicalOperator"/> tree from a Family 1 <see cref="PhysicalPlanNode"/>.
     /// When <paramref name="includeProjectOp"/> is <see langword="false"/>, skips the top-level <see cref="ProjectOp"/>
     /// so <see cref="SelectCursor"/> can preserve lazy per-column <c>EXPR-STAGE</c> evaluation on non-covering scans.
@@ -67,7 +103,71 @@ public static class PhysicalPlanBuilder
         out Family1PipelineInfo info,
         RowReader? sharedReader = null,
         int?[]? effectiveFieldTypes = null,
-        bool includeProjectOp = true)
+        bool includeProjectOp = true) =>
+        TryBuildCore(
+            root,
+            bound,
+            database,
+            allowFamily2: false,
+            out operatorRoot,
+            out info,
+            sharedReader,
+            effectiveFieldTypes,
+            includeProjectOp);
+
+    /// <summary>
+    /// Attempts to instantiate a live <see cref="IPhysicalOperator"/> tree from a Family 1 or Family 2
+    /// <see cref="PhysicalPlanNode"/> (choosing <see cref="StreamDistinctOp"/> / <see cref="StreamAggregateOp"/> when
+    /// the child's <see cref="PhysicalPlanNode.DeliveredOrder"/> satisfies grouping/distinct keys).
+    /// </summary>
+    public static bool TryBuildFamily1Or2(
+        PhysicalPlanNode root,
+        BoundSelect bound,
+        ISqlDatabase database,
+        out IPhysicalOperator? operatorRoot,
+        out Family1PipelineInfo info,
+        RowReader? sharedReader = null,
+        int?[]? effectiveFieldTypes = null,
+        bool includeProjectOp = true) =>
+        TryBuildCore(
+            root,
+            bound,
+            database,
+            allowFamily2: true,
+            out operatorRoot,
+            out info,
+            sharedReader,
+            effectiveFieldTypes,
+            includeProjectOp);
+
+    private struct BuildState
+    {
+        public IReadOnlyDictionary<int, int>? CoveringPhysicalToSlot;
+        public bool HasComplexUnnest;
+        public PhysicalOperatorKind LeafKind;
+        public bool UsesIndexSeek;
+        public bool UsesCovering;
+        public bool UsesExtrema;
+        public int? PhysIdxNum;
+        public bool ChildPredicateAlreadyFused;
+        public bool ChildIsAggregate;
+        public bool ChildMaterializesValues;
+        public int MaterializedWidth;
+        public bool UsesStreamDistinct;
+        public bool UsesStreamAggregate;
+        public bool UsesTopNHeap;
+    }
+
+    private static bool TryBuildCore(
+        PhysicalPlanNode root,
+        BoundSelect bound,
+        ISqlDatabase database,
+        bool allowFamily2,
+        out IPhysicalOperator? operatorRoot,
+        out Family1PipelineInfo info,
+        RowReader? sharedReader,
+        int?[]? effectiveFieldTypes,
+        bool includeProjectOp)
     {
         ArgumentNullException.ThrowIfNull(root);
         ArgumentNullException.ThrowIfNull(bound);
@@ -76,7 +176,8 @@ public static class PhysicalPlanBuilder
         operatorRoot = null;
         info = default;
 
-        if (!IsFamily1PlanTree(root)
+        bool validTree = allowFamily2 ? IsFamily1Or2PlanTree(root) : IsFamily1PlanTree(root);
+        if (!validTree
             || bound.Sources.Count != 1
             || bound.Sources[0].Subquery is not null
             || bound.Sources[0].Table is not { } table)
@@ -85,14 +186,7 @@ public static class PhysicalPlanBuilder
         }
 
         string tableName = bound.Sources[0].TableName;
-        IReadOnlyDictionary<int, int>? coveringPhysicalToSlot = null;
-        bool hasComplexUnnest = false;
-        PhysicalOperatorKind leafKind = PhysicalOperatorKind.TableScan;
-        bool usesIndexSeek = false;
-        bool usesCovering = false;
-        bool usesExtrema = false;
-        int? physIdxNum = null;
-        bool childPredicateAlreadyFused = false;
+        var state = new BuildState { LeafKind = PhysicalOperatorKind.TableScan };
 
         IPhysicalOperator? built = BuildNode(
             root,
@@ -101,31 +195,31 @@ public static class PhysicalPlanBuilder
             sharedReader,
             effectiveFieldTypes,
             includeProjectOp,
-            ref coveringPhysicalToSlot,
-            ref hasComplexUnnest,
-            ref leafKind,
-            ref usesIndexSeek,
-            ref usesCovering,
-            ref usesExtrema,
-            ref physIdxNum,
-            ref childPredicateAlreadyFused);
+            allowFamily2,
+            ref state);
 
         if (built is null)
         {
             return false;
         }
 
-        bool materializesOutput = usesCovering || usesExtrema || (includeProjectOp && root.Kind == PhysicalOperatorKind.Project);
+        bool materializesOutput = state.UsesCovering
+            || state.UsesExtrema
+            || state.ChildMaterializesValues
+            || (includeProjectOp && root.Kind == PhysicalOperatorKind.Project);
         operatorRoot = built;
         info = new Family1PipelineInfo(
-            LeafKind: leafKind,
-            UsesIndexSeek: usesIndexSeek,
-            UsesCoveringIndexScan: usesCovering,
-            UsesIndexOnlyExtrema: usesExtrema,
-            UsesComplexUnnest: hasComplexUnnest,
+            LeafKind: state.LeafKind,
+            UsesIndexSeek: state.UsesIndexSeek,
+            UsesCoveringIndexScan: state.UsesCovering,
+            UsesIndexOnlyExtrema: state.UsesExtrema,
+            UsesComplexUnnest: state.HasComplexUnnest,
             MaterializesOutputRows: materializesOutput,
-            PhysicalIndexNumber: physIdxNum,
-            SourceTableName: tableName);
+            PhysicalIndexNumber: state.PhysIdxNum,
+            SourceTableName: tableName,
+            UsesStreamDistinct: state.UsesStreamDistinct,
+            UsesStreamAggregate: state.UsesStreamAggregate,
+            UsesTopNHeap: state.UsesTopNHeap);
         return true;
     }
 
@@ -136,20 +230,14 @@ public static class PhysicalPlanBuilder
         RowReader? sharedReader,
         int?[]? effectiveFieldTypes,
         bool includeProjectOp,
-        ref IReadOnlyDictionary<int, int>? coveringPhysicalToSlot,
-        ref bool hasComplexUnnest,
-        ref PhysicalOperatorKind leafKind,
-        ref bool usesIndexSeek,
-        ref bool usesCovering,
-        ref bool usesExtrema,
-        ref int? physIdxNum,
-        ref bool childPredicateAlreadyFused)
+        bool allowFamily2,
+        ref BuildState state)
     {
         switch (node.Kind)
         {
             case PhysicalOperatorKind.TableScan:
             {
-                leafKind = PhysicalOperatorKind.TableScan;
+                state.LeafKind = PhysicalOperatorKind.TableScan;
                 IReadOnlyList<ComplexValueExpansion> complex = !node.ComplexExpansions.IsDefaultOrEmpty
                     ? node.ComplexExpansions
                     : bound.ComplexExpansionList;
@@ -158,17 +246,17 @@ public static class PhysicalPlanBuilder
                 ExpressionProgram? fusedPred = attachComplex ? null : node.PredicateProgram;
                 if (fusedPred is not null)
                 {
-                    childPredicateAlreadyFused = true;
+                    state.ChildPredicateAlreadyFused = true;
                 }
                 IPhysicalOperator scan = new TableScanOp(node, table, predicateProgram: fusedPred, sharedReader: sharedReader);
                 if (attachComplex)
                 {
-                    hasComplexUnnest = true;
+                    state.HasComplexUnnest = true;
                     var unnestMeta = node with { Kind = PhysicalOperatorKind.ComplexUnnest, SegmentId = $"complex-unnest:{node.OperatorId}" };
                     scan = new ComplexUnnestOp(unnestMeta, scan, table, complex, sharedParentReader: sharedReader);
                     if (node.PredicateProgram is { } postPred)
                     {
-                        childPredicateAlreadyFused = true;
+                        state.ChildPredicateAlreadyFused = true;
                         scan = new FilterOp(node, scan, postPred, table, sharedReader: sharedReader, childCarriesComplexSlots: true);
                     }
                 }
@@ -184,14 +272,14 @@ public static class PhysicalPlanBuilder
                     return null;
                 }
                 PhysicalIndex pi = table.PhysicalIndexes[idxNum];
-                leafKind = PhysicalOperatorKind.IndexSeek;
-                physIdxNum = idxNum;
-                usesIndexSeek = !node.SeekBounds.IsDefaultOrEmpty;
+                state.LeafKind = PhysicalOperatorKind.IndexSeek;
+                state.PhysIdxNum = idxNum;
+                state.UsesIndexSeek = !node.SeekBounds.IsDefaultOrEmpty;
                 bool sortByRowId = node.DeliveredOrder.Kind == PhysicalOrderKind.StorageOrder;
                 ExpressionProgram? fusedPred = node.PredicateProgram;
                 if (fusedPred is not null)
                 {
-                    childPredicateAlreadyFused = true;
+                    state.ChildPredicateAlreadyFused = true;
                 }
                 return new IndexSeekOp(
                     node,
@@ -214,13 +302,13 @@ public static class PhysicalPlanBuilder
                     return null;
                 }
                 PhysicalIndex pi = table.PhysicalIndexes[idxNum];
-                leafKind = PhysicalOperatorKind.MultiIndexSeek;
-                physIdxNum = idxNum;
-                usesIndexSeek = true;
+                state.LeafKind = PhysicalOperatorKind.MultiIndexSeek;
+                state.PhysIdxNum = idxNum;
+                state.UsesIndexSeek = true;
                 ExpressionProgram? fusedPred = node.PredicateProgram;
                 if (fusedPred is not null)
                 {
-                    childPredicateAlreadyFused = true;
+                    state.ChildPredicateAlreadyFused = true;
                 }
                 return new MultiIndexSeekOp(
                     node,
@@ -254,11 +342,13 @@ public static class PhysicalPlanBuilder
                     positions[i] = i;
                     map[pi.Columns[i].PhysicalNumber] = i;
                 }
-                coveringPhysicalToSlot = map;
-                leafKind = PhysicalOperatorKind.CoveringIndexScan;
-                physIdxNum = idxNum;
-                usesCovering = true;
-                usesIndexSeek = !node.SeekBounds.IsDefaultOrEmpty;
+                state.CoveringPhysicalToSlot = map;
+                state.LeafKind = PhysicalOperatorKind.CoveringIndexScan;
+                state.PhysIdxNum = idxNum;
+                state.UsesCovering = true;
+                state.UsesIndexSeek = !node.SeekBounds.IsDefaultOrEmpty;
+                state.ChildMaterializesValues = true;
+                state.MaterializedWidth = pi.Columns.Count;
                 return new CoveringIndexScanOp(
                     node,
                     table,
@@ -295,9 +385,11 @@ public static class PhysicalPlanBuilder
                         return null;
                     }
                 }
-                leafKind = PhysicalOperatorKind.IndexOnlyExtrema;
-                physIdxNum = idxNum;
-                usesExtrema = true;
+                state.LeafKind = PhysicalOperatorKind.IndexOnlyExtrema;
+                state.PhysIdxNum = idxNum;
+                state.UsesExtrema = true;
+                state.ChildMaterializesValues = true;
+                state.MaterializedWidth = 1;
                 return new IndexOnlyExtremaOp(
                     node,
                     table,
@@ -310,20 +402,7 @@ public static class PhysicalPlanBuilder
             case PhysicalOperatorKind.ComplexUnnest:
             {
                 IPhysicalOperator? child = BuildNode(
-                    node.Children[0],
-                    bound,
-                    table,
-                    sharedReader,
-                    effectiveFieldTypes,
-                    includeProjectOp,
-                    ref coveringPhysicalToSlot,
-                    ref hasComplexUnnest,
-                    ref leafKind,
-                    ref usesIndexSeek,
-                    ref usesCovering,
-                    ref usesExtrema,
-                    ref physIdxNum,
-                    ref childPredicateAlreadyFused);
+                    node.Children[0], bound, table, sharedReader, effectiveFieldTypes, includeProjectOp, allowFamily2, ref state);
                 if (child is null)
                 {
                     return null;
@@ -335,38 +414,33 @@ public static class PhysicalPlanBuilder
                 {
                     return child;
                 }
-                hasComplexUnnest = true;
+                state.HasComplexUnnest = true;
                 return new ComplexUnnestOp(node, child, table, complex, sharedParentReader: sharedReader);
             }
 
             case PhysicalOperatorKind.Filter:
             {
                 IPhysicalOperator? child = BuildNode(
-                    node.Children[0],
-                    bound,
-                    table,
-                    sharedReader,
-                    effectiveFieldTypes,
-                    includeProjectOp,
-                    ref coveringPhysicalToSlot,
-                    ref hasComplexUnnest,
-                    ref leafKind,
-                    ref usesIndexSeek,
-                    ref usesCovering,
-                    ref usesExtrema,
-                    ref physIdxNum,
-                    ref childPredicateAlreadyFused);
+                    node.Children[0], bound, table, sharedReader, effectiveFieldTypes, includeProjectOp, allowFamily2, ref state);
                 if (child is null)
                 {
                     return null;
                 }
+                // HashAggregateOp and StreamAggregateOp already evaluate bound.Having directly on group slots.
+                if (state.ChildIsAggregate
+                    && bound.Having is not null
+                    && (ReferenceEquals(node.PredicateProgram, bound.Having.Program)
+                        || node.Detail.StartsWith("Filter(HAVING", StringComparison.OrdinalIgnoreCase)))
+                {
+                    return child;
+                }
                 ExpressionProgram? predProg = node.PredicateProgram ?? bound.Where?.Program;
-                if (predProg is null || childPredicateAlreadyFused)
+                if (predProg is null || state.ChildPredicateAlreadyFused)
                 {
                     return child;
                 }
                 // CoveringIndexScan cannot run a base-field FilterOp without touching data pages — bail to caller.
-                if (usesCovering && predProg.Fields.Count > 0)
+                if (state.UsesCovering && predProg.Fields.Count > 0)
                 {
                     child.Dispose();
                     return null;
@@ -377,85 +451,491 @@ public static class PhysicalPlanBuilder
                     predProg,
                     table,
                     sharedReader: sharedReader,
-                    childCarriesComplexSlots: hasComplexUnnest);
+                    childCarriesComplexSlots: state.HasComplexUnnest);
             }
 
             case PhysicalOperatorKind.Project:
             {
                 IPhysicalOperator? child = BuildNode(
-                    node.Children[0],
-                    bound,
-                    table,
-                    sharedReader,
-                    effectiveFieldTypes,
-                    includeProjectOp,
-                    ref coveringPhysicalToSlot,
-                    ref hasComplexUnnest,
-                    ref leafKind,
-                    ref usesIndexSeek,
-                    ref usesCovering,
-                    ref usesExtrema,
-                    ref physIdxNum,
-                    ref childPredicateAlreadyFused);
+                    node.Children[0], bound, table, sharedReader, effectiveFieldTypes, includeProjectOp, allowFamily2, ref state);
                 if (child is null)
                 {
                     return null;
                 }
-                if (!includeProjectOp && !usesCovering)
+                if (!includeProjectOp && !state.UsesCovering && !state.ChildIsAggregate)
                 {
                     return child;
                 }
-                TupleSchema schema = node.OutputSchema ?? AccessPathSelector.BuildOutputSchema(bound);
-                ImmutableArray<ExpressionProgram> progs = !node.ProjectionPrograms.IsDefaultOrEmpty
-                    ? node.ProjectionPrograms
-                    : AccessPathSelector.BuildProjectionPrograms(bound);
-                if (usesCovering)
+                return BuildProjectOverChild(node, child, bound, table, sharedReader, effectiveFieldTypes, ref state);
+            }
+
+            case PhysicalOperatorKind.Aggregate when allowFamily2:
+            {
+                IPhysicalOperator? child = BuildNode(
+                    node.Children[0], bound, table, sharedReader, effectiveFieldTypes, includeProjectOp, allowFamily2, ref state);
+                if (child is null)
                 {
-                    // Verify every projection is satisfied by covering index or constant without touching data pages.
-                    for (int i = 0; i < progs.Length; i++)
+                    return null;
+                }
+                bool useStream = CanUseStreamAggregate(node, node.Children[0], bound);
+                bool useCoveringCursor = state.UsesCovering
+                    && state.CoveringPhysicalToSlot is not null
+                    && AreAggregateFieldsCovered(bound, state.CoveringPhysicalToSlot);
+                IReadOnlyDictionary<int, int>? aggCoveringMap = useCoveringCursor ? state.CoveringPhysicalToSlot : null;
+                RowReader? aggReader = useCoveringCursor ? null : sharedReader;
+                IPhysicalOperator aggOp = useStream
+                    ? new StreamAggregateOp(
+                        node,
+                        child,
+                        bound,
+                        table: table,
+                        sharedReader: aggReader,
+                        childCarriesComplexSlots: state.HasComplexUnnest,
+                        childMaterializesValues: state.ChildMaterializesValues,
+                        coveringPhysicalToSlot: aggCoveringMap)
+                    : new HashAggregateOp(
+                        node,
+                        child,
+                        bound,
+                        table: table,
+                        sharedReader: aggReader,
+                        childCarriesComplexSlots: state.HasComplexUnnest,
+                        childMaterializesValues: state.ChildMaterializesValues,
+                        coveringPhysicalToSlot: aggCoveringMap);
+                state.UsesStreamAggregate = useStream;
+                state.ChildIsAggregate = true;
+                state.CoveringPhysicalToSlot = null;
+                state.ChildMaterializesValues = true;
+                state.MaterializedWidth = bound.Keys.Count + bound.Aggregates.Count;
+                return aggOp;
+            }
+
+            case PhysicalOperatorKind.Distinct when allowFamily2:
+            {
+                // R-SQL-3 SQL-DR: single-table SELECT DISTINCTROW never deduplicates by projected values;
+                // multi-table DISTINCTROW requires row-tuple provenance and cannot run on single-table Distinct ops.
+                if (bound.Predicate == SelectPredicate.DistinctRow)
+                {
+                    if (bound.Sources.Count != 1 || bound.Tree is not null || bound.Sources[0].Subquery is not null)
                     {
-                        if (bound.ColumnList.Count > i && bound.ColumnList[i].ConditionalPlan is not null)
-                        {
-                            child.Dispose();
-                            return null;
-                        }
-                        if (progs[i].TryAsDirectColumn(out ColumnBinding cb)
-                            && cb.Source == 0
-                            && coveringPhysicalToSlot is not null
-                            && coveringPhysicalToSlot.ContainsKey(cb.Column.PhysicalNumber))
-                        {
-                            continue;
-                        }
-                        if (progs[i].IsConstant
-                            && !progs[i].UsesSubqueries
-                            && !progs[i].UsesDomainFunctions
-                            && bound.ColumnList.Count > i
-                            && bound.ColumnList[i].Root is { } constRoot
-                            && (constRoot.Kind == SyntaxKind.Literal
-                                || SemanticContractClassifier.ClassifySyntax(constRoot, bound.Sources, parameters: bound.Parameters) == EffectClass.PureTotal))
-                        {
-                            continue;
-                        }
-                        child.Dispose();
                         return null;
                     }
+                    return BuildNode(
+                        node.Children[0], bound, table, sharedReader, effectiveFieldTypes, includeProjectOp, allowFamily2, ref state);
                 }
-                return new ProjectOp(
+
+                IPhysicalOperator? child = BuildNode(
+                    node.Children[0], bound, table, sharedReader, effectiveFieldTypes, includeProjectOp, allowFamily2, ref state);
+                if (child is null)
+                {
+                    return null;
+                }
+                bool useStream = CanUseStreamDistinct(node, node.Children[0], bound);
+                TableDefinition? distTable = state.UsesCovering || state.ChildIsAggregate ? null : table;
+                RowReader? distReader = state.UsesCovering || state.ChildIsAggregate ? null : sharedReader;
+                IPhysicalOperator distOp = useStream
+                    ? new StreamDistinctOp(
+                        node,
+                        child,
+                        bound,
+                        table: distTable,
+                        sharedReader: distReader,
+                        effectiveFieldTypes: effectiveFieldTypes,
+                        childCarriesComplexSlots: state.HasComplexUnnest,
+                        childMaterializesValues: state.ChildMaterializesValues)
+                    : new HashDistinctOp(
+                        node,
+                        child,
+                        bound,
+                        table: distTable,
+                        sharedReader: distReader,
+                        effectiveFieldTypes: effectiveFieldTypes,
+                        childCarriesComplexSlots: state.HasComplexUnnest,
+                        childMaterializesValues: state.ChildMaterializesValues,
+                        materializedWidth: state.MaterializedWidth);
+                state.UsesStreamDistinct = useStream;
+                return distOp;
+            }
+
+            case PhysicalOperatorKind.Sort when allowFamily2:
+            {
+                // For grouped queries where ORDER BY sits above Project(Aggregate(...)), BoundSelect.Order[j].Program
+                // references group slot indices [0..K+A-1]. For covering scans where ORDER BY references a non-projected
+                // covered column, Project would discard it. Place SortOp below ProjectOp and wrap ProjectOp on top!
+                if (node.Children[0].Kind == PhysicalOperatorKind.Project
+                    && !node.Children[0].Children.IsDefaultOrEmpty
+                    && bound.Predicate != SelectPredicate.Distinct
+                    && (bound.Grouped || IsCoveringSubtree(node.Children[0].Children[0])))
+                {
+                    PhysicalPlanNode projNode = node.Children[0];
+                    IPhysicalOperator? preProjChild = BuildNode(
+                        projNode.Children[0], bound, table, sharedReader, effectiveFieldTypes, includeProjectOp, allowFamily2, ref state);
+                    if (preProjChild is null)
+                    {
+                        return null;
+                    }
+                    ResolveOrderBindings(bound, table, sharedReader, in state, out TableDefinition? liftTable, out RowReader? liftReader, out IReadOnlyDictionary<int, int>? liftCovering);
+                    IPhysicalOperator sortOp = new SortOp(
+                        node,
+                        preProjChild,
+                        bound,
+                        table: liftTable,
+                        sharedReader: liftReader,
+                        childCarriesComplexSlots: !state.ChildIsAggregate && state.HasComplexUnnest,
+                        childMaterializesValues: state.ChildMaterializesValues,
+                        materializedWidth: state.MaterializedWidth,
+                        coveringPhysicalToSlot: liftCovering);
+                    return includeProjectOp || state.UsesCovering || state.ChildIsAggregate
+                        ? BuildProjectOverChild(projNode, sortOp, bound, table, sharedReader, effectiveFieldTypes, ref state)
+                        : sortOp;
+                }
+
+                IPhysicalOperator? child = BuildNode(
+                    node.Children[0], bound, table, sharedReader, effectiveFieldTypes, includeProjectOp, allowFamily2, ref state);
+                if (child is null)
+                {
+                    return null;
+                }
+                ResolveOrderBindings(bound, table, sharedReader, in state, out TableDefinition? sortTable, out RowReader? sortReader, out IReadOnlyDictionary<int, int>? sortCovering);
+                return new SortOp(
                     node,
                     child,
-                    schema,
-                    progs,
-                    resultColumns: bound.ColumnList,
-                    effectiveFieldTypes: effectiveFieldTypes,
-                    table: usesCovering ? null : table,
-                    sharedReader: usesCovering ? null : sharedReader,
-                    coveringPhysicalToSlot: coveringPhysicalToSlot,
-                    childCarriesComplexSlots: hasComplexUnnest);
+                    bound,
+                    table: sortTable,
+                    sharedReader: sortReader,
+                    childCarriesComplexSlots: !state.ChildIsAggregate && state.HasComplexUnnest,
+                    childMaterializesValues: state.ChildMaterializesValues,
+                    materializedWidth: state.MaterializedWidth,
+                    coveringPhysicalToSlot: sortCovering);
+            }
+
+            case PhysicalOperatorKind.TopNHeap when allowFamily2:
+            {
+                state.UsesTopNHeap = true;
+                PhysicalPlanNode childNode = node.Children[0];
+
+                // TopNHeap -> Sort -> X (including TopNHeap -> Sort -> Project -> Aggregate / CoveringIndexScan):
+                // Lift ProjectOp above BOTH SortOp and TopNHeapOperator, and either fuse TopNHeap(Sort(X)) directly
+                // over X (O(N log k)) or pass SortEliminated = true over SortOp so TopN cuts in O(1) streaming mode (Gate 4 B-3).
+                if (childNode.Kind == PhysicalOperatorKind.Sort && !childNode.Children.IsDefaultOrEmpty)
+                {
+                    PhysicalPlanNode? liftedProj = null;
+                    PhysicalPlanNode sortInputNode = childNode.Children[0];
+                    if (sortInputNode.Kind == PhysicalOperatorKind.Project
+                        && !sortInputNode.Children.IsDefaultOrEmpty
+                        && bound.Predicate != SelectPredicate.Distinct
+                        && (bound.Grouped || IsCoveringSubtree(sortInputNode.Children[0])))
+                    {
+                        liftedProj = sortInputNode;
+                        sortInputNode = sortInputNode.Children[0];
+                    }
+
+                    IPhysicalOperator? sortInputOp = BuildNode(
+                        sortInputNode, bound, table, sharedReader, effectiveFieldTypes, includeProjectOp, allowFamily2, ref state);
+                    if (sortInputOp is null)
+                    {
+                        return null;
+                    }
+                    ResolveOrderBindings(bound, table, sharedReader, in state, out TableDefinition? ordTable, out RowReader? ordReader, out IReadOnlyDictionary<int, int>? ordCovering);
+
+                    bool isPercent = bound.Top?.Percent ?? node.TopPercent;
+                    bool canFuseTopSort = !isPercent
+                        && childNode.Contract.TieOrder != TieOrderPolicy.ExactAceQuicksortIfResident
+                        && node.Contract.TieOrder != TieOrderPolicy.ExactAceQuicksortIfResident
+                        && !SortOp.MayNeedCompositeLength510Key(Family2ExecutionHelpers.BuildOrderKeySpecs(bound));
+
+                    IPhysicalOperator topOp;
+                    if (canFuseTopSort)
+                    {
+                        topOp = new TopNHeapOperator(
+                            node,
+                            sortInputOp,
+                            bound,
+                            table: ordTable,
+                            sharedReader: ordReader,
+                            childCarriesComplexSlots: !state.ChildIsAggregate && state.HasComplexUnnest,
+                            childMaterializesValues: state.ChildMaterializesValues,
+                            materializedWidth: state.MaterializedWidth,
+                            coveringPhysicalToSlot: ordCovering);
+                    }
+                    else
+                    {
+                        IPhysicalOperator sortOp = new SortOp(
+                            childNode,
+                            sortInputOp,
+                            bound,
+                            table: ordTable,
+                            sharedReader: ordReader,
+                            childCarriesComplexSlots: !state.ChildIsAggregate && state.HasComplexUnnest,
+                            childMaterializesValues: state.ChildMaterializesValues,
+                            materializedWidth: state.MaterializedWidth,
+                            coveringPhysicalToSlot: ordCovering);
+                        PhysicalPlanNode topMeta = isPercent ? node : (node with { SortEliminated = true });
+                        topOp = new TopNHeapOperator(
+                            topMeta,
+                            sortOp,
+                            bound,
+                            table: ordTable,
+                            sharedReader: ordReader,
+                            childCarriesComplexSlots: !state.ChildIsAggregate && state.HasComplexUnnest,
+                            childMaterializesValues: state.ChildMaterializesValues,
+                            materializedWidth: state.MaterializedWidth,
+                            coveringPhysicalToSlot: ordCovering);
+                    }
+
+                    return liftedProj is not null && (includeProjectOp || state.UsesCovering || state.ChildIsAggregate)
+                        ? BuildProjectOverChild(liftedProj, topOp, bound, table, sharedReader, effectiveFieldTypes, ref state)
+                        : topOp;
+                }
+
+                if (childNode.Kind == PhysicalOperatorKind.Project
+                    && !childNode.Children.IsDefaultOrEmpty
+                    && bound.Predicate != SelectPredicate.Distinct
+                    && (bound.Grouped || IsCoveringSubtree(childNode.Children[0])))
+                {
+                    IPhysicalOperator? preProjChild = BuildNode(
+                        childNode.Children[0], bound, table, sharedReader, effectiveFieldTypes, includeProjectOp, allowFamily2, ref state);
+                    if (preProjChild is null)
+                    {
+                        return null;
+                    }
+                    ResolveOrderBindings(bound, table, sharedReader, in state, out TableDefinition? liftTable, out RowReader? liftReader, out IReadOnlyDictionary<int, int>? liftCovering);
+                    IPhysicalOperator topOp = new TopNHeapOperator(
+                        node,
+                        preProjChild,
+                        bound,
+                        table: liftTable,
+                        sharedReader: liftReader,
+                        childCarriesComplexSlots: !state.ChildIsAggregate && state.HasComplexUnnest,
+                        childMaterializesValues: state.ChildMaterializesValues,
+                        materializedWidth: state.MaterializedWidth,
+                        coveringPhysicalToSlot: liftCovering);
+                    return includeProjectOp || state.UsesCovering || state.ChildIsAggregate
+                        ? BuildProjectOverChild(childNode, topOp, bound, table, sharedReader, effectiveFieldTypes, ref state)
+                        : topOp;
+                }
+
+                IPhysicalOperator? child = BuildNode(
+                    childNode, bound, table, sharedReader, effectiveFieldTypes, includeProjectOp, allowFamily2, ref state);
+                if (child is null)
+                {
+                    return null;
+                }
+                ResolveOrderBindings(bound, table, sharedReader, in state, out TableDefinition? topTable, out RowReader? topReader, out IReadOnlyDictionary<int, int>? topCovering);
+                return new TopNHeapOperator(
+                    node,
+                    child,
+                    bound,
+                    table: topTable,
+                    sharedReader: topReader,
+                    childCarriesComplexSlots: !state.ChildIsAggregate && state.HasComplexUnnest,
+                    childMaterializesValues: state.ChildMaterializesValues,
+                    materializedWidth: state.MaterializedWidth,
+                    coveringPhysicalToSlot: topCovering);
             }
 
             default:
                 return null;
         }
+    }
+
+    private static IPhysicalOperator? BuildProjectOverChild(
+        PhysicalPlanNode node,
+        IPhysicalOperator child,
+        BoundSelect bound,
+        TableDefinition table,
+        RowReader? sharedReader,
+        int?[]? effectiveFieldTypes,
+        ref BuildState state)
+    {
+        TupleSchema schema = node.OutputSchema ?? AccessPathSelector.BuildOutputSchema(bound);
+        ImmutableArray<ExpressionProgram> progs = !node.ProjectionPrograms.IsDefaultOrEmpty
+            ? node.ProjectionPrograms
+            : AccessPathSelector.BuildProjectionPrograms(bound);
+        if (state.UsesCovering && !state.ChildIsAggregate)
+        {
+            // Verify every projection is satisfied by covering index or constant without touching data pages.
+            for (int i = 0; i < progs.Length; i++)
+            {
+                if (bound.ColumnList.Count > i && bound.ColumnList[i].ConditionalPlan is not null)
+                {
+                    child.Dispose();
+                    return null;
+                }
+                if (progs[i].TryAsDirectColumn(out ColumnBinding cb)
+                    && cb.Source == 0
+                    && state.CoveringPhysicalToSlot is not null
+                    && state.CoveringPhysicalToSlot.ContainsKey(cb.Column.PhysicalNumber))
+                {
+                    continue;
+                }
+                if (progs[i].IsConstant
+                    && !progs[i].UsesSubqueries
+                    && !progs[i].UsesDomainFunctions
+                    && bound.ColumnList.Count > i
+                    && bound.ColumnList[i].Root is { } constRoot
+                    && (constRoot.Kind == SyntaxKind.Literal
+                        || SemanticContractClassifier.ClassifySyntax(constRoot, bound.Sources, parameters: bound.Parameters) == EffectClass.PureTotal))
+                {
+                    continue;
+                }
+                child.Dispose();
+                return null;
+            }
+        }
+        bool useBaseReader = !state.UsesCovering && !state.ChildIsAggregate;
+        IReadOnlyDictionary<int, int>? projCoveringMap = state.ChildIsAggregate ? null : state.CoveringPhysicalToSlot;
+        state.CoveringPhysicalToSlot = null;
+        state.ChildMaterializesValues = true;
+        state.MaterializedWidth = progs.Length;
+        return new ProjectOp(
+            node,
+            child,
+            schema,
+            progs,
+            resultColumns: bound.ColumnList,
+            effectiveFieldTypes: effectiveFieldTypes,
+            table: useBaseReader ? table : null,
+            sharedReader: useBaseReader ? sharedReader : null,
+            coveringPhysicalToSlot: projCoveringMap,
+            childCarriesComplexSlots: !state.ChildIsAggregate && state.HasComplexUnnest);
+    }
+
+    private static bool IsCoveringSubtree(PhysicalPlanNode node) =>
+        node.Kind switch
+        {
+            PhysicalOperatorKind.CoveringIndexScan => true,
+            PhysicalOperatorKind.Filter or PhysicalOperatorKind.Sort or PhysicalOperatorKind.TopNHeap =>
+                !node.Children.IsDefaultOrEmpty && IsCoveringSubtree(node.Children[0]),
+            _ => false,
+        };
+
+    private static bool AreFieldsCovered(IReadOnlyList<ColumnBinding> fields, IReadOnlyDictionary<int, int> coveringMap)
+    {
+        for (int i = 0; i < fields.Count; i++)
+        {
+            ColumnBinding fb = fields[i];
+            if (fb.Source != 0 || !coveringMap.ContainsKey(fb.Column.PhysicalNumber))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static bool AreAggregateFieldsCovered(BoundSelect bound, IReadOnlyDictionary<int, int> coveringMap)
+    {
+        for (int k = 0; k < bound.Keys.Count; k++)
+        {
+            if (!AreFieldsCovered(bound.Keys[k].Fields, coveringMap))
+            {
+                return false;
+            }
+        }
+        for (int a = 0; a < bound.Aggregates.Count; a++)
+        {
+            if (bound.Aggregates[a].Argument is { } arg && !AreFieldsCovered(arg.Fields, coveringMap))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static bool AreOrderFieldsCovered(BoundSelect bound, IReadOnlyDictionary<int, int> coveringMap)
+    {
+        for (int j = 0; j < bound.Order.Count; j++)
+        {
+            if (!AreFieldsCovered(bound.Order[j].Program.Fields, coveringMap))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static bool AllOrderKeysUseProjectedOutput(BoundSelect bound)
+    {
+        for (int j = 0; j < bound.Order.Count; j++)
+        {
+            if (bound.Order[j].OutputColumnIndex < 0)
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static void ResolveOrderBindings(
+        BoundSelect bound,
+        TableDefinition table,
+        RowReader? sharedReader,
+        in BuildState state,
+        out TableDefinition? orderTable,
+        out RowReader? orderReader,
+        out IReadOnlyDictionary<int, int>? coveringMap)
+    {
+        if (state.ChildIsAggregate)
+        {
+            orderTable = null;
+            orderReader = null;
+            coveringMap = null;
+            return;
+        }
+        if (state.UsesCovering
+            && state.CoveringPhysicalToSlot is not null
+            && AreOrderFieldsCovered(bound, state.CoveringPhysicalToSlot))
+        {
+            orderTable = table;
+            orderReader = null;
+            coveringMap = state.CoveringPhysicalToSlot;
+            return;
+        }
+        if (state.UsesCovering && state.CoveringPhysicalToSlot is null && AllOrderKeysUseProjectedOutput(bound))
+        {
+            orderTable = null;
+            orderReader = null;
+            coveringMap = null;
+            return;
+        }
+        orderTable = table;
+        orderReader = sharedReader;
+        coveringMap = null;
+    }
+
+    /// <summary>
+    /// Returns true when <see cref="StreamAggregateOp"/> can execute <paramref name="aggNode"/> in <c>O(1)</c> memory
+    /// per group without hashing (either global ungrouped aggregation, or child delivers <c>GROUP BY</c> key order).
+    /// </summary>
+    internal static bool CanUseStreamAggregate(PhysicalPlanNode aggNode, PhysicalPlanNode childNode, BoundSelect bound)
+    {
+        if (bound.Keys.Count == 0)
+        {
+            return true;
+        }
+        if (aggNode.Contract.Order.HasOrderSensitiveAggregate)
+        {
+            return false;
+        }
+        OrderRequirement? groupReq = AccessPathSelector.TryBuildGroupKeysOrderRequirement(bound, aggNode.Contract.RepresentativeSpelling);
+        return groupReq is not null
+            && AccessPathSelector.IsStreamAggregateChildOrderCompatible(childNode, groupReq, bound);
+    }
+
+    /// <summary>
+    /// Returns true when <see cref="StreamDistinctOp"/> can deduplicate <paramref name="distinctNode"/> in <c>O(1)</c>
+    /// memory because the child's <see cref="PhysicalPlanNode.DeliveredOrder"/> already groups equal distinct keys.
+    /// </summary>
+    internal static bool CanUseStreamDistinct(PhysicalPlanNode distinctNode, PhysicalPlanNode childNode, BoundSelect bound)
+    {
+        if (bound.Predicate == SelectPredicate.DistinctRow
+            || bound.IsRecordedDerivedMemoDistinct
+            || bound.Grouped)
+        {
+            return false;
+        }
+        OrderRequirement? distReq = AccessPathSelector.TryBuildDistinctKeysOrderRequirement(bound, distinctNode.Contract.RepresentativeSpelling);
+        return distReq is not null && childNode.DeliveredOrder.Satisfies(distReq);
     }
 }
 

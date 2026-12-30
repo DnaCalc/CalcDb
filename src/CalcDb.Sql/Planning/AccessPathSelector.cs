@@ -974,19 +974,27 @@ public sealed class AccessPathSelector
                             OutputSchema: BuildOutputSchema(bound));
                     }
                 }
-                PhysicalPlanNode child = LowerNode(agg.Child, bound, unitCosts, ref nextOpId, decisions);
+                OrderRequirement? groupDesiredOrder = TryBuildStreamingGroupOrder(agg, bound);
+                PhysicalPlanNode child = groupDesiredOrder is not null
+                    ? LowerNodeWithDesiredOrder(agg.Child, bound, groupDesiredOrder, unitCosts, ref nextOpId, decisions)
+                    : LowerNode(agg.Child, bound, unitCosts, ref nextOpId, decisions);
+                bool isStreamAggregate = groupDesiredOrder is not null
+                    && IsStreamAggregateChildOrderCompatible(child, groupDesiredOrder, bound);
                 double outRows = agg.HasExplicitGroupBy
                     ? _stats.EstimateGroupByCardinality(child.EstimatedRows, bound.Keys, bound.Sources)
                     : 1.0;
-                var counts = new EstimatedOperationCounts(0, 0, child.EstimatedRows, child.EstimatedRows, 0, outRows * 64.0, 0, 0.3);
+                double allocBytes = isStreamAggregate ? 128.0 : outRows * 64.0;
+                var counts = new EstimatedOperationCounts(0, 0, child.EstimatedRows, child.EstimatedRows, 0, allocBytes, 0, 0.3);
                 return new PhysicalPlanNode(
                     OperatorId: opId,
                     Kind: PhysicalOperatorKind.Aggregate,
-                    SegmentId: $"aggregate:{opId}",
+                    SegmentId: isStreamAggregate ? $"stream-aggregate:{opId}" : $"aggregate:{opId}",
                     SourceName: child.SourceName,
-                    Detail: agg.FormatHeader(),
+                    Detail: isStreamAggregate ? $"Stream{agg.FormatHeader()}" : agg.FormatHeader(),
                     Contract: agg.Contract,
-                    DeliveredOrder: PhysicalOrderProperty.Unordered,
+                    DeliveredOrder: isStreamAggregate
+                        ? PhysicalOrderProperty.FromKeys(groupDesiredOrder!.OrderKeys)
+                        : PhysicalOrderProperty.Unordered,
                     EstimatedRows: outRows,
                     EstimatedCounts: counts,
                     Cost: AddCosts(child.Cost, _costModel.Estimate(counts, unitCosts)),
@@ -995,18 +1003,25 @@ public sealed class AccessPathSelector
 
             case LogicalDistinct dist:
             {
-                PhysicalPlanNode child = LowerNode(dist.Child, bound, unitCosts, ref nextOpId, decisions);
+                OrderRequirement? distinctDesiredOrder = TryBuildStreamingDistinctOrder(dist, bound);
+                PhysicalPlanNode child = distinctDesiredOrder is not null
+                    ? LowerNodeWithDesiredOrder(dist.Child, bound, distinctDesiredOrder, unitCosts, ref nextOpId, decisions)
+                    : LowerNode(dist.Child, bound, unitCosts, ref nextOpId, decisions);
+                bool isStreamDistinct = distinctDesiredOrder is not null && child.DeliveredOrder.Satisfies(distinctDesiredOrder);
                 int opId = nextOpId++;
                 double outRows = Math.Max(1.0, child.EstimatedRows * 0.5);
-                var counts = new EstimatedOperationCounts(0, 0, child.EstimatedRows, child.EstimatedRows, 0, outRows * 48.0, 0, 0.25);
+                double allocBytes = isStreamDistinct ? 64.0 : outRows * 48.0;
+                var counts = new EstimatedOperationCounts(0, 0, child.EstimatedRows, child.EstimatedRows, 0, allocBytes, 0, 0.25);
                 return new PhysicalPlanNode(
                     OperatorId: opId,
                     Kind: PhysicalOperatorKind.Distinct,
-                    SegmentId: $"distinct:{opId}",
+                    SegmentId: isStreamDistinct ? $"stream-distinct:{opId}" : $"distinct:{opId}",
                     SourceName: child.SourceName,
-                    Detail: dist.IsDistinctRow ? "DISTINCTROW" : "DISTINCT",
+                    Detail: dist.IsDistinctRow ? "DISTINCTROW" : (isStreamDistinct ? "STREAM DISTINCT" : "DISTINCT"),
                     Contract: dist.Contract,
-                    DeliveredOrder: PhysicalOrderProperty.Unordered,
+                    DeliveredOrder: isStreamDistinct
+                        ? PhysicalOrderProperty.FromKeys(distinctDesiredOrder!.OrderKeys)
+                        : PhysicalOrderProperty.Unordered,
                     EstimatedRows: outRows,
                     EstimatedCounts: counts,
                     Cost: AddCosts(child.Cost, _costModel.Estimate(counts, unitCosts)),
@@ -1183,6 +1198,149 @@ public sealed class AccessPathSelector
             Children: [child]);
     }
 
+    internal static OrderRequirement? TryBuildStreamingGroupOrder(LogicalAggregate agg, BoundSelect bound)
+    {
+        if (!agg.HasExplicitGroupBy
+            || agg.Contract.Order.HasOrderSensitiveAggregate
+            || bound.Keys.Count == 0
+            || bound.Tree is not null
+            || bound.Sources.Count != 1
+            || bound.Sources[0].Subquery is not null
+            || bound.ComplexExpansionList.Count > 0)
+        {
+            return null;
+        }
+        return TryBuildGroupKeysOrderRequirement(bound, agg.Contract.RepresentativeSpelling);
+    }
+
+    internal static OrderRequirement? TryBuildGroupKeysOrderRequirement(
+        BoundSelect bound,
+        RepresentativeSpellingPolicy spellingPolicy = RepresentativeSpellingPolicy.AnyInputRepresentative)
+    {
+        if (bound.Keys.Count == 0)
+        {
+            return null;
+        }
+        var keys = ImmutableArray.CreateBuilder<OrderKeyRequirement>(bound.Keys.Count);
+        for (int i = 0; i < bound.Keys.Count; i++)
+        {
+            if (bound.KeyMemoPrefix[i] || bound.KeyCoerceToText[i])
+            {
+                return null;
+            }
+            if (bound.Keys[i].BareField is not { Source: 0, Column: { } col }
+                || col.TypeCode == NativeTypes.Memo
+                || col.CalculatedResultType is not null)
+            {
+                return null;
+            }
+            if (spellingPolicy == RepresentativeSpellingPolicy.RecordedAceQuicksortRepresentative
+                && col.TypeCode == NativeTypes.Text)
+            {
+                return null;
+            }
+            keys.Add(new OrderKeyRequirement(
+                ExpressionText: col.Name,
+                Descending: false,
+                MemoPrefix: false,
+                IsGuid: col.TypeCode == NativeTypes.Guid,
+                OutputColumnIndex: -1,
+                SourceSlot: 0,
+                ColumnPhysicalNumber: col.PhysicalNumber));
+        }
+        return OrderRequirement.Explicit(keys.ToImmutable());
+    }
+
+    internal static bool HasTextMinMaxAggregate(BoundSelect bound)
+    {
+        for (int a = 0; a < bound.Aggregates.Count; a++)
+        {
+            AggregateSpec agg = bound.Aggregates[a];
+            if (agg.Kind is AggregateKind.Min or AggregateKind.Max
+                && (agg.FieldType is 10 or 12
+                    || agg.SourceColumn?.TypeCode is NativeTypes.Text or NativeTypes.Memo
+                    || agg.Result is VarType.Bstr or VarType.Empty))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    internal static bool IsStreamAggregateChildOrderCompatible(
+        PhysicalPlanNode childNode,
+        OrderRequirement groupReq,
+        BoundSelect bound)
+    {
+        if (!childNode.DeliveredOrder.Satisfies(groupReq))
+        {
+            return false;
+        }
+        if (HasTextMinMaxAggregate(bound))
+        {
+            // r-sql-13b/agg-min-max-text & r-q-expr-sql/eq-repr-order: Min/Max over Text preserves first-seen spelling
+            // in storage order on equal-collation ties; reverse traversal or trailing index/sort columns would reorder
+            // rows within a group away from RowId ascending order (Gate 4 M-8).
+            if (childNode.ReverseIndexTraversal
+                || childNode.DeliveredOrder.Reversed
+                || childNode.DeliveredOrder.Kind != PhysicalOrderKind.IndexOrder
+                || childNode.DeliveredOrder.Keys.Length != bound.Keys.Count)
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    internal static OrderRequirement? TryBuildStreamingDistinctOrder(LogicalDistinct dist, BoundSelect bound)
+    {
+        if (dist.IsDistinctRow
+            || bound.IsRecordedDerivedMemoDistinct
+            || bound.Grouped
+            || bound.Tree is not null
+            || bound.Sources.Count != 1
+            || bound.Sources[0].Subquery is not null
+            || bound.ComplexExpansionList.Count > 0)
+        {
+            return null;
+        }
+        return TryBuildDistinctKeysOrderRequirement(bound, dist.Contract.RepresentativeSpelling);
+    }
+
+    internal static OrderRequirement? TryBuildDistinctKeysOrderRequirement(BoundSelect bound, RepresentativeSpellingPolicy spellingPolicy)
+    {
+        if (bound.ColumnList.Count == 0)
+        {
+            return null;
+        }
+        var keys = ImmutableArray.CreateBuilder<OrderKeyRequirement>(bound.ColumnList.Count);
+        for (int i = 0; i < bound.ColumnList.Count; i++)
+        {
+            ResultColumn rc = bound.ColumnList[i];
+            if (rc.Origin != ColumnOrigin.BaseColumn
+                || rc.Program.BareField is not { Source: 0, Column: { } col }
+                || col.TypeCode == NativeTypes.Memo
+                || col.CalculatedResultType is not null)
+            {
+                return null;
+            }
+            if (spellingPolicy == RepresentativeSpellingPolicy.RecordedAceQuicksortRepresentative
+                && col.TypeCode == NativeTypes.Text)
+            {
+                return null;
+            }
+            keys.Add(new OrderKeyRequirement(
+                ExpressionText: col.Name,
+                Descending: false,
+                MemoPrefix: false,
+                IsGuid: col.TypeCode == NativeTypes.Guid,
+                OutputColumnIndex: i,
+                SourceSlot: 0,
+                ColumnPhysicalNumber: col.PhysicalNumber));
+        }
+        return OrderRequirement.Explicit(keys.ToImmutable());
+    }
+
     private AccessPathCandidate SelectLowestCostCandidate(
         List<AccessPathCandidate> candidates,
         OrderRequirement desiredOrder,
@@ -1281,7 +1439,6 @@ public sealed class AccessPathSelector
             : $"table-scan:{scan.TableName}";
         ExpressionProgram? scanPredicate = !scan.PushedPredicates.IsDefaultOrEmpty
             && bound.Sources.Count == 1
-            && !bound.Grouped
             && bound.Where is not null
             ? bound.Where.Program
             : null;

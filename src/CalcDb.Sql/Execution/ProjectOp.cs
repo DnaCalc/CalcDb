@@ -293,8 +293,7 @@ public sealed class ProjectOp : IPhysicalOperator
         }
 
         counters?.AddOutputOccurrences(1);
-        RowId outRowId = Metadata.Contract.Provenance.RequiresBaseRowIds ? input.PrimaryRowId : default;
-        row = PhysicalRow.FromValues(values, input.OrderToken, outRowId, flags);
+        row = PhysicalRow.FromValues(values, input.OrderToken, input.PrimaryRowId, flags);
         if (Metadata.Contract.Provenance.RequiresBaseRowIds && input.TupleRowIds is not null)
         {
             row.TupleRowIds = input.TupleRowIds;
