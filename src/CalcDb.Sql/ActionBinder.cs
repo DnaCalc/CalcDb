@@ -920,7 +920,9 @@ public sealed class BoundAction : IDisposable
 
     private SqlFailure? BindExpression(Fragment fragment, BoundSelect.SourceScope scope, out BoundExpression? bound, bool allowBareBinary = false, bool allowBareGuid = false)
     {
+#pragma warning disable CS0618 // TEMPORARY_W14B_SHIM: migrated to ExpressionProgram in Wave R5
         bound = BoundExpression.Bind(fragment.Syntax.Root!, scope, Context, HostContext, out ExpressionFailure? f, allowBareBinary: allowBareBinary, allowBareGuid: allowBareGuid);
+#pragma warning restore CS0618
         if (f is not null)
         {
             bound?.Dispose();

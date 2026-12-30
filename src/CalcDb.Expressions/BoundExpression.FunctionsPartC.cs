@@ -4,9 +4,11 @@ using CalcDb.Foundation;
 using CalcDb.Values;
 using CalcDb.Values.Scalar;
 
+using Instruction = CalcDb.Expressions.ExpressionProgram.Instruction;
+
 namespace CalcDb.Expressions;
 
-public sealed unsafe partial class BoundExpression
+public sealed unsafe partial class ExpressionEvaluator
 {
     // VB6 / VBA / ACE 24-bit LCG state (initial seed 0x50000 = 327680; r-expr-1/runtime-rnd-now, r-expr-1b/rnd-seeded-sequences).
     private static ScalarOutcome FailAce(in ScalarDescriptor d, int errorNumber) =>
@@ -126,6 +128,10 @@ public sealed unsafe partial class BoundExpression
                     return false;
                 }
             }
+            if (_stack[first].HasBorrowedBytes)
+            {
+                EnsureMaterialized(ref _stack[first]);
+            }
             NativeVariant expr = _stack[first].Value;
             string? format = null;
             if (n >= 2)
@@ -197,6 +203,10 @@ public sealed unsafe partial class BoundExpression
                         $"{ins.Function} on DATETIME2 is not recorded");
                     return false;
                 }
+            }
+            if (_stack[first].HasBorrowedBytes)
+            {
+                EnsureMaterialized(ref _stack[first]);
             }
             NativeVariant expr = _stack[first].Value;
             int numDig = -1;
@@ -295,6 +305,10 @@ public sealed unsafe partial class BoundExpression
                         "FormatDateTime on DATETIME2 is not recorded");
                     return false;
                 }
+            }
+            if (_stack[first].HasBorrowedBytes)
+            {
+                EnsureMaterialized(ref _stack[first]);
             }
             NativeVariant expr = _stack[first].Value;
             int namedFormat = 0;
@@ -416,7 +430,7 @@ public sealed unsafe partial class BoundExpression
             {
                 // evidence/r-q49-dt2-draftprops/dt2-select-funcs-convert-dao-ado-accdb: DateAdd on DATETIME2 converts to OLE
                 // VT_DATE first (year < 100 fails 3464) and overflows past 9999-12-31 with 3071.
-                if (!TryReadExtendedDateTimeBytes(dateArg, out ExtendedDateTimeValue dt2) || !dt2.TryToOleDate(out oaDate))
+                if (!TryReadExtendedDateTimeBytes(_stack[first + 2], out ExtendedDateTimeValue dt2) || !dt2.TryToOleDate(out oaDate))
                 {
                     return FailAce(_descriptors[d + 2], AceError.TypeMismatch);
                 }
@@ -759,7 +773,7 @@ public sealed unsafe partial class BoundExpression
             OleUDate ud;
             if (_stack[first + 1].ExtendedDateTimeTag)
             {
-                if (!TryReadExtendedDateTimeBytes(dateArg, out ExtendedDateTimeValue dt2))
+                if (!TryReadExtendedDateTimeBytes(_stack[first + 1], out ExtendedDateTimeValue dt2))
                 {
                     return FailAce(_descriptors[d + 1], AceError.TypeMismatch);
                 }
@@ -835,7 +849,7 @@ public sealed unsafe partial class BoundExpression
             OleUDate ud;
             if (_stack[first].ExtendedDateTimeTag)
             {
-                if (!TryReadExtendedDateTimeBytes(dateArg, out ExtendedDateTimeValue dt2))
+                if (!TryReadExtendedDateTimeBytes(_stack[first], out ExtendedDateTimeValue dt2))
                 {
                     return FailAce(_descriptors[d], AceError.TypeMismatch);
                 }
@@ -965,7 +979,7 @@ public sealed unsafe partial class BoundExpression
             OleUDate ud;
             if (_stack[first].ExtendedDateTimeTag)
             {
-                if (!TryReadExtendedDateTimeBytes(arg, out ExtendedDateTimeValue dt2))
+                if (!TryReadExtendedDateTimeBytes(_stack[first], out ExtendedDateTimeValue dt2))
                 {
                     return FailAce(_descriptors[d], AceError.TypeMismatch);
                 }

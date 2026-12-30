@@ -120,9 +120,9 @@ public sealed class ExpressionRuleBinder(ExpressionContext query) : IMutationRul
                 }
             }
         }
-        BoundExpression? bound = BoundExpression.Compile(trimmed, new NoFields(), _default, out ExpressionFailure? failure);
+        ExpressionProgram? program = ExpressionProgram.Compile(trimmed, new NoFields(), _default, out ExpressionFailure? failure);
         notAdmitted = failure?.ToString();
-        return bound is null ? null : new Default(bound, column, _default.Lcid, isHostClock);
+        return program is null ? null : new Default(program.CreateEvaluator(), column, _default.Lcid, isHostClock);
     }
 
     private static (string Name, bool Parenless)? FindHostClockFunction(SyntaxNode? node)
@@ -200,8 +200,8 @@ public sealed class ExpressionRuleBinder(ExpressionContext query) : IMutationRul
                 bindSource = $"[{column.Name.Replace("]", "]]")}] = ({numericTarget})";
             }
         }
-        BoundExpression? bound = BoundExpression.Compile(bindSource, new ExpressionSchema(table), _rule, out ExpressionFailure? failure);
-        if (bound is null)
+        ExpressionProgram? program = ExpressionProgram.Compile(bindSource, new ExpressionSchema(table), _rule, out ExpressionFailure? failure);
+        if (program is null)
         {
             notAdmitted = failure?.ToString();
             return null;
@@ -210,20 +210,19 @@ public sealed class ExpressionRuleBinder(ExpressionContext query) : IMutationRul
         // binds at field level so evaluation fails 3802; if a 0-field rule succeeds evaluation (e.g. "1 < 2"), Rule.Evaluate
         // still refuses NotModelled.FieldRuleForm per qualified.md EXPR-MUTATION Open. Multi-field or other-field rules stay
         // refused at bind time.
-        if (bound.Fields.Count > 1 || (bound.Fields.Count == 1 && bound.Fields[0].Column.Ordinal != column.Ordinal))
+        if (program.Fields.Count > 1 || (program.Fields.Count == 1 && program.Fields[0].Column.Ordinal != column.Ordinal))
         {
-            bound.Dispose();
             notAdmitted = "NotModelled.FieldRuleForm: a field rule that does not name its field alone, read as a complete expression";
             return null;
         }
         bool isTimerZeroFieldRule = false;
-        if (bound.Fields.Count == 0)
+        if (program.Fields.Count == 0)
         {
             using ExpressionSyntax ruleSyntax = ExpressionSyntax.Parse(bindSource);
             isTimerZeroFieldRule = IsTimerZeroFieldComparison(ruleSyntax.Root);
         }
         notAdmitted = null;
-        return new Rule(bound, bareTextLiteral: bareTextLiteral, zeroFieldFieldRule: bound.Fields.Count == 0, isTimerZeroFieldRule: isTimerZeroFieldRule);
+        return new Rule(program.CreateEvaluator(), bareTextLiteral: bareTextLiteral, zeroFieldFieldRule: program.Fields.Count == 0, isTimerZeroFieldRule: isTimerZeroFieldRule);
     }
 
     public IMutationRule? BindTableRule(TableDefinition table, string text, out string? notAdmitted) =>
@@ -232,12 +231,12 @@ public sealed class ExpressionRuleBinder(ExpressionContext query) : IMutationRul
     public IMutationRule? BindTableRule(TableDefinition table, string text, out string? notAdmitted, out string? missingField)
     {
         var schema = new TableRuleSchema(table);
-        BoundExpression? bound = BoundExpression.Compile(text.TrimEnd('\0'), schema, _rule, out ExpressionFailure? failure);
+        ExpressionProgram? program = ExpressionProgram.Compile(text.TrimEnd('\0'), schema, _rule, out ExpressionFailure? failure);
         notAdmitted = failure?.ToString();
-        missingField = bound is null && failure is { IsNotModelled: false, Number: 3070 }
+        missingField = program is null && failure is { IsNotModelled: false, Number: 3070 }
             ? schema.FirstMissingField
             : null;
-        return bound is null ? null : new Rule(bound);
+        return program is null ? null : new Rule(program.CreateEvaluator());
     }
 
     public ICalculatedExpression? BindCalculated(
@@ -259,8 +258,8 @@ public sealed class ExpressionRuleBinder(ExpressionContext query) : IMutationRul
         // r-q2-fmt-sort/calc-magnitudes-accdb (324[2].1[4].0): I4 * I4 widening (VT_I4 -> VT_R8) reaches the target
         // calculated-column conversion (CTCur [A] * 100000 -> VT_CY -214748364700000; CTLong still overflows 6 in
         // AssignmentConversion.ConvertCalculated).
-        BoundExpression? bound = BoundExpression.CompileCalculated(source, schema, _rule.Folding, out ExpressionFailure? failure);
-        if (bound is null)
+        ExpressionProgram? program = ExpressionProgram.CompileCalculated(source, schema, _rule.Folding, out ExpressionFailure? failure);
+        if (program is null)
         {
             if (failure is { IsNotModelled: true })
             {
@@ -291,7 +290,7 @@ public sealed class ExpressionRuleBinder(ExpressionContext query) : IMutationRul
         }
         status = CalculatedBindStatus.Admitted;
         detail = null;
-        return new CalculatedExpression(bound);
+        return new CalculatedExpression(program);
     }
 
     /// <summary>
@@ -307,8 +306,7 @@ public sealed class ExpressionRuleBinder(ExpressionContext query) : IMutationRul
             return null;
         }
         var schema = new CalculatedColumnSchema(table, column, admissionOnly: false);
-        BoundExpression? bound = BoundExpression.CompileCalculated(source, schema, _rule.Folding, out _);
-        bound?.Dispose();
+        _ = ExpressionProgram.CompileCalculated(source, schema, _rule.Folding, out _);
         return schema.FirstMissingField;
     }
 
@@ -394,14 +392,14 @@ public sealed class ExpressionRuleBinder(ExpressionContext query) : IMutationRul
 
     private sealed class CalculatedExpression : ICalculatedExpression
     {
-        private readonly BoundExpression _bound;
+        private readonly ExpressionEvaluator _bound;
         private readonly CandidateSource _row = new();
         private readonly int[] _referencedColumnOrdinals;
 
-        public CalculatedExpression(BoundExpression bound)
+        public CalculatedExpression(ExpressionProgram program)
         {
-            _bound = bound;
-            IReadOnlyList<ColumnBinding> fields = bound.Fields;
+            _bound = program.CreateEvaluator();
+            IReadOnlyList<ColumnBinding> fields = program.Fields;
             if (fields.Count == 0)
             {
                 _referencedColumnOrdinals = [];
@@ -546,7 +544,7 @@ public sealed class ExpressionRuleBinder(ExpressionContext query) : IMutationRul
         return true;
     }
 
-    private sealed class Default(BoundExpression bound, ColumnDescriptor column, uint lcid, bool isHostClock) : IFieldDefault
+    private sealed class Default(ExpressionEvaluator bound, ColumnDescriptor column, uint lcid, bool isHostClock) : IFieldDefault
     {
         private OwnedVariant? _formattedBstr;
 
@@ -630,7 +628,7 @@ public sealed class ExpressionRuleBinder(ExpressionContext query) : IMutationRul
         }
     }
 
-    private sealed class Rule(BoundExpression bound, bool bareTextLiteral = false, bool zeroFieldFieldRule = false, bool isTimerZeroFieldRule = false) : IMutationRule
+    private sealed class Rule(ExpressionEvaluator bound, bool bareTextLiteral = false, bool zeroFieldFieldRule = false, bool isTimerZeroFieldRule = false) : IMutationRule
     {
         private readonly CandidateSource _row = new();
 

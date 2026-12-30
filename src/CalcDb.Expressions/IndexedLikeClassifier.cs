@@ -188,7 +188,7 @@ public partial class ExpressionSchema
     }
 }
 
-public sealed unsafe partial class BoundExpression
+public sealed unsafe partial class ExpressionEvaluator
 {
     /// <summary>
     /// Evaluate indexed Text <c>K LIKE '&lt;prefix&gt;*'</c> using the database's General-family collation prefix
@@ -239,7 +239,10 @@ public sealed unsafe partial class BoundExpression
         result = ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.Bool, Int64 = matched.Value ? -1 : 0 });
         return true;
     }
+}
 
+public sealed unsafe partial class ExpressionProgram
+{
     private sealed partial class Builder
     {
         private Bound Like(SyntaxNode node, int at)

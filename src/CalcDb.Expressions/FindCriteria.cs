@@ -12,13 +12,15 @@ namespace CalcDb.Expressions;
 /// </summary>
 public sealed class FindCriteria : IRowPredicate, IDisposable
 {
-    private readonly BoundExpression _expression;
+    private readonly ExpressionProgram _program;
+    private readonly ExpressionEvaluator _evaluator;
     private bool _skippedDeleted;
 
-    private FindCriteria(string text, BoundExpression expression)
+    private FindCriteria(string text, ExpressionProgram program)
     {
         Text = text;
-        _expression = expression;
+        _program = program;
+        _evaluator = program.CreateEvaluator();
     }
 
     /// <summary>The criteria text it was bound from.</summary>
@@ -28,7 +30,7 @@ public sealed class FindCriteria : IRowPredicate, IDisposable
     /// The failure of the last row test; deleted rows encountered during Find are skipped without raising 3167
     /// (evidence/r-q119-dao-find-seek-recovery/find-sql-and-deleted-accdb, find-sql-and-deleted-mdb).
     /// </summary>
-    public ExpressionFailure? LastFailure => _skippedDeleted ? null : _expression.LastFailure;
+    public ExpressionFailure? LastFailure => _skippedDeleted ? null : _evaluator.LastFailure;
 
     /// <summary>Parse, bind and admit a criteria; null with ACE's error (3077, 3070, 3072, 3001) or a named case.</summary>
     public static FindCriteria? Bind(
@@ -38,15 +40,15 @@ public sealed class FindCriteria : IRowPredicate, IDisposable
         out ExpressionFailure? failure,
         ExpressionHostContext? hostContext = null)
     {
-        BoundExpression? bound = BoundExpression.Compile(text, schema, context, hostContext, out failure);
-        if (bound is null)
+        ExpressionProgram? program = ExpressionProgram.Compile(text, schema, context, hostContext, out failure);
+        if (program is null)
         {
             return null;
         }
-        switch (bound.Type)
+        switch (program.Type)
         {
             case StaticType.Boolean or StaticType.Null:
-                return new FindCriteria(text, bound);
+                return new FindCriteria(text, program);
             case StaticType.Value:
                 failure = ExpressionFailure.Ace(ExpressionPhase.Admit, 3001, ExpressionMessages.InvalidArgument);
                 break;
@@ -54,15 +56,15 @@ public sealed class FindCriteria : IRowPredicate, IDisposable
                 failure = ExpressionFailure.Open(ExpressionPhase.Admit, "NotModelled.CriteriaType", "a criteria whose type depends on its operands (CVar): whether Find admits it is not recorded");
                 break;
         }
-        bound.Dispose();
+        program.ReleaseHostFunctions();
         return null;
     }
 
     public RowTest Test(IRecordCursor cursor)
     {
         _skippedDeleted = false;
-        RowTest result = _expression.Test(cursor);
-        if (result == RowTest.Failed && _expression.LastFailure is { IsNotModelled: false, Number: 3167 })
+        RowTest result = _evaluator.Test(cursor);
+        if (result == RowTest.Failed && _evaluator.LastFailure is { IsNotModelled: false, Number: 3167 })
         {
             _skippedDeleted = true;
             return RowTest.NoMatch;
@@ -70,5 +72,9 @@ public sealed class FindCriteria : IRowPredicate, IDisposable
         return result;
     }
 
-    public void Dispose() => _expression.Dispose();
+    public void Dispose()
+    {
+        _evaluator.Dispose();
+        _program.ReleaseHostFunctions();
+    }
 }

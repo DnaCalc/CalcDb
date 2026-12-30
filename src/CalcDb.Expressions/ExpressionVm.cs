@@ -7,6 +7,9 @@ using CalcDb.Isam;
 using CalcDb.Values;
 using CalcDb.Values.Scalar;
 
+using Op = CalcDb.Expressions.ExpressionProgram.Op;
+using Instruction = CalcDb.Expressions.ExpressionProgram.Instruction;
+
 namespace CalcDb.Expressions;
 
 [System.Runtime.CompilerServices.InlineArray(3)]
@@ -15,7 +18,7 @@ file struct DomainArgsBuffer
     private NativeVariant _element0;
 }
 
-public sealed unsafe partial class BoundExpression
+public sealed unsafe partial class ExpressionEvaluator
 {
     private RowTest Verdict(bool ran)
     {
@@ -74,6 +77,7 @@ public sealed unsafe partial class BoundExpression
         {
             ReleaseTemps();
         }
+        _borrowedBinaryPos = 0;
         bool enableReplayProtection = explicitInputOccurrence.HasValue;
         long inputOccurrence = explicitInputOccurrence ?? (_hostContext?.OperationScope ?? _defaultOperationScope)?.AllocateInputOccurrence() ?? ++_inputOccurrenceCounter;
         int nestedHostCallOrdinal = 0;
@@ -97,16 +101,80 @@ public sealed unsafe partial class BoundExpression
                     }
                     sp++;
                     continue;
-                case Op.LoadSlot:
-                    stack[sp].Value = row!.Slot(ins.Operand);
-                    stack[sp].Owned = false;
-                    stack[sp].BooleanTag = stack[sp].Value.Vt == (ushort)VarType.Bool;
-                    stack[sp].ExtendedDateTimeTag = ins.Flag;
-                    stack[sp].GuidTag = ins.GuidFlag && stack[sp].Value.Vt is not ((ushort)VarType.Null or (ushort)VarType.Empty);
-                    stack[sp].ByteLiteralTag = false;
-                    stack[sp].StoredFieldTag = false;
+                case Op.LoadTupleColumn:
+                case Op.LoadParam:
+                case Op.LoadOuter:
+                case Op.LoadComplex:
+                case Op.LoadGroupSlot:
+                    if (row is ITupleExpressionRow tupleRow)
+                    {
+                        EvalCell cell = ins.Op switch
+                        {
+                            Op.LoadTupleColumn => tupleRow.TupleColumn(ins.Descriptor),
+                            Op.LoadParam => tupleRow.Param(ins.Descriptor),
+                            Op.LoadOuter => tupleRow.Outer(ins.Descriptor),
+                            Op.LoadComplex => tupleRow.Complex(ins.Descriptor),
+                            _ => tupleRow.GroupSlot(ins.Descriptor),
+                        };
+                        stack[sp].Value = cell.Value;
+                        stack[sp].Owned = false;
+                        stack[sp].OwnedResource = null;
+                        stack[sp].HasBorrowedBytes = false;
+                        stack[sp].BorrowedBytesOffset = 0;
+                        stack[sp].BorrowedBytesLength = 0;
+                        ColumnSemanticFlags flags = cell.Flags;
+                        if (cell.Value.Vt == (ushort)VarType.Bool && (flags & ColumnSemanticFlags.StoredField) == 0)
+                        {
+                            flags |= ColumnSemanticFlags.Boolean;
+                        }
+                        if (ins.Flag)
+                        {
+                            flags |= ColumnSemanticFlags.ExtendedDateTime;
+                        }
+                        if (cell.Value.Vt is (ushort)VarType.Null or (ushort)VarType.Empty)
+                        {
+                            flags &= ~ColumnSemanticFlags.Guid;
+                        }
+                        else if (ins.GuidFlag)
+                        {
+                            flags |= ColumnSemanticFlags.Guid;
+                        }
+                        stack[sp].SetSemanticFlags(flags);
+                    }
+                    else
+                    {
+                        NativeVariant legacyVal = row!.Slot(ins.Operand);
+                        stack[sp].Value = legacyVal;
+                        stack[sp].Owned = false;
+                        stack[sp].OwnedResource = null;
+                        stack[sp].HasBorrowedBytes = false;
+                        stack[sp].BorrowedBytesOffset = 0;
+                        stack[sp].BorrowedBytesLength = 0;
+                        stack[sp].BooleanTag = legacyVal.Vt == (ushort)VarType.Bool;
+                        stack[sp].ExtendedDateTimeTag = ins.Flag;
+                        stack[sp].GuidTag = ins.GuidFlag && legacyVal.Vt is not ((ushort)VarType.Null or (ushort)VarType.Empty);
+                        stack[sp].ByteLiteralTag = false;
+                        stack[sp].StoredFieldTag = false;
+                    }
                     sp++;
                     continue;
+                case Op.LoadLegacySlot:
+                    {
+                        NativeVariant slotVal = row!.Slot(ins.Operand);
+                        stack[sp].Value = slotVal;
+                        stack[sp].Owned = false;
+                        stack[sp].OwnedResource = null;
+                        stack[sp].HasBorrowedBytes = false;
+                        stack[sp].BorrowedBytesOffset = 0;
+                        stack[sp].BorrowedBytesLength = 0;
+                        stack[sp].BooleanTag = slotVal.Vt == (ushort)VarType.Bool;
+                        stack[sp].ExtendedDateTimeTag = ins.Flag;
+                        stack[sp].GuidTag = ins.GuidFlag && slotVal.Vt is not ((ushort)VarType.Null or (ushort)VarType.Empty);
+                        stack[sp].ByteLiteralTag = false;
+                        stack[sp].StoredFieldTag = false;
+                        sp++;
+                        continue;
+                    }
                 case Op.StoreTemp:
                     StoreTempSlot(ref stack[sp - 1], ref _temps[ins.Operand]);
                     continue;
@@ -117,25 +185,51 @@ public sealed unsafe partial class BoundExpression
                     sp++;
                     continue;
                 case Op.LoadConstant:
-                    stack[sp].Value = _constants[ins.Operand];
-                    stack[sp].Owned = false;
-                    stack[sp].BooleanTag = false;
-                    stack[sp].ExtendedDateTimeTag = false;
-                    stack[sp].GuidTag = ins.Flag;
-                    stack[sp].ByteLiteralTag = false;
-                    stack[sp].StoredFieldTag = false;
-                    sp++;
-                    continue;
+                    {
+                        ref readonly ConstantEntry entry = ref _constants[ins.Operand];
+                        stack[sp].Owned = false;
+                        stack[sp].OwnedResource = null;
+                        if (entry.VarType == VarType.Bstr)
+                        {
+                            nint bstr = entry.IsNullBstr ? 0 : GetOrMaterializeConstantBstr(ins.Operand, entry.Bytes);
+                            stack[sp].Value = new NativeVariant { Vt = (ushort)VarType.Bstr, Pointer = bstr };
+                            stack[sp].HasBorrowedBytes = false;
+                            stack[sp].BorrowedBytesOffset = 0;
+                            stack[sp].BorrowedBytesLength = 0;
+                        }
+                        else if (entry.VarType == (VarType.Array | VarType.UI1))
+                        {
+                            BorrowBytes(entry.Bytes.Span, out int offset, out int length);
+                            stack[sp].Value = new NativeVariant { Vt = (ushort)(VarType.Array | VarType.UI1), Pointer = 0 };
+                            stack[sp].HasBorrowedBytes = true;
+                            stack[sp].BorrowedBytesOffset = offset;
+                            stack[sp].BorrowedBytesLength = length;
+                        }
+                        else
+                        {
+                            stack[sp].Value = entry.Scalar;
+                            stack[sp].HasBorrowedBytes = false;
+                            stack[sp].BorrowedBytesOffset = 0;
+                            stack[sp].BorrowedBytesLength = 0;
+                        }
+                        stack[sp].BooleanTag = (entry.Flags & ColumnSemanticFlags.Boolean) != 0;
+                        stack[sp].ExtendedDateTimeTag = (entry.Flags & ColumnSemanticFlags.ExtendedDateTime) != 0;
+                        stack[sp].GuidTag = ins.Flag || (entry.Flags & ColumnSemanticFlags.Guid) != 0;
+                        stack[sp].ByteLiteralTag = (entry.Flags & ColumnSemanticFlags.ByteLiteral) != 0;
+                        stack[sp].StoredFieldTag = (entry.Flags & ColumnSemanticFlags.StoredField) != 0;
+                        sp++;
+                        continue;
+                    }
                 case Op.LoadBytes:
                     {
-                        byte[] raw = _byteConstants[ins.Operand];
-                        nint array = SafeArrays.Create(VarType.UI1, (0, raw.Length));
-                        if (raw.Length > 0)
-                        {
-                            raw.AsSpan().CopyTo(new Span<byte>((byte*)SafeArrays.ElementPointer(array, 0), raw.Length));
-                        }
-                        stack[sp].Value = new NativeVariant { Vt = (ushort)(VarType.Array | VarType.UI1), Pointer = array };
-                        stack[sp].Owned = true;
+                        ReadOnlySpan<byte> raw = _byteConstants[ins.Operand].Span;
+                        BorrowBytes(raw, out int offset, out int length);
+                        stack[sp].Value = new NativeVariant { Vt = (ushort)(VarType.Array | VarType.UI1), Pointer = 0 };
+                        stack[sp].Owned = false;
+                        stack[sp].OwnedResource = null;
+                        stack[sp].HasBorrowedBytes = true;
+                        stack[sp].BorrowedBytesOffset = offset;
+                        stack[sp].BorrowedBytesLength = length;
                         stack[sp].BooleanTag = false;
                         stack[sp].ExtendedDateTimeTag = false;
                         stack[sp].GuidTag = false;
@@ -439,15 +533,24 @@ public sealed unsafe partial class BoundExpression
                         }
                         stack[sp].Value = subVal;
                         stack[sp].Owned = subVal.Vt is (ushort)VarType.Bstr or (ushort)(VarType.Array | VarType.UI1);
+                        stack[sp].OwnedResource = null;
+                        stack[sp].HasBorrowedBytes = false;
+                        stack[sp].BorrowedBytesOffset = 0;
+                        stack[sp].BorrowedBytesLength = 0;
                         stack[sp].BooleanTag = (ins.Flag && subVal.Vt == (ushort)VarType.I2) || subVal.Vt == (ushort)VarType.Bool;
                         stack[sp].ExtendedDateTimeTag = !ins.Flag && ins.ExtendedDateTimeFlag;
                         stack[sp].GuidTag = false;
                         stack[sp].ByteLiteralTag = false;
+                        stack[sp].StoredFieldTag = false;
                         sp++;
                         continue;
                     }
                 case Op.SubqueryWithLeft:
                     {
+                        if (stack[sp - 1].HasBorrowedBytes)
+                        {
+                            EnsureMaterialized(ref stack[sp - 1]);
+                        }
                         NativeVariant left = stack[sp - 1].Value;
                         NativeVariant subVal = default;
                         ExpressionFailure? subFail = null;
@@ -464,10 +567,15 @@ public sealed unsafe partial class BoundExpression
                         }
                         stack[sp].Value = subVal;
                         stack[sp].Owned = subVal.Vt is (ushort)VarType.Bstr or (ushort)(VarType.Array | VarType.UI1);
+                        stack[sp].OwnedResource = null;
+                        stack[sp].HasBorrowedBytes = false;
+                        stack[sp].BorrowedBytesOffset = 0;
+                        stack[sp].BorrowedBytesLength = 0;
                         stack[sp].BooleanTag = (ins.Flag && subVal.Vt == (ushort)VarType.I2) || subVal.Vt == (ushort)VarType.Bool;
                         stack[sp].ExtendedDateTimeTag = !ins.Flag && ins.ExtendedDateTimeFlag;
                         stack[sp].GuidTag = false;
                         stack[sp].ByteLiteralTag = false;
+                        stack[sp].StoredFieldTag = false;
                         sp++;
                         continue;
                     }
@@ -488,6 +596,10 @@ public sealed unsafe partial class BoundExpression
                                 LastFailureWasSubqueryOrDomain = true;
                                 Unwind(sp);
                                 return false;
+                            }
+                            if (stack[first + i].HasBorrowedBytes)
+                            {
+                                EnsureMaterialized(ref stack[first + i]);
                             }
                             args[i] = stack[first + i].Value;
                         }
@@ -510,10 +622,15 @@ public sealed unsafe partial class BoundExpression
                         }
                         stack[sp].Value = domVal;
                         stack[sp].Owned = domVal.Vt is (ushort)VarType.Bstr or (ushort)(VarType.Array | VarType.UI1);
+                        stack[sp].OwnedResource = null;
+                        stack[sp].HasBorrowedBytes = false;
+                        stack[sp].BorrowedBytesOffset = 0;
+                        stack[sp].BorrowedBytesLength = 0;
                         stack[sp].BooleanTag = domVal.Vt == (ushort)VarType.Bool;
                         stack[sp].ExtendedDateTimeTag = domIsDt2;
                         stack[sp].GuidTag = false;
                         stack[sp].ByteLiteralTag = false;
+                        stack[sp].StoredFieldTag = false;
                         sp++;
                         continue;
                     }
@@ -554,6 +671,10 @@ public sealed unsafe partial class BoundExpression
                                 Unwind(sp);
                                 return false;
                             }
+                            if (stack[first + i].HasBorrowedBytes)
+                            {
+                                EnsureMaterialized(ref stack[first + i]);
+                            }
                             callInputs[i] = HostCallInput.Value(stack[first + i].Value, boundFn.ExpressionNodeId + 1 + i);
                         }
                         HostOperationScope scope = _hostContext.OperationScope ?? _defaultOperationScope!;
@@ -590,6 +711,10 @@ public sealed unsafe partial class BoundExpression
                         }
 
                         OwnedVariant? val = hostOutcome.TakeValue();
+                        stack[sp].HasBorrowedBytes = false;
+                        stack[sp].BorrowedBytesOffset = 0;
+                        stack[sp].BorrowedBytesLength = 0;
+                        stack[sp].StoredFieldTag = false;
                         if (val is null)
                         {
                             stack[sp].Value = default;
@@ -815,6 +940,10 @@ public sealed unsafe partial class BoundExpression
             }
             stack[sp].Value = r.Value;
             stack[sp].Owned = r.Type == VarType.Bstr;
+            stack[sp].OwnedResource = null;
+            stack[sp].HasBorrowedBytes = false;
+            stack[sp].BorrowedBytesOffset = 0;
+            stack[sp].BorrowedBytesLength = 0;
             stack[sp].BooleanTag = booleanTag;
             stack[sp].ExtendedDateTimeTag = extendedDateTimeTag;
             stack[sp].GuidTag = guidTag;
@@ -971,6 +1100,21 @@ public sealed unsafe partial class BoundExpression
         return ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.I2, Int64 = truth ? 0xFFFF : 0 });
     }
 
+    private bool TryReadExtendedDateTimeBytes(in Slot slot, out ExtendedDateTimeValue dt2)
+    {
+        if (slot.HasBorrowedBytes)
+        {
+            ReadOnlySpan<byte> bytes = GetBorrowedBytes(slot);
+            if (bytes.Length == ExtendedDateTimeCodec.PayloadBytes)
+            {
+                return ExtendedDateTimeCodec.TryDecode(bytes, out dt2);
+            }
+            dt2 = default;
+            return false;
+        }
+        return TryReadExtendedDateTimeBytes(slot.Value, out dt2);
+    }
+
     private static bool TryReadExtendedDateTimeBytes(in NativeVariant v, out ExtendedDateTimeValue dt2)
     {
         dt2 = default;
@@ -993,7 +1137,7 @@ public sealed unsafe partial class BoundExpression
         fail = default;
         if (slot.ExtendedDateTimeTag)
         {
-            if (TryReadExtendedDateTimeBytes(slot.Value, out dt2))
+            if (TryReadExtendedDateTimeBytes(slot, out dt2))
             {
                 return true;
             }
@@ -1048,7 +1192,7 @@ public sealed unsafe partial class BoundExpression
     private static readonly System.Buffers.SearchValues<char> UnprobedGuidDelimiters =
         System.Buffers.SearchValues.Create(['{', '}', '(', ')']);
 
-    private static bool IsRecordedNonMatchingGuidWhereText(ReadOnlySpan<char> text)
+    internal static bool IsRecordedNonMatchingGuidWhereText(ReadOnlySpan<char> text)
     {
         if (text.Length == 0 || Guid.TryParseExact(text, "D", out _))
         {
@@ -1102,6 +1246,10 @@ public sealed unsafe partial class BoundExpression
     {
         ColumnDescriptor column = _fields[index].Column;
         slot.Owned = false;
+        slot.OwnedResource = null;
+        slot.HasBorrowedBytes = false;
+        slot.BorrowedBytesOffset = 0;
+        slot.BorrowedBytesLength = 0;
         slot.BooleanTag = false;
         slot.ExtendedDateTimeTag = column.TypeCode == NativeTypes.ExtendedDateTime;
         slot.GuidTag = false;
@@ -1143,16 +1291,16 @@ public sealed unsafe partial class BoundExpression
             // evidence/r-q74-lab-ready-gate/empty-binary-ado-write-and-orderby-accdb (39636e482a.a1 calls 125 & 129:
             // ADO reads 0-element VT_ARRAY|VT_UI1; call 221 DAO reads non-Null null-SAFEARRAY VT_ARRAY|VT_UI1):
             // Non-Null 0-byte Binary and LongBinary values materialize as 0-element VT_ARRAY|VT_UI1 (distinct from VT_NULL).
+            // Perf-8: borrow bytes in evaluator's managed scratch arena during VM execution; materialize an unmanaged
+            // SAFEARRAY only if the slot escapes Evaluate/EvaluateCell or crosses an external row/host boundary.
             if (v.Bytes is { Length: > 0 } || (v.Kind is NativeKind.Binary or NativeKind.LongBinary && v.Bytes is not null))
             {
-                byte[] bytes = v.Bytes!;
-                nint array = SafeArrays.Create(VarType.UI1, (0, bytes.Length));
-                if (bytes.Length > 0)
-                {
-                    bytes.CopyTo(new Span<byte>(SafeArrays.ElementPointer(array, 0), bytes.Length));
-                }
-                slot.Value = new NativeVariant { Vt = (ushort)(VarType.Array | VarType.UI1), Pointer = array };
-                slot.Owned = true;
+                BorrowBytes(v.Bytes!, out int offset, out int length);
+                slot.Value = new NativeVariant { Vt = (ushort)(VarType.Array | VarType.UI1), Pointer = 0 };
+                slot.Owned = false;
+                slot.HasBorrowedBytes = true;
+                slot.BorrowedBytesOffset = offset;
+                slot.BorrowedBytesLength = length;
             }
             else
             {
@@ -1267,6 +1415,71 @@ public sealed unsafe partial class BoundExpression
         return _scratch[index];
     }
 
+    private nint GetOrMaterializeConstantBstr(int index, ReadOnlyMemory<byte> rawBytes)
+    {
+        nint[] bstrs = _constantBstrs!;
+        nint ptr = bstrs[index];
+        if (ptr == 0)
+        {
+            ptr = Bstrs.FromBytes(rawBytes.Span);
+            bstrs[index] = ptr;
+            ConstantBstrMaterializations++;
+        }
+        return ptr;
+    }
+
+    private void BorrowBytes(ReadOnlySpan<byte> source, out int offset, out int length)
+    {
+        length = source.Length;
+        offset = _borrowedBinaryPos;
+        if (length == 0)
+        {
+            return;
+        }
+        int needed = checked(_borrowedBinaryPos + length);
+        if (_borrowedBinaryBuf is null)
+        {
+            _borrowedBinaryBuf = new byte[Math.Max(256, needed)];
+        }
+        else if (needed > _borrowedBinaryBuf.Length)
+        {
+            int nextSize = Math.Max(needed, _borrowedBinaryBuf.Length * 2);
+            Array.Resize(ref _borrowedBinaryBuf, nextSize);
+        }
+        source.CopyTo(_borrowedBinaryBuf.AsSpan(offset, length));
+        _borrowedBinaryPos = needed;
+    }
+
+    private ReadOnlySpan<byte> GetBorrowedBytes(in Slot slot) =>
+        slot.BorrowedBytesLength == 0
+            ? ReadOnlySpan<byte>.Empty
+            : _borrowedBinaryBuf.AsSpan(slot.BorrowedBytesOffset, slot.BorrowedBytesLength);
+
+    /// <summary>
+    /// Materializes a borrowed <c>DATETIME2</c>/Binary scratch slot into an owned 0-based 1D <c>VT_ARRAY | VT_UI1</c>
+    /// <c>SAFEARRAY</c> only when escaping <see cref="Evaluate(IExpressionRow)"/>/<see cref="EvaluateCell(IExpressionRow, out EvalCell, out ExpressionFailure?)"/>
+    /// or crossing into an external subquery/domain/host boundary (Perf-8).
+    /// </summary>
+    private void EnsureMaterialized(ref Slot slot)
+    {
+        if (!slot.HasBorrowedBytes)
+        {
+            return;
+        }
+        ReadOnlySpan<byte> bytes = GetBorrowedBytes(slot);
+        nint array = SafeArrays.Create(VarType.UI1, (0, bytes.Length));
+        SafeArrayMaterializations++;
+        if (bytes.Length > 0)
+        {
+            bytes.CopyTo(new Span<byte>(SafeArrays.ElementPointer(array, 0), bytes.Length));
+        }
+        slot.Value = new NativeVariant { Vt = (ushort)(VarType.Array | VarType.UI1), Pointer = array };
+        slot.Owned = true;
+        slot.HasBorrowedBytes = false;
+        slot.BorrowedBytesOffset = 0;
+        slot.BorrowedBytesLength = 0;
+    }
+
     private static void Release(ref Slot slot)
     {
         if (slot.OwnedResource is { } ownedResource)
@@ -1292,6 +1505,10 @@ public sealed unsafe partial class BoundExpression
         slot.ExtendedDateTimeTag = false;
         slot.GuidTag = false;
         slot.ByteLiteralTag = false;
+        slot.StoredFieldTag = false;
+        slot.HasBorrowedBytes = false;
+        slot.BorrowedBytesOffset = 0;
+        slot.BorrowedBytesLength = 0;
     }
 
     private LikePattern GetOrCompileDynamicLikePattern(ReadOnlySpan<char> pattern, bool ansi92)
@@ -1310,10 +1527,15 @@ public sealed unsafe partial class BoundExpression
         return compiled;
     }
 
-    private static void StoreTempSlot(ref Slot src, ref Slot dst)
+    private void StoreTempSlot(ref Slot src, ref Slot dst)
     {
         Release(ref dst);
         dst = src;
+        if (src.HasBorrowedBytes)
+        {
+            // Borrowed bytes live in _borrowedBinaryBuf for the entire Run() call: zero copy and zero SAFEARRAY alloc.
+            return;
+        }
         if (src.Owned || src.OwnedResource is not null)
         {
             src.Owned = false;
@@ -1321,8 +1543,8 @@ public sealed unsafe partial class BoundExpression
         }
         else if (src.Value.Vt == (ushort)VarType.Bstr && src.Value.Pointer != 0)
         {
-            ReadOnlySpan<char> chars = Bstrs.Chars(src.Value.Pointer);
-            nint copy = Bstrs.FromUnits(chars.Length, src.Value.Pointer, static (dest, ptr) => Bstrs.Chars(ptr).CopyTo(dest));
+            ReadOnlySpan<byte> rawBytes = Bstrs.Bytes(src.Value.Pointer);
+            nint copy = Bstrs.FromBytes(rawBytes);
             dst.Value = new NativeVariant { Vt = (ushort)VarType.Bstr, Pointer = copy };
             dst.Owned = true;
         }
@@ -1333,6 +1555,7 @@ public sealed unsafe partial class BoundExpression
             {
                 (int lower, int count) = shape[0];
                 nint copy = SafeArrays.Create(VarType.UI1, (lower, count));
+                SafeArrayMaterializations++;
                 NativeVariant copyVar = new() { Vt = (ushort)(VarType.Array | VarType.UI1), Pointer = copy };
                 try
                 {

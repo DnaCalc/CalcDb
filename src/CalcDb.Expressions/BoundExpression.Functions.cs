@@ -5,9 +5,11 @@ using CalcDb.Foundation;
 using CalcDb.Values;
 using CalcDb.Values.Scalar;
 
+using Instruction = CalcDb.Expressions.ExpressionProgram.Instruction;
+
 namespace CalcDb.Expressions;
 
-public sealed unsafe partial class BoundExpression
+public sealed unsafe partial class ExpressionEvaluator
 {
     /// <summary>
     /// Evaluate an expression-layer function call (<see cref="Op.CallFunction"/>). Returns false when it sets
@@ -177,14 +179,14 @@ public sealed unsafe partial class BoundExpression
                 return true;
             case ExprFunction.Date:
                 {
-                    DateTime now = s_localClock.Value?.Invoke() ?? PortableClock.LocalNow;
+                    DateTime now = ExpressionProgram.LocalClock.Value?.Invoke() ?? PortableClock.LocalNow;
                     result = ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.Date, Double = now.Date.ToOADate() });
                     return true;
                 }
             case ExprFunction.Now:
                 {
                     // evidence/r-wire/expr-clock-random calls 5/10: ACE Now() drops sub-second ticks (whole-second VT_DATE).
-                    DateTime now = s_localClock.Value?.Invoke() ?? PortableClock.LocalNow;
+                    DateTime now = ExpressionProgram.LocalClock.Value?.Invoke() ?? PortableClock.LocalNow;
                     var wholeSecond = new DateTime(now.Year, now.Month, now.Day, now.Hour, now.Minute, now.Second);
                     result = ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.Date, Double = wholeSecond.ToOADate() });
                     return true;
@@ -192,7 +194,7 @@ public sealed unsafe partial class BoundExpression
             case ExprFunction.Time:
                 {
                     // evidence/r-wire/expr-clock-random calls 5/10: ACE Time() drops sub-second ticks (whole-second VT_DATE).
-                    DateTime now = s_localClock.Value?.Invoke() ?? PortableClock.LocalNow;
+                    DateTime now = ExpressionProgram.LocalClock.Value?.Invoke() ?? PortableClock.LocalNow;
                     var wholeTime = new TimeSpan(now.Hour, now.Minute, now.Second);
                     result = ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.Date, Double = wholeTime.TotalDays });
                     return true;
@@ -202,7 +204,7 @@ public sealed unsafe partial class BoundExpression
                     // r-expr-1b/info-result-vartype-text-date #184 (VarType=4, TypeName="Single"), r-wire/expr-clock-random
                     // #5/#10 (Single-quantized VT_R8 in SELECT), r-q72-q4 #87/#92 (VT_R4 DefaultValue on Single):
                     // seconds since local midnight as Single (VT_R4).
-                    DateTime now = s_localClock.Value?.Invoke() ?? PortableClock.LocalNow;
+                    DateTime now = ExpressionProgram.LocalClock.Value?.Invoke() ?? PortableClock.LocalNow;
                     float seconds = (float)now.TimeOfDay.TotalSeconds;
                     result = ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.R4, Int64 = BitConverter.SingleToUInt32Bits(seconds) });
                     return true;
@@ -1285,6 +1287,10 @@ public sealed unsafe partial class BoundExpression
                 // evidence/r-q111-ready-gate/allocator-lval-replace-and-txn-rollback-pages-accdb-mdb (f242ae3412.a1 calls 11-12, 38-39, 66-67, 122-123 ACCDB & 204-205 MDB):
                 // LenB(B) on a stored LONGBINARY 0-based 1D VT_ARRAY|VT_UI1 returns its byte count as VT_I4;
                 // byte literals (0x...), parameters, DATETIME2 (ExtendedDateTimeTag), and non-zero lower bounds stay refused.
+                if (_stack[first].HasBorrowedBytes)
+                {
+                    return ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.I4, Int64 = (uint)_stack[first].BorrowedBytesLength });
+                }
                 if (v.Pointer == 0
                     || !SafeArrays.TryGetShape(v.Pointer, out (int Lower, int Count)[] shape, out _, out _)
                     || shape.Length != 1

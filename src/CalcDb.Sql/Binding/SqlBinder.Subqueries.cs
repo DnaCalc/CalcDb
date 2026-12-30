@@ -89,6 +89,7 @@ public sealed partial class BoundSelect
             {
                 return null;
             }
+#pragma warning disable CS0618 // TEMPORARY_W14B_SHIM: migrated to ExpressionProgram in Wave R5
             BoundExpression? expr = BoundExpression.Bind(
                 new SyntaxNode { Kind = SyntaxKind.Name, Text = name, Offset = node.Offset },
                 outerScope,
@@ -97,6 +98,7 @@ public sealed partial class BoundSelect
                 out ExpressionFailure? err,
                 allowBareBinary: true,
                 allowBareGuid: true);
+#pragma warning restore CS0618
             if (expr is null || err is not null)
             {
                 expr?.Dispose();
@@ -550,6 +552,7 @@ public sealed partial class BoundSelect
         decorrelatedPlan.SourceList.Add(innerSlot);
         try
         {
+#pragma warning disable CS0618 // TEMPORARY_W14B_SHIM: migrated to ExpressionProgram in Wave R5
             BoundExpression? keyExpr = BoundExpression.Bind(
                 innerSide,
                 innerScope,
@@ -558,6 +561,7 @@ public sealed partial class BoundSelect
                 out ExpressionFailure? keyErr,
                 allowBareBinary: false,
                 allowBareGuid: false);
+#pragma warning restore CS0618
             if (keyExpr is null || keyErr is not null)
             {
                 keyExpr?.Dispose();
@@ -598,6 +602,7 @@ public sealed partial class BoundSelect
                 ExpressionFailure? whereErr;
                 try
                 {
+#pragma warning disable CS0618 // TEMPORARY_W14B_SHIM: migrated to ExpressionProgram in Wave R5
                     localWhereExpr = BoundExpression.Bind(
                         localWhereRoot,
                         innerScope,
@@ -606,6 +611,7 @@ public sealed partial class BoundSelect
                         out whereErr,
                         allowBareBinary: false,
                         allowBareGuid: false);
+#pragma warning restore CS0618
                 }
                 finally
                 {
@@ -638,6 +644,7 @@ public sealed partial class BoundSelect
                 ExpressionFailure? orderErr;
                 try
                 {
+#pragma warning disable CS0618 // TEMPORARY_W14B_SHIM: migrated to ExpressionProgram in Wave R5
                     orderExpr = BoundExpression.Bind(
                         orderRoot,
                         innerScope,
@@ -646,6 +653,7 @@ public sealed partial class BoundSelect
                         out orderErr,
                         allowBareBinary: allowOrderBinary,
                         allowBareGuid: allowOrderGuid);
+#pragma warning restore CS0618
                 }
                 finally
                 {

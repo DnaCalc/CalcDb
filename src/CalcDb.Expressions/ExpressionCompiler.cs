@@ -6,21 +6,21 @@ using CalcDb.Values.Scalar;
 
 namespace CalcDb.Expressions;
 
-public sealed unsafe partial class BoundExpression
+public sealed unsafe partial class ExpressionProgram
 {
     /// <summary>
     /// Bind a parsed expression to a schema (II-10 §2). Names resolve to fields case-insensitively; a name that is not
     /// one is 3070; functions resolve through <see cref="FunctionInventory"/>; a literal Null right of &lt;&gt; reads
     /// as Is Not Null (qualified.md "W-06 binder"). Failures are ACE's errors or named not-modelled cases.
     /// </summary>
-    public static BoundExpression? Bind(ExpressionSyntax syntax, ExpressionSchema schema, ExpressionContext context, out ExpressionFailure? failure) =>
+    public static ExpressionProgram? Bind(ExpressionSyntax syntax, ExpressionSchema schema, ExpressionContext context, out ExpressionFailure? failure) =>
         Bind(syntax, schema, context, hostContext: null, out failure, out _);
 
     /// <summary>
     /// Bind a parsed expression to a schema with an explicit opt-in <see cref="ExpressionHostContext"/> (II-10 §§22–23, F-92).
     /// When <paramref name="hostContext"/> is null, behavior is identical to standalone binding.
     /// </summary>
-    public static BoundExpression? Bind(
+    public static ExpressionProgram? Bind(
         ExpressionSyntax syntax,
         ExpressionSchema schema,
         ExpressionContext context,
@@ -32,7 +32,7 @@ public sealed unsafe partial class BoundExpression
     /// Bind a parsed expression with an explicit opt-in <see cref="ExpressionHostContext"/>, exposing the distinct
     /// internal <see cref="SandboxAdmissionCause"/> alongside any public <paramref name="failure"/>.
     /// </summary>
-    public static BoundExpression? Bind(
+    public static ExpressionProgram? Bind(
         ExpressionSyntax syntax,
         ExpressionSchema schema,
         ExpressionContext context,
@@ -62,14 +62,15 @@ public sealed unsafe partial class BoundExpression
         }
         failure = null;
         admissionCause = hostContext is not null ? SandboxAdmissionCause.Allowed : SandboxAdmissionCause.None;
-        return new BoundExpression(b, context, type, syntax.TakeTexts(), hostContext);
+        return new ExpressionProgram(b, context, type, hostContext);
     }
 
     /// <summary>
-    /// Bind one node of a parsed expression (a SQL clause, an aggregate's argument; W-06/parser-binder-scan). The program
-    /// borrows the literal texts, so the syntax must outlive it.
+    /// Bind one node of a parsed expression (a SQL clause, an aggregate's argument; W-06/parser-binder-scan).
+    /// Literal texts are copied into immutable managed <see cref="ConstantEntry"/> payloads, so the resulting
+    /// <see cref="ExpressionProgram"/> owns zero unmanaged handles and does not depend on the syntax outliving it.
     /// </summary>
-    public static BoundExpression? Bind(SyntaxNode root, ExpressionSchema schema, ExpressionContext context, out ExpressionFailure? failure) =>
+    public static ExpressionProgram? Bind(SyntaxNode root, ExpressionSchema schema, ExpressionContext context, out ExpressionFailure? failure) =>
         Bind(root, schema, context, allowBareBinary: false, out failure);
 
     /// <summary>
@@ -79,11 +80,11 @@ public sealed unsafe partial class BoundExpression
     /// type 15) column (evidence/r-q54-excl-ddl-ix-cmd/field-meta-and-lockwait-accdb, field-meta-and-lockwait-mdb
     /// calls 135-152) for SELECT projection. Any expression over such a column stays refused as NotModelled.FieldType.
     /// </summary>
-    public static BoundExpression? Bind(SyntaxNode root, ExpressionSchema schema, ExpressionContext context, bool allowBareBinary, out ExpressionFailure? failure, bool allowBareGuid = false, bool allowBareComplex = false) =>
+    public static ExpressionProgram? Bind(SyntaxNode root, ExpressionSchema schema, ExpressionContext context, bool allowBareBinary, out ExpressionFailure? failure, bool allowBareGuid = false, bool allowBareComplex = false) =>
         Bind(root, schema, context, hostContext: null, out failure, allowBareBinary, allowBareGuid, allowBareComplex);
 
     /// <summary>Bind one node of a parsed expression with an optional <see cref="ExpressionHostContext"/>.</summary>
-    public static BoundExpression? Bind(
+    public static ExpressionProgram? Bind(
         SyntaxNode root,
         ExpressionSchema schema,
         ExpressionContext context,
@@ -107,18 +108,18 @@ public sealed unsafe partial class BoundExpression
             return null;
         }
         failure = null;
-        return new BoundExpression(b, context, type, [], hostContext);
+        return new ExpressionProgram(b, context, type, hostContext);
     }
 
     /// <summary>Parse and bind <paramref name="source"/>.</summary>
-    public static BoundExpression? Compile(ReadOnlySpan<char> source, ExpressionSchema schema, ExpressionContext context, out ExpressionFailure? failure)
+    public static ExpressionProgram? Compile(ReadOnlySpan<char> source, ExpressionSchema schema, ExpressionContext context, out ExpressionFailure? failure)
     {
         using ExpressionSyntax syntax = ExpressionSyntax.Parse(source);
         return Bind(syntax, schema, context, out failure);
     }
 
     /// <summary>Parse and bind <paramref name="source"/> with an optional <see cref="ExpressionHostContext"/>.</summary>
-    public static BoundExpression? Compile(
+    public static ExpressionProgram? Compile(
         ReadOnlySpan<char> source,
         ExpressionSchema schema,
         ExpressionContext context,
@@ -127,7 +128,7 @@ public sealed unsafe partial class BoundExpression
         Compile(source, schema, context, hostContext, out failure, out _);
 
     /// <summary>Parse and bind <paramref name="source"/> with an optional <see cref="ExpressionHostContext"/>, returning distinct admission cause.</summary>
-    public static BoundExpression? Compile(
+    public static ExpressionProgram? Compile(
         ReadOnlySpan<char> source,
         ExpressionSchema schema,
         ExpressionContext context,
@@ -140,7 +141,7 @@ public sealed unsafe partial class BoundExpression
     }
 
     /// <summary>Parse and bind <paramref name="source"/> as a calculated-column expression (r-q59, calc-dependency-accdb).</summary>
-    internal static BoundExpression? CompileCalculated(ReadOnlySpan<char> source, ExpressionSchema schema, ExpressionContext context, out ExpressionFailure? failure)
+    internal static ExpressionProgram? CompileCalculated(ReadOnlySpan<char> source, ExpressionSchema schema, ExpressionContext context, out ExpressionFailure? failure)
     {
         using ExpressionSyntax syntax = ExpressionSyntax.ParseCalculated(source);
         failure = syntax.Failure;
@@ -162,7 +163,7 @@ public sealed unsafe partial class BoundExpression
             return null;
         }
         failure = null;
-        return new BoundExpression(b, context, type, syntax.TakeTexts());
+        return new ExpressionProgram(b, context, type);
     }
 
     private sealed class BindError(ExpressionFailure failure) : Exception(failure.Message)
@@ -177,9 +178,9 @@ public sealed unsafe partial class BoundExpression
     {
         public List<Instruction> Program { get; } = [];
 
-        public List<NativeVariant> Constants { get; } = [];
+        public List<ConstantEntry> Constants { get; } = [];
 
-        public List<byte[]> ByteConstants { get; } = [];
+        public List<ReadOnlyMemory<byte>> ByteConstants { get; } = [];
 
         public List<LikePattern?> Patterns { get; } = [];
 
@@ -195,8 +196,6 @@ public sealed unsafe partial class BoundExpression
 
         public SandboxAdmissionCause AdmissionCause { get; private set; } = SandboxAdmissionCause.None;
 
-        public List<nint> OwnedTexts { get; } = [];
-
         public void DisposePending()
         {
             foreach (BoundFunction bf in HostFunctions)
@@ -204,11 +203,6 @@ public sealed unsafe partial class BoundExpression
                 bf.Dispose();
             }
             HostFunctions.Clear();
-            foreach (nint bstr in OwnedTexts)
-            {
-                Bstrs.Free(bstr);
-            }
-            OwnedTexts.Clear();
         }
 
         public bool UsesSlots { get; private set; }
@@ -389,7 +383,17 @@ public sealed unsafe partial class BoundExpression
                 {
                     throw Open("NotModelled.FieldType", $"derived or slot field {node.Text} of {(slot.IsGuid ? "GUID" : "binary")} type in an expression");
                 }
-                Program.Add(new Instruction(Op.LoadSlot, slot.Slot, 0, Flag: slot.IsExtendedDateTime, GuidFlag: slot.IsGuid));
+                Op loadOp = slot.Arena switch
+                {
+                    SlotArenaKind.TupleColumn => Op.LoadTupleColumn,
+                    SlotArenaKind.Param => Op.LoadParam,
+                    SlotArenaKind.Outer => Op.LoadOuter,
+                    SlotArenaKind.Complex => Op.LoadComplex,
+                    SlotArenaKind.GroupSlot => Op.LoadGroupSlot,
+                    _ => Op.LoadLegacySlot,
+                };
+                int arenaIndex = slot.ArenaIndex >= 0 ? slot.ArenaIndex : slot.Slot;
+                Program.Add(new Instruction(loadOp, slot.Slot, arenaIndex, Flag: slot.IsExtendedDateTime, GuidFlag: slot.IsGuid));
                 UsesSlots = true;
                 MaxDepth = Math.Max(MaxDepth, at + 1);
                 return new Bound(slot.Type, new OperandContract(slot.Origin, slot.Declared), 1);
@@ -455,11 +459,13 @@ public sealed unsafe partial class BoundExpression
             if (node.Literal == LiteralKind.Bytes && node.Bytes is { } rawBytes)
             {
                 Program.Add(new Instruction(Op.LoadBytes, ByteConstants.Count, 0));
-                ByteConstants.Add(rawBytes);
+                ByteConstants.Add(rawBytes.Length == 0 ? ReadOnlyMemory<byte>.Empty : rawBytes.ToArray());
                 return new Bound(StaticType.Value, OperandContract.Literal, 1);
             }
-            Program.Add(new Instruction(Op.LoadConstant, Constants.Count, 0, Flag: node.Literal == LiteralKind.Guid));
-            Constants.Add(node.Value);
+            bool isGuid = node.Literal == LiteralKind.Guid;
+            ColumnSemanticFlags flags = isGuid ? ColumnSemanticFlags.Guid : ColumnSemanticFlags.None;
+            Program.Add(new Instruction(Op.LoadConstant, Constants.Count, 0, Flag: isGuid));
+            Constants.Add(ConstantEntry.FromVariant(node.Value, flags));
             return node.Literal switch
             {
                 LiteralKind.Boolean => new Bound(StaticType.Boolean, OperandContract.BooleanLiteral, 1),
@@ -515,7 +521,7 @@ public sealed unsafe partial class BoundExpression
                     }
                 }
                 Program.Add(new Instruction(Op.LoadConstant, Constants.Count, 0, Flag: node.Literal == LiteralKind.Guid));
-                Constants.Add(ScalarLiterals.Null);
+                Constants.Add(ConstantEntry.Null);
                 return new Bound(StaticType.Unknown, OperandContract.Parameter(VarType.Empty), 1);
             }
             ColumnDescriptor column = binding.Column;
@@ -628,7 +634,7 @@ public sealed unsafe partial class BoundExpression
                 // Folded at bind time via ScalarLiterals.TryNegateInt32Min so Syntax keeps Unary(Negate, Literal(2147483648))
                 // and SqlBinder.StaticNegate uses the same rule.
                 Program.Add(new Instruction(Op.LoadConstant, Constants.Count, 0, Flag: node.Literal == LiteralKind.Guid));
-                Constants.Add(minInt32);
+                Constants.Add(ConstantEntry.FromScalar(minInt32));
                 return new Bound(StaticType.Value, OperandContract.Literal, 1);
             }
             Bound operand = Bind(node.Left!, at);
@@ -776,22 +782,26 @@ public sealed unsafe partial class BoundExpression
                                 return new Bound(StaticType.Boolean, BooleanExpression, Math.Max(leftEq.Depth, rightEq.Depth + 1));
                             }
                             string canonical = "{guid " + bracedGuid.ToString("B").ToUpperInvariant() + "}";
-                            nint bstr = Bstrs.FromUnits(canonical.Length, canonical, static (span, s) => s.AsSpan().CopyTo(span));
-                            OwnedTexts.Add(bstr);
-                            var guidLiteral = new SyntaxNode
+                            Bound leftNe;
+                            Bound rightNe;
+                            if (leftGuid)
                             {
-                                Kind = SyntaxKind.Literal,
-                                Literal = LiteralKind.Guid,
-                                Value = new NativeVariant { Vt = (ushort)VarType.Bstr, Pointer = bstr },
-                                Text = canonical,
-                                Offset = other.Offset,
-                            };
-                            Bound leftNe = Bind(leftGuid ? guidNode : guidLiteral, at, allowGuid: true);
-                            Bound rightNe = Bind(leftGuid ? guidLiteral : guidNode, at + 1, allowGuid: true);
+                                leftNe = Bind(guidNode, at, allowGuid: true);
+                                Program.Add(new Instruction(Op.LoadConstant, Constants.Count, 0, Flag: true));
+                                Constants.Add(ConstantEntry.FromText(canonical, ColumnSemanticFlags.Guid));
+                                rightNe = new Bound(StaticType.Value, OperandContract.Literal, 1);
+                            }
+                            else
+                            {
+                                Program.Add(new Instruction(Op.LoadConstant, Constants.Count, 0, Flag: true));
+                                Constants.Add(ConstantEntry.FromText(canonical, ColumnSemanticFlags.Guid));
+                                leftNe = new Bound(StaticType.Value, OperandContract.Literal, 1);
+                                rightNe = Bind(guidNode, at + 1, allowGuid: true);
+                            }
                             Program.Add(new Instruction(Op.Binary, 0, Descriptor(ScalarOperation.NotEqual, node.Offset, 2, leftNe.Contract, rightNe.Contract)));
                             return new Bound(StaticType.Boolean, BooleanExpression, Math.Max(leftNe.Depth, rightNe.Depth + 1));
                         }
-                        if (IsRecordedNonMatchingGuidWhereText(guidText))
+                        if (ExpressionEvaluator.IsRecordedNonMatchingGuidWhereText(guidText))
                         {
                             // evidence/r-q73-lab-ready-gate/guid-literal-coercion-and-dt2-put-accdb (r-q73-q5b.a1 call 46) &
                             // evidence/r-q77-lab-ready-gate/sql-replace-default-dt2-forms-and-guid-where (c92cc58be8.a1 calls 112..127, 136..151):
@@ -1620,7 +1630,7 @@ public sealed unsafe partial class BoundExpression
                     // evidence/r-q95-ready-gate/calcvba-shared-values-format-coercion-and-errors-accdb (bf094a5daa.a1 calls 122..152):
                     // 2-argument IIf(False, x) and IIf(Null, x) return VT_NULL in SQL Query, Find criteria, DefaultValue, and ValidationRule.
                     Program.Add(new Instruction(Op.LoadConstant, Constants.Count, 0));
-                    Constants.Add(ScalarLiterals.Null);
+                    Constants.Add(ConstantEntry.Null);
                     falseDepth = 1;
                 }
                 else
@@ -2059,7 +2069,7 @@ public sealed unsafe partial class BoundExpression
         private Bound FalseBooleanLiteral()
         {
             Program.Add(new Instruction(Op.LoadConstant, Constants.Count, 0));
-            Constants.Add(ScalarLiterals.Boolean(false));
+            Constants.Add(ConstantEntry.FromScalar(ScalarLiterals.Boolean(false)));
             return new Bound(StaticType.Boolean, OperandContract.BooleanLiteral, 1);
         }
     }

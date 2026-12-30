@@ -277,12 +277,14 @@ public sealed partial class BoundSelect
         {
             if (columnOpen[i] is { } openName)
             {
+#pragma warning disable CS0618 // TEMPORARY_W14B_SHIM: migrated to ExpressionProgram in Wave R5
                 BoundExpression fallback = BoundExpression.Bind(
                     new SyntaxNode { Kind = SyntaxKind.Literal, Literal = LiteralKind.Null, Value = ScalarLiterals.Null },
                     output,
                     Context,
                     HostContext,
                     out _)!;
+#pragma warning restore CS0618
                 ColumnList.Add(new ResultColumn(Arms[0].ColumnList[i].Name, fallback)
                 {
                     TypeRule = ColumnTypeRule.NotModelled,
@@ -299,7 +301,9 @@ public sealed partial class BoundSelect
             bool isGuid = conversion.DaoType == 15;
             bool allowBinarySlot = conversion.Target == (VarType.Array | VarType.UI1) && !isExtDt;
             var slotSchema = new FixedDerivedSlot(new SlotBinding(i, conversion.Target, conversion.DaoType == 1 ? StaticType.Boolean : StaticType.Value, OperandOrigin.Derived, IsExtendedDateTime: isExtDt, IsGuid: isGuid, AllowBareBinary: allowBinarySlot, AllowBareGuid: isGuid));
+#pragma warning disable CS0618 // TEMPORARY_W14B_SHIM: migrated to ExpressionProgram in Wave R5
             BoundExpression program = BoundExpression.Bind(new SyntaxNode { Kind = SyntaxKind.Name, Text = Arms[0].ColumnList[i].Name }, slotSchema, Context, HostContext, out ExpressionFailure? f, allowBareBinary: allowBinarySlot, allowBareGuid: isGuid)!;
+#pragma warning restore CS0618
             if (f is not null)
             {
                 return SqlFailure.Of(f, SqlPhase.Bind, Source, 0, Source.Length);
@@ -359,6 +363,7 @@ public sealed partial class BoundSelect
                             IsGuid: posGuid,
                             AllowBareBinary: conv.DaoType is 9 or 11,
                             AllowBareGuid: posGuid));
+#pragma warning disable CS0618 // TEMPORARY_W14B_SHIM: migrated to ExpressionProgram in Wave R5
                         BoundExpression? posKey = BoundExpression.Bind(
                             new SyntaxNode { Kind = SyntaxKind.Name, Text = Arms[0].ColumnList[pos - 1].Name },
                             posSchema,
@@ -367,6 +372,7 @@ public sealed partial class BoundSelect
                             out ExpressionFailure? pf,
                             allowBareBinary: conv.DaoType == 9,
                             allowBareGuid: posGuid);
+#pragma warning restore CS0618
                         if (pf is not null)
                         {
                             return SqlFailure.Of(pf, SqlPhase.Bind, Source, o.Expression.Start, o.Expression.End);
@@ -391,6 +397,7 @@ public sealed partial class BoundSelect
                 ? conversions[namedSlot.Slot]
                 : null;
             bool namedGuid = namedConv?.DaoType == 15;
+#pragma warning disable CS0618 // TEMPORARY_W14B_SHIM: migrated to ExpressionProgram in Wave R5
             BoundExpression? key = BoundExpression.Bind(
                 o.Expression.Syntax.Root!,
                 output,
@@ -399,6 +406,7 @@ public sealed partial class BoundSelect
                 out ExpressionFailure? f,
                 allowBareBinary: namedConv?.DaoType == 9,
                 allowBareGuid: namedGuid);
+#pragma warning restore CS0618
             if (f is not null)
             {
                 return SqlFailure.Of(f, SqlPhase.Bind, Source, o.Expression.Start, o.Expression.End);
@@ -894,7 +902,9 @@ public sealed partial class BoundSelect
         private SqlFailure? Program(SyntaxNode node, Fragment fragment, ExpressionSchema scope, out BoundExpression? program, bool allowBareBinary = false, bool allowBareGuid = false, bool allowBareComplex = false)
         {
             _mvfJoinBindRefusal = null;
+#pragma warning disable CS0618 // TEMPORARY_W14B_SHIM: migrated to ExpressionProgram in Wave R5
             program = BoundExpression.Bind(node, scope, _context, _hostContext, out ExpressionFailure? failure, allowBareBinary, allowBareGuid, allowBareComplex);
+#pragma warning restore CS0618
             if (_mvfJoinBindRefusal is { } mvfRefusal)
             {
                 _mvfJoinBindRefusal = null;
@@ -1454,6 +1464,7 @@ public sealed partial class BoundSelect
             if (existingIdx < 0)
             {
                 var readerSchema = new FixedField(new ColumnBinding(0, valCol));
+#pragma warning disable CS0618 // TEMPORARY_W14B_SHIM: migrated to ExpressionProgram in Wave R5
                 BoundExpression? valReader = BoundExpression.Bind(
                     new SyntaxNode { Kind = SyntaxKind.Name, Text = valCol.Name },
                     readerSchema,
@@ -1462,6 +1473,7 @@ public sealed partial class BoundSelect
                     out ExpressionFailure? bindFail,
                     allowBareBinary: true,
                     allowBareGuid: true);
+#pragma warning restore CS0618
                 if (valReader is null || bindFail is not null)
                 {
                     valReader?.Dispose();
@@ -1569,7 +1581,9 @@ public sealed partial class BoundSelect
                         bool isBool = innerCol.FieldType == 1 || innerCol.Program.Type == StaticType.Boolean;
                         var slotBinding = new SlotBinding(EncodeDerivedSlot(s.Index, i), isBool ? VarType.Bool : DeclaredVarTypeOfFieldType(innerCol.FieldType), isBool ? StaticType.Boolean : StaticType.Value, OperandOrigin.Derived, innerCol.FieldType == 26, IsGuid: innerCol.FieldType == 15, AllowBareBinary: innerCol.FieldType is 9 or 11);
                         var schema = new FixedDerivedSlot(slotBinding);
+#pragma warning disable CS0618 // TEMPORARY_W14B_SHIM: migrated to ExpressionProgram in Wave R5
                         BoundExpression program = BoundExpression.Bind(new SyntaxNode { Kind = SyntaxKind.Name, Text = innerCol.Name }, schema, _context, _hostContext, out ExpressionFailure? failure, allowBareBinary: true, allowBareGuid: true)!;
+#pragma warning restore CS0618
                         if (failure is not null)
                         {
                             return SqlFailure.Of(failure, SqlPhase.Bind, syntax.Source, item.Offset, item.Offset + 1);
@@ -1605,7 +1619,9 @@ public sealed partial class BoundSelect
                         continue;
                     }
                     var schema = new FixedField(new ColumnBinding(s.Index, c));
+#pragma warning disable CS0618 // TEMPORARY_W14B_SHIM: migrated to ExpressionProgram in Wave R5
                     BoundExpression program = BoundExpression.Bind(new SyntaxNode { Kind = SyntaxKind.Name, Text = c.Name }, schema, _context, _hostContext, out ExpressionFailure? failure, allowBareBinary: true, allowBareGuid: true, allowBareComplex: true)!;
+#pragma warning restore CS0618
                     if (failure is not null)
                     {
                         return SqlFailure.Of(failure, SqlPhase.Bind, syntax.Source, item.Offset, item.Offset + 1);
@@ -1680,7 +1696,9 @@ public sealed partial class BoundSelect
             if (exprRoot is not null)
             {
                 scope.InWhere = false;
+#pragma warning disable CS0618 // TEMPORARY_W14B_SHIM: migrated to ExpressionProgram in Wave R5
                 exprProgram = BoundExpression.Bind(exprRoot, scope, effectiveContext, effectiveHostContext, out ExpressionFailure? exprErr, allowBareBinary: true, allowBareGuid: true);
+#pragma warning restore CS0618
                 if (exprErr is not null)
                 {
                     failure = SqlFailure.Of(exprErr, SqlPhase.Bind, exprText, 0, exprText.Length) with { FromDomainFunction = true };
@@ -1694,7 +1712,9 @@ public sealed partial class BoundSelect
             if (criteriaRoot is not null)
             {
                 scope.InWhere = true;
+#pragma warning disable CS0618 // TEMPORARY_W14B_SHIM: migrated to ExpressionProgram in Wave R5
                 criteriaProgram = BoundExpression.Bind(criteriaRoot, scope, effectiveContext, effectiveHostContext, out ExpressionFailure? critErr, allowBareBinary: false);
+#pragma warning restore CS0618
                 if (critErr is not null)
                 {
                     failure = SqlFailure.Of(critErr, SqlPhase.Bind, criteriaText, 0, criteriaText.Length) with { FromDomainFunction = true };

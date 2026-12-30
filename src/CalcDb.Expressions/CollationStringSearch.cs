@@ -2,9 +2,11 @@ using CalcDb.Foundation;
 using CalcDb.Values;
 using CalcDb.Values.Scalar;
 
+using Instruction = CalcDb.Expressions.ExpressionProgram.Instruction;
+
 namespace CalcDb.Expressions;
 
-public sealed unsafe partial class BoundExpression
+public sealed unsafe partial class ExpressionEvaluator
 {
     /// <summary>
     /// InStr([start,] string1, string2[, compare]) (r-expr-1b/str-instr-compare-modes, r-expr-1/a-optional-arguments,

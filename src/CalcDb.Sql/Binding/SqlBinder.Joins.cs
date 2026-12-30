@@ -1215,6 +1215,7 @@ public sealed partial class BoundSelect
                             return Open("NotModelled.OuterJoinPreservedSideOnPredicate", "an outer join ON predicate restricted to the preserved side outside the recorded ordered two-table base LEFT JOIN shape (ACE's answer not recorded)");
                         }
                         SyntaxNode preservedRoot = Conjoin(preservedOnlyNodes);
+#pragma warning disable CS0618 // TEMPORARY_W14B_SHIM: migrated to ExpressionProgram in Wave R5
                         BoundExpression? preservedProgram = BoundExpression.Bind(preservedRoot, _scope, bound.Context, bound.HostContext, out ExpressionFailure? pf);
                         if (preservedProgram is null)
                         {
@@ -1222,6 +1223,7 @@ public sealed partial class BoundSelect
                         }
                         SyntaxNode crossSideRoot = Conjoin(crossSideNodes);
                         BoundExpression? crossSideProgram = BoundExpression.Bind(crossSideRoot, _scope, bound.Context, bound.HostContext, out ExpressionFailure? cf);
+#pragma warning restore CS0618
                         if (crossSideProgram is null)
                         {
                             preservedProgram.Dispose();
