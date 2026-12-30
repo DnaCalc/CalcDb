@@ -42,6 +42,7 @@ public class PageCacheContentionBenchmarks
     [GlobalCleanup]
     public void GlobalCleanup()
     {
+        _cache?.Close();
         _cache = null;
         _file?.Dispose();
         _file = null;
@@ -56,6 +57,10 @@ public class PageCacheContentionBenchmarks
         {
             ulong pg = (ulong)(i & (WorkingSetPages - 1));
             using PinLeaseResult res = cache.PinLease(pg);
+            if (!res.Succeeded)
+            {
+                throw new InvalidOperationException($"PinLease failed on page {pg}: {res.Failure}");
+            }
             sum += res.Bytes[0];
         }
         return sum;
@@ -76,6 +81,10 @@ public class PageCacheContentionBenchmarks
             {
                 ulong pg = (ulong)((i + offset) & (WorkingSetPages - 1));
                 using PinLeaseResult res = cache.PinLease(pg);
+                if (!res.Succeeded)
+                {
+                    throw new InvalidOperationException($"PinLease failed on page {pg}: {res.Failure}");
+                }
                 local += res.Bytes[0];
             }
             Interlocked.Add(ref total, local);
@@ -95,13 +104,21 @@ public class PageCacheContentionBenchmarks
             using ReadView view = cache.RegisterView().View!;
             using PrivateOverlay overlay = cache.CreateOverlay(WriterLocker);
             ulong targetPage = (ulong)(c & (WorkingSetPages - 1));
-            _ = overlay.Edit(targetPage, new BytePatch(0, [(byte)((c + 1) & 0xFF)]));
+            EditResult editRes = overlay.Edit(targetPage, new BytePatch(0, [(byte)((c + 1) & 0xFF)]));
+            if (!editRes.Succeeded)
+            {
+                throw new InvalidOperationException($"Overlay Edit failed at cycle {c}: {editRes.Failure}");
+            }
             PublicationOutcome pub = cache.Publish(overlay, file);
             if (!pub.Succeeded)
             {
                 throw new InvalidOperationException($"Publish failed at cycle {c}: {pub.Failure}");
             }
             using PinLeaseResult oldRes = view.PinLease(targetPage);
+            if (!oldRes.Succeeded)
+            {
+                throw new InvalidOperationException($"ReadView PinLease failed on page {targetPage}: {oldRes.Failure}");
+            }
             sum += oldRes.Bytes[0];
         }
         return sum;

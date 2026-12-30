@@ -82,14 +82,12 @@ internal static unsafe class SyntheticFixtures
             Directory.CreateDirectory(dir);
             if (!TryReadVerified(finalPath, manifestPath, recipe, out existing))
             {
-                if (File.Exists(finalPath))
-                {
-                    File.Delete(finalPath);
-                }
                 File.Move(stagingDb, finalPath, overwrite: true);
                 var manifest = new FixtureManifest(recipe, sha256, length, DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture));
                 string manifestJson = JsonSerializer.Serialize(manifest, IndentedJson);
-                File.WriteAllText(manifestPath, manifestJson);
+                string stagingManifest = Path.Combine(stagingDir, "manifest.json");
+                File.WriteAllText(stagingManifest, manifestJson);
+                File.Move(stagingManifest, manifestPath, overwrite: true);
                 Console.WriteLine($"[perf-fixture] sealed '{recipe}' ({length:N0} bytes, sha256={sha256[..12]}...).");
                 return new ResolvedFixture(finalPath, sha256, length);
             }

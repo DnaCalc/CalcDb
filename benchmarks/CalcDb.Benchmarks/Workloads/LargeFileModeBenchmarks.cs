@@ -66,6 +66,7 @@ public class LargeFileModeBenchmarks
     [GlobalCleanup]
     public void GlobalCleanup()
     {
+        _readCache?.Close();
         _readCache = null;
         _sparseReadFile?.Dispose();
         _sparseReadFile = null;
@@ -94,19 +95,26 @@ public class LargeFileModeBenchmarks
 
         var source = new FilePageSource(sparse, (uint)D.PageSize, LargeFileMode.LargeFileMaxPageNumber, LargeFileMode.LargeFileMaxExtentBytes);
         var cache = new PageCache(source, sparse.Incarnation, D.PageSize, 256);
-        var alloc = new PageAllocator(cache, D, extentPages: 524_287UL);
-        var edits = new List<PageEdit>();
-        long sum = 0;
-        for (int i = 0; i < PageBatch; i++)
+        try
         {
-            edits.Clear();
-            if (!alloc.TryAllocate(seen: null, edits, out uint page, out string? fail))
+            var alloc = new PageAllocator(cache, D, extentPages: 524_287UL);
+            var edits = new List<PageEdit>();
+            long sum = 0;
+            for (int i = 0; i < PageBatch; i++)
             {
-                throw new InvalidOperationException($"LargeFileMode allocation failed at step {i}: {fail}");
+                edits.Clear();
+                if (!alloc.TryAllocate(seen: null, edits, out uint page, out string? fail))
+                {
+                    throw new InvalidOperationException($"LargeFileMode allocation failed at step {i}: {fail}");
+                }
+                sum += page;
             }
-            sum += page;
+            return sum;
         }
-        return sum;
+        finally
+        {
+            cache.Close();
+        }
     }
 
     [Benchmark]

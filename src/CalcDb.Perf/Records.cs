@@ -9,8 +9,8 @@ namespace CalcDb.Perf;
 /// oracle. The timing sink is a body check only (II-15 §26, T-EVID-35).</param>
 /// <param name="Surface"><c>native-vtable/x64</c> (the declared dual interface, as early-bound VBA calls it) or
 /// <c>native-idispatch/x64</c> (IDispatch::Invoke with DISPIDs resolved once at setup).</param>
-/// <param name="Body"><c>cached-field</c>, <c>named</c>, <c>ordinal</c>, <c>cached-fields</c>, <c>repeated</c>, <c>seek</c>, <c>getrows</c>, <c>invalidation-requery</c>, or <c>edit-loop</c> (II-15 §26, T-OBJ-75, T-INT-63).</param>
-/// <param name="Consumer"><c>xor-clng</c> (VariantChangeType to VT_I4, XOR into the sink) or <c>xor-length</c> (SysStringLen of a BSTR result, XOR into the sink).</param>
+/// <param name="Body"><c>cached-field</c>, <c>named</c>, <c>ordinal</c>, <c>cached-fields</c>, <c>repeated</c>, <c>seek</c>, <c>getrows</c>, <c>invalidation-requery</c>, <c>edit-loop</c>, <c>row-loop-all-cols</c>, <c>open-movelast-getrows</c>, <c>sql-open-drain</c>, <c>qdf-param-loop</c>, or <c>ado-getrows-getstring</c> (II-15 §26, T-OBJ-75, T-INT-63, v1.3.1-master-plan §4.1).</param>
+/// <param name="Consumer"><c>xor-clng</c> (VariantChangeType to VT_I4, XOR into the sink), <c>xor-length</c> (SysStringLen of a BSTR result, XOR into the sink), or <c>xor-mixed</c> (deterministic mixed-type VARIANT parity digest).</param>
 /// <param name="Repeat">For <c>repeated</c>: Value reads per row; otherwise 1.</param>
 /// <param name="Passes">Traversals per process; pass 0 follows the open (session-cold), later passes are resident.</param>
 /// <param name="BatchSize">For <c>getrows</c>: rows requested per GetRows call (T-OBJ-75).</param>
@@ -117,6 +117,10 @@ public sealed record PerformanceCase(
         if (Body == "seek" && string.IsNullOrEmpty(Index))
         {
             throw new InvalidDataException("a seek body names its Index");
+        }
+        if (Body == "edit-loop" && Consumer == "xor-mixed")
+        {
+            throw new InvalidDataException("edit-loop requires consumer xor-clng or xor-length");
         }
         if (Body == "ado-getrows-getstring" && Surface != "native-idispatch/x64")
         {

@@ -759,7 +759,7 @@ internal static unsafe class Bodies
     {
         Variant v = default;
         long rows = 0, sink = 0, units = 0, entries = 0, releases = 0;
-        bool clng = c.Consumer == "xor-clng";
+        ConsumerMode mode = ParseConsumer(c.Consumer);
         try
         {
             while (true)
@@ -775,7 +775,7 @@ internal static unsafe class Bodies
                         _ = Native.VariantClear(&v);
                         lane.Value(cachedField, &v);
                         entries++;
-                        Consume(&v, clng, ref sink, ref units);
+                        Consume(&v, mode, ref sink, ref units);
                         break;
                     case "repeated":
                         for (int k = 0; k < c.Repeat; k++)
@@ -783,7 +783,7 @@ internal static unsafe class Bodies
                             _ = Native.VariantClear(&v);
                             lane.Value(cachedField, &v);
                             entries++;
-                            Consume(&v, clng, ref sink, ref units);
+                            Consume(&v, mode, ref sink, ref units);
                         }
                         break;
                     case "cached-fields":
@@ -794,7 +794,7 @@ internal static unsafe class Bodies
                         entries += 2;
                         _ = Native.Release(field);
                         releases++;
-                        Consume(&v, clng, ref sink, ref units);
+                        Consume(&v, mode, ref sink, ref units);
                         break;
                     }
                     default: // named, ordinal: rs.Fields(index).Value
@@ -807,7 +807,7 @@ internal static unsafe class Bodies
                         _ = Native.Release(field);
                         _ = Native.Release(fields);
                         releases += 2;
-                        Consume(&v, clng, ref sink, ref units);
+                        Consume(&v, mode, ref sink, ref units);
                         break;
                     }
                 }
@@ -837,7 +837,7 @@ internal static unsafe class Bodies
         Variant v = default;
         Variant key = new() { Vt = Native.VtI4 };
         long rows = 0, sink = 0, units = 0, entries = 0;
-        bool clng = c.Consumer == "xor-clng";
+        ConsumerMode mode = ParseConsumer(c.Consumer);
         nint equal = Native.SysAllocString("=");
         try
         {
@@ -852,7 +852,7 @@ internal static unsafe class Bodies
                 _ = Native.VariantClear(&v);
                 lane.Value(cachedField, &v);
                 entries += 3;
-                Consume(&v, clng, ref sink, ref units);
+                Consume(&v, mode, ref sink, ref units);
                 rows++;
             }
         }
@@ -873,7 +873,7 @@ internal static unsafe class Bodies
     {
         Variant batch = default;
         long rows = 0, sink = 0, units = 0, entries = 0;
-        bool clng = c.Consumer == "xor-clng";
+        ConsumerMode mode = ParseConsumer(c.Consumer);
         try
         {
             while (true)
@@ -891,38 +891,11 @@ internal static unsafe class Bodies
                 {
                     break;
                 }
-                nint psa = batch.Pointer;
-                if (Native.SafeArrayGetDim(psa) != 2)
-                {
-                    throw new MeasuredCallException("GetRows SAFEARRAY rank != 2", unchecked((int)0x80004005));
-                }
-                CheckSa(Native.SafeArrayGetLBound(psa, 1, out int colL), "SafeArrayGetLBound(dim 1)");
-                CheckSa(Native.SafeArrayGetUBound(psa, 1, out int colU), "SafeArrayGetUBound(dim 1)");
-                CheckSa(Native.SafeArrayGetLBound(psa, 2, out int rowL), "SafeArrayGetLBound(dim 2)");
-                CheckSa(Native.SafeArrayGetUBound(psa, 2, out int rowU), "SafeArrayGetUBound(dim 2)");
-                int numCols = colU - colL + 1;
-                int numRows = rowU - rowL + 1;
-                if (numRows <= 0 || numCols <= 0 || c.FieldOrdinal < 0 || c.FieldOrdinal >= numCols)
+                long beforeRows = rows;
+                ConsumeSafeArray(&batch, mode, allCols: false, singleColOrdinal: c.FieldOrdinal, maxRows: c.MaxRows, ref rows, ref sink, ref units);
+                if (rows == beforeRows)
                 {
                     break;
-                }
-                int hrAccess = Native.SafeArrayAccessData(psa, out nint pvData);
-                if (hrAccess < 0)
-                {
-                    throw new MeasuredCallException("SafeArrayAccessData", hrAccess);
-                }
-                try
-                {
-                    Variant* cells = (Variant*)pvData;
-                    for (int r = 0; r < numRows && rows < c.MaxRows; r++)
-                    {
-                        Consume(&cells[(r * numCols) + c.FieldOrdinal], clng, ref sink, ref units);
-                        rows++;
-                    }
-                }
-                finally
-                {
-                    _ = Native.SafeArrayUnaccessData(psa);
                 }
             }
         }
@@ -951,7 +924,7 @@ internal static unsafe class Bodies
     {
         Variant v = default;
         long rows = 0, sink = 0, units = 0, entries = 0;
-        bool clng = c.Consumer == "xor-clng";
+        ConsumerMode mode = ParseConsumer(c.Consumer);
         try
         {
             for (long k = 0; k < c.MaxRows; k++)
@@ -967,7 +940,7 @@ internal static unsafe class Bodies
                 _ = Native.VariantClear(&v);
                 lane.Value(cachedField, &v);
                 entries++;
-                Consume(&v, clng, ref sink, ref units);
+                Consume(&v, mode, ref sink, ref units);
                 rows++;
             }
         }

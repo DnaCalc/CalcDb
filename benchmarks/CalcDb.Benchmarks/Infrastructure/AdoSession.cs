@@ -39,26 +39,39 @@ public sealed unsafe partial class AdoSession : IDisposable
         _ownerThreadId = Environment.CurrentManagedThreadId;
         EngineKind = engineKind;
 
-        _conn = CreateAdoObject(engineKind, isConnection: true);
-        _rs = CreateAdoObject(engineKind, isConnection: false);
-        EngineModule = ModuleOfObject(_conn) ?? "(managed-jit)";
+        try
+        {
+            _conn = CreateAdoObject(engineKind, isConnection: true);
+            _rs = CreateAdoObject(engineKind, isConnection: false);
+            EngineModule = ModuleOfObject(_conn) ?? "(managed-jit)";
+            string rsModule = ModuleOfObject(_rs) ?? "(managed-jit)";
 
-        if (engineKind == EngineKind.Ace && !EngineModule.EndsWith("msado15.dll", StringComparison.OrdinalIgnoreCase))
+            VerifyModuleProvenance(engineKind, "ADODB.Connection", EngineModule);
+            VerifyModuleProvenance(engineKind, "ADODB.Recordset", rsModule);
+
+            Check(GetId(_rs, "Open", out _openId), "ADODB.Recordset.Open");
+            Check(GetId(_rs, "GetRows", out _getRowsId), "ADODB.Recordset.GetRows");
+            Check(GetId(_rs, "MoveFirst", out _moveFirstId), "ADODB.Recordset.MoveFirst");
+            Check(GetId(_rs, "GetString", out _getStringId), "ADODB.Recordset.GetString");
+            Check(GetId(_rs, "Close", out _closeId), "ADODB.Recordset.Close");
+        }
+        catch
         {
             Dispose();
-            throw new InvalidOperationException($"Expected msado15.dll for ACE ADO engine, got '{EngineModule}'.");
+            throw;
         }
-        if (engineKind == EngineKind.NativeAot && !EngineModule.EndsWith("CalcDb.dll", StringComparison.OrdinalIgnoreCase))
-        {
-            Dispose();
-            throw new InvalidOperationException($"Expected CalcDb.dll for NativeAOT ADO engine, got '{EngineModule}'.");
-        }
+    }
 
-        Check(GetId(_rs, "Open", out _openId), "ADODB.Recordset.Open");
-        Check(GetId(_rs, "GetRows", out _getRowsId), "ADODB.Recordset.GetRows");
-        Check(GetId(_rs, "MoveFirst", out _moveFirstId), "ADODB.Recordset.MoveFirst");
-        Check(GetId(_rs, "GetString", out _getStringId), "ADODB.Recordset.GetString");
-        Check(GetId(_rs, "Close", out _closeId), "ADODB.Recordset.Close");
+    private static void VerifyModuleProvenance(EngineKind kind, string progId, string moduleName)
+    {
+        if (kind == EngineKind.Ace && !moduleName.EndsWith("msado15.dll", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidOperationException($"Expected msado15.dll for ACE {progId}, got '{moduleName}'.");
+        }
+        if (kind == EngineKind.NativeAot && !moduleName.EndsWith("CalcDb.dll", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidOperationException($"Expected CalcDb.dll for NativeAOT {progId}, got '{moduleName}'.");
+        }
     }
 
     public void OpenFixtureCopy(string fixturePath, bool readOnly = true)

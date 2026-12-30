@@ -144,6 +144,7 @@ public sealed class Wave221PerfCaseAndBodyTests
         Assert.Throws<InvalidDataException>(() => (openGetRows with { Surface = "native-idispatch/x64" }).Validate());
         Assert.Throws<InvalidDataException>(() => (sqlDrain with { Surface = "native-idispatch/x64" }).Validate());
         Assert.Throws<InvalidDataException>(() => (qdfLoop with { Surface = "native-idispatch/x64" }).Validate());
+        Assert.Throws<InvalidDataException>(() => MakeCase("edit-loop", consumer: "xor-mixed").Validate());
     }
 
     [Fact]
