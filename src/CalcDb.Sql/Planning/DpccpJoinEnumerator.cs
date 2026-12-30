@@ -765,6 +765,18 @@ public sealed class DpccpJoinEnumerator
         bool hasEquiKey = eqPairs.Count > 0;
         DatabaseCollation? dbCollation = leftBound.Context.DatabaseOrder as DatabaseCollation;
 
+        ImmutableArray<int> mergedOutputSlots = MergeOutputSlots(left.OutputSlots, right.OutputSlots);
+        ImmutableArray<PhysicalEquiJoinKey> physicalEquiKeys = eqPairs.Count == 0
+            ? ImmutableArray<PhysicalEquiJoinKey>.Empty
+            : [.. eqPairs.Select(static p => new PhysicalEquiJoinKey(
+                p.LeftSlot,
+                p.LeftColPhys,
+                p.LeftDerivedColIndex,
+                p.RightSlot,
+                p.RightColPhys,
+                p.RightDerivedColIndex))];
+        bool hasResidualJoinPreds = !joinPredicates.IsDefaultOrEmpty && joinPredicates.Length > eqPairs.Count;
+
         // 1. Baseline: NestedLoopJoin (always semantically valid for every join kind)
         var nlCounts = new EstimatedOperationCounts(
             NativePageReads: 0,
@@ -789,7 +801,11 @@ public sealed class DpccpJoinEnumerator
             Cost: nlTotal,
             Children: [left, right],
             JoinKind: kind,
-            NullAwareAnti: nullAwareAnti);
+            NullAwareAnti: nullAwareAnti,
+            OutputSlots: mergedOutputSlots,
+            EquiJoinKeys: physicalEquiKeys,
+            BuildRight: true,
+            HasResidualJoinPredicates: hasResidualJoinPreds);
 
         if (!hasEquiKey || kind == LogicalJoinKind.Cross)
         {
@@ -798,6 +814,12 @@ public sealed class DpccpJoinEnumerator
 
         // 2. GraceHashJoin (admissible for INNER, LEFT, RIGHT, SEMI, ANTI including 3VL NullAwareAnti!)
         //    For INNER, build on the smaller side; for LEFT/SEMI/ANTI build right; for RIGHT build left.
+        bool hashBuildRight = kind switch
+        {
+            LogicalJoinKind.Inner => rRows <= lRows,
+            LogicalJoinKind.Right => false,
+            _ => true,
+        };
         double buildRows = kind switch
         {
             LogicalJoinKind.Inner => Math.Min(lRows, rRows),
@@ -833,7 +855,11 @@ public sealed class DpccpJoinEnumerator
                 Cost: hashTotal,
                 Children: [left, right],
                 JoinKind: kind,
-                NullAwareAnti: nullAwareAnti);
+                NullAwareAnti: nullAwareAnti,
+                OutputSlots: mergedOutputSlots,
+                EquiJoinKeys: physicalEquiKeys,
+                BuildRight: hashBuildRight,
+                HasResidualJoinPredicates: hasResidualJoinPreds);
         }
 
         // 3. IndexedNestedLoopJoin (INLJ): right leaf is a LogicalScan with a non-IgnoreNulls index leading on the right join key!
@@ -879,13 +905,17 @@ public sealed class DpccpJoinEnumerator
                     Children: [left, right],
                     PhysicalIndexNumber: joinIdx.Number,
                     JoinKind: kind,
-                    NullAwareAnti: nullAwareAnti);
+                    NullAwareAnti: nullAwareAnti,
+                    OutputSlots: mergedOutputSlots,
+                    EquiJoinKeys: physicalEquiKeys,
+                    BuildRight: true,
+                    HasResidualJoinPredicates: hasResidualJoinPreds);
             }
         }
 
-        // 4. MergeJoin: both inputs already deliver matching sort order on the leading join key!
+        // 4. MergeJoin: both inputs already deliver matching sort order covering ALL equi-join keys as a shared prefix!
         if (!(kind == LogicalJoinKind.Anti && nullAwareAnti)
-            && BothInputsMatchJoinOrder(left.DeliveredOrder, right.DeliveredOrder, eqPairs[0], leftBound, rightBound, dbCollation))
+            && TryAlignMergeJoinOrder(left.DeliveredOrder, right.DeliveredOrder, eqPairs, leftBound, rightBound, dbCollation, out ImmutableArray<PhysicalEquiJoinKey> mergeEquiKeys))
         {
             var mergeCounts = new EstimatedOperationCounts(
                 NativePageReads: 0,
@@ -914,11 +944,28 @@ public sealed class DpccpJoinEnumerator
                     Cost: mergeTotal,
                     Children: [left, right],
                     JoinKind: kind,
-                    NullAwareAnti: nullAwareAnti);
+                    NullAwareAnti: nullAwareAnti,
+                    OutputSlots: mergedOutputSlots,
+                    EquiJoinKeys: mergeEquiKeys,
+                    BuildRight: true,
+                    HasResidualJoinPredicates: hasResidualJoinPreds);
             }
         }
 
         return best;
+    }
+
+    private static ImmutableArray<int> MergeOutputSlots(ImmutableArray<int> leftSlots, ImmutableArray<int> rightSlots)
+    {
+        if (leftSlots.IsDefaultOrEmpty) return rightSlots.IsDefault ? ImmutableArray<int>.Empty : rightSlots;
+        if (rightSlots.IsDefaultOrEmpty) return leftSlots;
+        var builder = ImmutableArray.CreateBuilder<int>(leftSlots.Length + rightSlots.Length);
+        for (int i = 0; i < leftSlots.Length; i++) builder.Add(leftSlots[i]);
+        for (int i = 0; i < rightSlots.Length; i++)
+        {
+            if (!builder.Contains(rightSlots[i])) builder.Add(rightSlots[i]);
+        }
+        return builder.ToImmutable();
     }
 
     private static uint Neighborhood(uint subset, uint[] adj)
@@ -1302,43 +1349,87 @@ public sealed class DpccpJoinEnumerator
             && ok.OutputColumnIndex == derivedColIndex;
     }
 
-    private static bool BothInputsMatchJoinOrder(
+    private static bool TryAlignMergeJoinOrder(
         PhysicalOrderProperty leftOrder,
         PhysicalOrderProperty rightOrder,
-        EquiJoinKeyPair leadingKey,
+        List<EquiJoinKeyPair> eqPairs,
         BoundSelect leftBound,
         BoundSelect rightBound,
-        DatabaseCollation? dbCollation)
+        DatabaseCollation? dbCollation,
+        out ImmutableArray<PhysicalEquiJoinKey> alignedKeys)
     {
-        if ((leadingKey.LeftColPhys < 0 && leadingKey.LeftDerivedColIndex < 0)
-            || (leadingKey.RightColPhys < 0 && leadingKey.RightDerivedColIndex < 0))
-        {
-            return false;
-        }
-        if (leftOrder.Kind is not (PhysicalOrderKind.IndexOrder or PhysicalOrderKind.ExplicitKeys)
+        alignedKeys = ImmutableArray<PhysicalEquiJoinKey>.Empty;
+        if (eqPairs.Count == 0
+            || leftOrder.Kind is not (PhysicalOrderKind.IndexOrder or PhysicalOrderKind.ExplicitKeys)
             || rightOrder.Kind is not (PhysicalOrderKind.IndexOrder or PhysicalOrderKind.ExplicitKeys)
             || leftOrder.Keys.IsDefaultOrEmpty
-            || rightOrder.Keys.IsDefaultOrEmpty)
+            || rightOrder.Keys.IsDefaultOrEmpty
+            || leftOrder.Keys.Length < eqPairs.Count
+            || rightOrder.Keys.Length < eqPairs.Count)
         {
             return false;
         }
-        OrderKeyRequirement lk = leftOrder.Keys[0];
-        OrderKeyRequirement rk = rightOrder.Keys[0];
-        // Gate 4 M-3: reject MemoPrefix (255-char truncated) or mismatched IsGuid / incompatible column codecs/collations.
-        if (lk.Descending != rk.Descending
-            || lk.MemoPrefix || rk.MemoPrefix
-            || lk.IsGuid != rk.IsGuid
-            || !OrderKeyMatchesJoinKey(lk, leadingKey.LeftSlot, leadingKey.LeftColPhys, leadingKey.LeftDerivedColIndex)
-            || !OrderKeyMatchesJoinKey(rk, leadingKey.RightSlot, leadingKey.RightColPhys, leadingKey.RightDerivedColIndex))
+
+        // Gate 4 B-2: verify EVERY equi-join key aligns 1-to-1 with a shared prefix of left.DeliveredOrder and
+        // right.DeliveredOrder (matching direction, non-MemoPrefix, matching IsGuid, compatible types), reordering
+        // PhysicalEquiJoinKeys to match the shared DeliveredOrder prefix.
+        Span<bool> used = eqPairs.Count <= 32 ? stackalloc bool[eqPairs.Count] : new bool[eqPairs.Count];
+        var builder = ImmutableArray.CreateBuilder<PhysicalEquiJoinKey>(eqPairs.Count);
+        for (int k = 0; k < eqPairs.Count; k++)
         {
-            return false;
+            OrderKeyRequirement lk = leftOrder.Keys[k];
+            OrderKeyRequirement rk = rightOrder.Keys[k];
+            // Gate 4 M-3: reject MemoPrefix (255-char truncated) or mismatched IsGuid / mismatched Descending.
+            if (lk.Descending != rk.Descending
+                || lk.MemoPrefix || rk.MemoPrefix
+                || lk.IsGuid != rk.IsGuid)
+            {
+                return false;
+            }
+
+            int matchedIndex = -1;
+            for (int p = 0; p < eqPairs.Count; p++)
+            {
+                if (used[p])
+                {
+                    continue;
+                }
+                EquiJoinKeyPair pair = eqPairs[p];
+                if ((pair.LeftColPhys < 0 && pair.LeftDerivedColIndex < 0)
+                    || (pair.RightColPhys < 0 && pair.RightDerivedColIndex < 0))
+                {
+                    continue;
+                }
+                if (!OrderKeyMatchesJoinKey(lk, pair.LeftSlot, pair.LeftColPhys, pair.LeftDerivedColIndex)
+                    || !OrderKeyMatchesJoinKey(rk, pair.RightSlot, pair.RightColPhys, pair.RightDerivedColIndex))
+                {
+                    continue;
+                }
+                if (!TryResolveJoinKeyType(leftBound, pair.LeftSlot, pair.LeftColPhys, pair.LeftDerivedColIndex, dbCollation, out byte leftType)
+                    || !TryResolveJoinKeyType(rightBound, pair.RightSlot, pair.RightColPhys, pair.RightDerivedColIndex, dbCollation, out byte rightType)
+                    || !AreTypeCodesCompatibleForIndexOrMerge(leftType, rightType))
+                {
+                    return false;
+                }
+                matchedIndex = p;
+                break;
+            }
+            if (matchedIndex < 0)
+            {
+                return false;
+            }
+            used[matchedIndex] = true;
+            EquiJoinKeyPair matched = eqPairs[matchedIndex];
+            builder.Add(new PhysicalEquiJoinKey(
+                matched.LeftSlot,
+                matched.LeftColPhys,
+                matched.LeftDerivedColIndex,
+                matched.RightSlot,
+                matched.RightColPhys,
+                matched.RightDerivedColIndex));
         }
-        if (!TryResolveJoinKeyType(leftBound, leadingKey.LeftSlot, leadingKey.LeftColPhys, leadingKey.LeftDerivedColIndex, dbCollation, out byte leftType)
-            || !TryResolveJoinKeyType(rightBound, leadingKey.RightSlot, leadingKey.RightColPhys, leadingKey.RightDerivedColIndex, dbCollation, out byte rightType)
-            || !AreTypeCodesCompatibleForIndexOrMerge(leftType, rightType))
-        {
-            return false;
-        }
+
+        alignedKeys = builder.MoveToImmutable();
         return true;
     }
 

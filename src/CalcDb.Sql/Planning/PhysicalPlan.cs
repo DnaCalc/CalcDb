@@ -146,6 +146,19 @@ public sealed record SargableBoundSpec(
 }
 
 /// <summary>
+/// Cache-safe structured equi-join key pair attached to join <see cref="PhysicalPlanNode"/>s by
+/// <see cref="DpccpJoinEnumerator"/> so <see cref="Execution.PhysicalPlanBuilder"/> can instantiate live Family 3
+/// join operators directly (Book v1.3 II-11 §33, Master Plan §5.3, Wave R7).
+/// </summary>
+public readonly record struct PhysicalEquiJoinKey(
+    int LeftSlot,
+    int LeftColumnPhysicalNumber,
+    int LeftDerivedColumnIndex,
+    int RightSlot,
+    int RightColumnPhysicalNumber,
+    int RightDerivedColumnIndex);
+
+/// <summary>
 /// Immutable cost-annotated node in a unified <see cref="PhysicalPlan"/> (Book v1.3 II-11 §§4, 32–33, W-14).
 /// </summary>
 public sealed record PhysicalPlanNode(
@@ -174,7 +187,12 @@ public sealed record PhysicalPlanNode(
     TupleSchema? OutputSchema = null,
     ExpressionProgram? PredicateProgram = null,
     ImmutableArray<ExpressionProgram> ProjectionPrograms = default,
-    ImmutableArray<ComplexValueExpansion> ComplexExpansions = default)
+    ImmutableArray<ComplexValueExpansion> ComplexExpansions = default,
+    int SourceSlot = -1,
+    ImmutableArray<int> OutputSlots = default,
+    ImmutableArray<PhysicalEquiJoinKey> EquiJoinKeys = default,
+    bool BuildRight = true,
+    bool HasResidualJoinPredicates = false)
 {
     public string FormatPlan()
     {

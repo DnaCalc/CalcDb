@@ -495,6 +495,72 @@ public sealed record InstalledPlanDiagnostic(
         return false;
     }
 
+    /// <summary>
+    /// Returns true ONLY when at least one join operator executed live as an <c>IndexedNestedLoopJoin</c> (<c>inlj:</c>)
+    /// without being replaced by a fallback segment (II-11 §32, T-SQL-82, Wave R7).
+    /// </summary>
+    public bool ExecutedIndexedNestedLoopJoin()
+    {
+        if (!HasExecuted)
+        {
+            return false;
+        }
+        for (int i = 0; i < OperatorGraph.Count; i++)
+        {
+            InstalledOperatorNode node = OperatorGraph[i];
+            if (node.Kind != PlanOperatorKind.Join || !node.WasExecuted)
+            {
+                continue;
+            }
+            if (!node.WasReplacedByFallback
+                && !WasOperatorReplaced(node.OperatorId)
+                && node.SegmentId.StartsWith("inlj:", StringComparison.Ordinal))
+            {
+                return true;
+            }
+            if (node.WasReplacedByFallback
+                && node.ActiveSegmentId is { } activeSeg
+                && activeSeg.StartsWith("inlj:", StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Returns true ONLY when at least one join operator executed live as a <c>MergeJoin</c> (<c>merge-join:</c>)
+    /// without being replaced by a fallback segment (II-11 §32, T-SQL-82, Wave R7).
+    /// </summary>
+    public bool ExecutedMergeJoin()
+    {
+        if (!HasExecuted)
+        {
+            return false;
+        }
+        for (int i = 0; i < OperatorGraph.Count; i++)
+        {
+            InstalledOperatorNode node = OperatorGraph[i];
+            if (node.Kind != PlanOperatorKind.Join || !node.WasExecuted)
+            {
+                continue;
+            }
+            if (!node.WasReplacedByFallback
+                && !WasOperatorReplaced(node.OperatorId)
+                && node.SegmentId.StartsWith("merge-join:", StringComparison.Ordinal))
+            {
+                return true;
+            }
+            if (node.WasReplacedByFallback
+                && node.ActiveSegmentId is { } activeSeg
+                && activeSeg.StartsWith("merge-join:", StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private bool WasOperatorReplaced(int operatorId)
     {
         for (int i = 0; i < ContinuationEvents.Count; i++)

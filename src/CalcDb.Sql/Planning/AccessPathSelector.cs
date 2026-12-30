@@ -884,7 +884,9 @@ public sealed class AccessPathSelector
                     Children: [child],
                     SortEliminated: child.SortEliminated,
                     OutputSchema: BuildOutputSchema(bound),
-                    ProjectionPrograms: BuildProjectionPrograms(bound));
+                    ProjectionPrograms: BuildProjectionPrograms(bound),
+                    SourceSlot: child.SourceSlot,
+                    OutputSlots: child.OutputSlots);
             }
 
             case LogicalFilter filter:
@@ -943,7 +945,9 @@ public sealed class AccessPathSelector
                     EstimatedCounts: counts,
                     Cost: AddCosts(child.Cost, _costModel.Estimate(counts, unitCosts)),
                     Children: [child],
-                    PredicateProgram: filter.IsHaving ? bound.Having?.Program : bound.Where?.Program);
+                    PredicateProgram: filter.IsHaving ? bound.Having?.Program : bound.Where?.Program,
+                    SourceSlot: child.SourceSlot,
+                    OutputSlots: child.OutputSlots);
             }
 
             case LogicalAggregate agg:
@@ -998,7 +1002,9 @@ public sealed class AccessPathSelector
                     EstimatedRows: outRows,
                     EstimatedCounts: counts,
                     Cost: AddCosts(child.Cost, _costModel.Estimate(counts, unitCosts)),
-                    Children: [child]);
+                    Children: [child],
+                    SourceSlot: child.SourceSlot,
+                    OutputSlots: child.OutputSlots);
             }
 
             case LogicalDistinct dist:
@@ -1025,7 +1031,9 @@ public sealed class AccessPathSelector
                     EstimatedRows: outRows,
                     EstimatedCounts: counts,
                     Cost: AddCosts(child.Cost, _costModel.Estimate(counts, unitCosts)),
-                    Children: [child]);
+                    Children: [child],
+                    SourceSlot: child.SourceSlot,
+                    OutputSlots: child.OutputSlots);
             }
 
             case LogicalTop top:
@@ -1048,7 +1056,9 @@ public sealed class AccessPathSelector
                     Children: [child],
                     TopCount: (int)Math.Ceiling(top.Count),
                     TopPercent: top.Percent,
-                    TopWithTies: top.WithTies);
+                    TopWithTies: top.WithTies,
+                    SourceSlot: child.SourceSlot,
+                    OutputSlots: child.OutputSlots);
             }
 
             case LogicalJoin join:
@@ -1090,7 +1100,9 @@ public sealed class AccessPathSelector
                     EstimatedRows: inner.EstimatedRows,
                     EstimatedCounts: inner.EstimatedCounts,
                     Cost: inner.Cost,
-                    Children: [inner]);
+                    Children: [inner],
+                    SourceSlot: derived.SourceSlot,
+                    OutputSlots: [derived.SourceSlot]);
             }
 
             case LogicalSetOp setOp:
@@ -1461,7 +1473,9 @@ public sealed class AccessPathSelector
             ReverseIndexTraversal: w.ReverseTraversal,
             SeekBounds: w.SeekBounds,
             PredicateProgram: scanPredicate,
-            ComplexExpansions: complexExpansions);
+            ComplexExpansions: complexExpansions,
+            SourceSlot: scan.SourceSlot,
+            OutputSlots: [scan.SourceSlot]);
     }
 
     internal static TupleSchema BuildOutputSchema(BoundSelect bound)
