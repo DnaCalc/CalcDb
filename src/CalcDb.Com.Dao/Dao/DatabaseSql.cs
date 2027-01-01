@@ -163,7 +163,9 @@ internal sealed record PreboundSelectMetadata(
     bool IsRecordedMdbR109Dynaset,
     bool IsRecordedMdbR109Snapshot,
     bool IsRecordedMdbR109ForwardOnly,
-    string[] LocalSourceTableNames);
+    string[] LocalSourceTableNames,
+    bool HasCalculatedSourceColumns,
+    ColumnDescriptor[]? SimpleBaseColumns);
 
 /// <summary>
 /// A SELECT through DAO (W-06/parser-binder-scan): OpenRecordset of SELECT text, of a saved select query, or of a
@@ -238,7 +240,7 @@ internal static unsafe class SelectRoute
         }
         database.RefreshAllConflictInvalidatedPages();
         bool tableDefRefreshed = false;
-        if (PrepareLocalSourcesForSelectOpen(database, syntax, ref tableDefRefreshed) is { } preOpenFailure)
+        if (PrepareLocalSourcesForSelectOpen(database, syntax, ref tableDefRefreshed, out ulong probedTableDefPage) is { } preOpenFailure)
         {
             syntax.Dispose();
             return preOpenFailure;
@@ -264,7 +266,8 @@ internal static unsafe class SelectRoute
             pessimistic,
             queryEntry,
             fromTempQueryDef,
-            allowRecordedDaoBigIntParameters);
+            allowRecordedDaoBigIntParameters,
+            alreadyProbedTableDefPage: probedTableDefPage);
     }
 
     /// <summary>
@@ -340,7 +343,7 @@ internal static unsafe class SelectRoute
         }
         database.RefreshAllConflictInvalidatedPages();
         bool tableDefRefreshed = false;
-        if (PrepareLocalSourceNamesForSelectOpen(database, metadata.LocalSourceTableNames, ref tableDefRefreshed) is { } preOpenFailure)
+        if (PrepareLocalSourceNamesForSelectOpen(database, metadata.LocalSourceTableNames, ref tableDefRefreshed, out ulong probedTableDefPage) is { } preOpenFailure)
         {
             result = preOpenFailure;
             return true;
@@ -364,7 +367,8 @@ internal static unsafe class SelectRoute
             pessimistic,
             queryEntry,
             fromTempQueryDef,
-            allowRecordedDaoBigIntParameters);
+            allowRecordedDaoBigIntParameters,
+            alreadyProbedTableDefPage: probedTableDefPage);
         return true;
     }
 
@@ -385,6 +389,8 @@ internal static unsafe class SelectRoute
             : null;
         bool hasFixedCrosstabPivotIn = plan.IsCrosstab && HasFixedCrosstabPivotIn(sql);
         bool isJet4 = database.Profile.Format == FileFormat.Jet4;
+        bool hasCalculatedSourceColumns = HasAnyCalculatedSourceColumn(database, plan);
+        ColumnDescriptor[]? simpleBaseColumns = singleTableRowSelect ? TryExtractSimpleBaseColumns(plan.Columns) : null;
         return new PreboundSelectMetadata(
             HasOrderBy: hasOrderBy,
             HasGroupBy: hasGroupBy,
@@ -396,7 +402,72 @@ internal static unsafe class SelectRoute
             IsRecordedMdbR109Dynaset: isJet4 && IsRecordedMdbR109RecordCountShape(syntax, plan, 2, hasFixedCrosstabPivotIn),
             IsRecordedMdbR109Snapshot: isJet4 && IsRecordedMdbR109RecordCountShape(syntax, plan, 4, hasFixedCrosstabPivotIn),
             IsRecordedMdbR109ForwardOnly: isJet4 && IsRecordedMdbR109RecordCountShape(syntax, plan, 8, hasFixedCrosstabPivotIn),
-            LocalSourceTableNames: localSourceTableNames);
+            LocalSourceTableNames: localSourceTableNames,
+            HasCalculatedSourceColumns: hasCalculatedSourceColumns,
+            SimpleBaseColumns: simpleBaseColumns);
+    }
+
+    private static bool HasAnyCalculatedSourceColumn(DatabaseObject database, BoundSelect plan)
+    {
+        IReadOnlyList<SourceSlot> sources = plan.Sources;
+        for (int i = 0; i < sources.Count; i++)
+        {
+            SourceSlot slot = sources[i];
+            if (slot.Table is { } table && slot.TableName.Length > 0)
+            {
+                IReadOnlyList<ColumnDescriptor> cols = table.Columns;
+                for (int c = 0; c < cols.Count; c++)
+                {
+                    ColumnDescriptor col = cols[c];
+                    if (col.CalculatedResultType is not null || ScalarCodecs.IsCalculated(col, database.Format.Payload))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        foreach (BoundSelect child in plan.ChildSelects())
+        {
+            if (HasAnyCalculatedSourceColumn(database, child))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool IsAllSimpleBaseColumns(IReadOnlyList<ResultColumn> columns)
+    {
+        int count = columns.Count;
+        if (count == 0)
+        {
+            return false;
+        }
+        for (int i = 0; i < count; i++)
+        {
+            ResultColumn c = columns[i];
+            if (c.Origin != ColumnOrigin.BaseColumn
+                || c.SourceColumn is not { SourceIndex: 0, Column: { CalculatedResultType: null, TypeCode: not NativeTypes.Complex } })
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static ColumnDescriptor[]? TryExtractSimpleBaseColumns(IReadOnlyList<ResultColumn> columns)
+    {
+        if (!IsAllSimpleBaseColumns(columns))
+        {
+            return null;
+        }
+        int count = columns.Count;
+        var result = new ColumnDescriptor[count];
+        for (int i = 0; i < count; i++)
+        {
+            result[i] = columns[i].SourceColumn!.Column;
+        }
+        return result;
     }
 
     private static CallResult OpenBoundPlanCore(
@@ -413,10 +484,13 @@ internal static unsafe class SelectRoute
         bool pessimistic,
         CatalogEntry? queryEntry,
         bool fromTempQueryDef,
-        bool allowRecordedDaoBigIntParameters)
+        bool allowRecordedDaoBigIntParameters,
+        ulong alreadyProbedTableDefPage = 0)
     {
-        foreach (SourceSlot slot in plan.Sources)
+        IReadOnlyList<SourceSlot> sources = plan.Sources;
+        for (int s = 0; s < sources.Count; s++)
         {
+            SourceSlot slot = sources[s];
             if (slot.TableName.Length > 0 && database.DenyReadTable(slot.TableName) is { } deniedRead)
             {
                 if (ownsPlan)
@@ -426,6 +500,7 @@ internal static unsafe class SelectRoute
                 return database.Fail(3008, DaoErrors.TableAlreadyOpenedExclusively(deniedRead));
             }
             if (slot.Table is { FirstPage: > 0 } localTbl
+                && localTbl.FirstPage != alreadyProbedTableDefPage
                 && !database.Sql.IsLinkedTargetTable(localTbl)
                 && database.Session.HasExternalLockFile
                 && !database.Session.TryProbeExternalTableNotExclusivelyLocked(localTbl.FirstPage, database.Engine.LockWait, out string exclUser, out string exclMachine))
@@ -437,7 +512,7 @@ internal static unsafe class SelectRoute
                 return database.Fail(3261, DaoErrors.TableExclusivelyLockedByUser(slot.TableName, exclUser, exclMachine));
             }
         }
-        if (CheckCalculatedColumns(database, plan, values) is { } calcRefused)
+        if (metadata.HasCalculatedSourceColumns && CheckCalculatedColumns(database, plan, values) is { } calcRefused)
         {
             if (ownsPlan)
             {
@@ -487,7 +562,7 @@ internal static unsafe class SelectRoute
                 8 => metadata.IsRecordedMdbR109ForwardOnly,
                 _ => false,
             };
-            recordset = new SelectRecordsetObject(database, plan, cursor, recordsetType, singleTableRowSelect, hasOrderBy, snapshotView, snapshotOverlay, options, database.Engine.NextSequence(), joinKeys, hasGroupBy, derivedSpec, name: resolvedName, pessimistic: pessimistic, queryEntry: queryEntry, planRef: planRef, initialParameterValues: values, fromTempQueryDef: fromTempQueryDef, hasFixedCrosstabPivotIn: hasFixedCrosstabPivotIn, linkedSnapshotScope: linkedSnapshotScope, hasWhere: metadata.HasWhere, isRecordedMdbR109RecordCountShape: isRecordedMdbR109RecordCountShape, tempStore: tempStore);
+            recordset = new SelectRecordsetObject(database, plan, cursor, recordsetType, singleTableRowSelect, hasOrderBy, snapshotView, snapshotOverlay, options, database.Engine.NextSequence(), joinKeys, hasGroupBy, derivedSpec, name: resolvedName, pessimistic: pessimistic, queryEntry: queryEntry, planRef: planRef, initialParameterValues: values, fromTempQueryDef: fromTempQueryDef, hasFixedCrosstabPivotIn: hasFixedCrosstabPivotIn, linkedSnapshotScope: linkedSnapshotScope, hasWhere: metadata.HasWhere, isRecordedMdbR109RecordCountShape: isRecordedMdbR109RecordCountShape, tempStore: tempStore, simpleBaseColumns: metadata.SimpleBaseColumns);
             if (recordsetType == 4)
             {
                 database.Workspace.Transactions.EndLazyBurst(recordset.PrimarySession.Cache);
@@ -1780,17 +1855,32 @@ internal static unsafe class SelectRoute
                 return null;
             }
             snapshotView = registered.View!;
-            snapshotOverlay = database.Cache.CreateOverlay(EngineState.NextLocker(), snapshotView);
-            if (hasAnyLinkedSessions)
+            // W225B: for local depth-0 simple base-column ORDER BY snapshots with no active overlay or linked sessions,
+            // keep snapshotView registered (preserving COW pre-write pages at S0) and defer PrivateOverlay creation
+            // until a concurrent write actually advances PublishedSerial, avoiding per-field TableDef re-decodes in
+            // RowBinding.IsPageOwned on uncontested reads (qdf-param-loop-1000).
+            bool canDeferSnapshotOverlay = recordsetType == 4
+                && !hasAnyLinkedSessions
+                && database.Workspace.Transactions.OverlayOf(database.Cache) is null
+                && IsAllSimpleBaseColumns(plan.Columns);
+            if (canDeferSnapshotOverlay)
             {
-                linkedScope = new LinkedSnapshotScope();
-                foreach (ComDatabaseSession linkedSession in database.Sql.ActiveLinkedSessions)
-                {
-                    _ = linkedScope.TryCapture(linkedSession.Cache, database.Workspace.Transactions.OverlayOf(linkedSession.Cache), registerReadView: false, out _, out _);
-                }
-                linkedSnapshotScope = linkedScope;
+                scanDatabase = database.Sql;
             }
-            scanDatabase = new SelectSourceDatabase(database.Sql, database, new PageSource(database.Cache, snapshotOverlay), dynamicOverlay: false, snapshotOverlay, linkedScope);
+            else
+            {
+                snapshotOverlay = database.Cache.CreateOverlay(EngineState.NextLocker(), snapshotView);
+                if (hasAnyLinkedSessions)
+                {
+                    linkedScope = new LinkedSnapshotScope();
+                    foreach (ComDatabaseSession linkedSession in database.Sql.ActiveLinkedSessions)
+                    {
+                        _ = linkedScope.TryCapture(linkedSession.Cache, database.Workspace.Transactions.OverlayOf(linkedSession.Cache), registerReadView: false, out _, out _);
+                    }
+                    linkedSnapshotScope = linkedScope;
+                }
+                scanDatabase = new SelectSourceDatabase(database.Sql, database, new PageSource(database.Cache, snapshotOverlay), dynamicOverlay: false, snapshotOverlay, linkedScope);
+            }
         }
         else if (recordsetType is 4 or 8 && hasAnyLinkedSessions)
         {
@@ -1932,44 +2022,57 @@ internal static unsafe class SelectRoute
         }
     }
 
-    private static CallResult? PrepareLocalSourceNamesForSelectOpen(DatabaseObject database, string[] localSourceTableNames, ref bool tableDefRefreshed)
+    private static CallResult? PrepareLocalSourceNamesForSelectOpen(DatabaseObject database, string[] localSourceTableNames, ref bool tableDefRefreshed, out ulong singleProbedTableDefPage)
     {
+        singleProbedTableDefPage = 0;
         if (database.Exclusive || !database.Session.HasExternalLockFile || localSourceTableNames.Length == 0)
         {
             return null;
         }
         for (int i = 0; i < localSourceTableNames.Length; i++)
         {
-            if (PrepareLocalSourceName(database, localSourceTableNames[i], ref tableDefRefreshed) is { } fail)
+            if (PrepareLocalSourceName(database, localSourceTableNames[i], ref tableDefRefreshed, out ulong probedPage) is { } fail)
             {
                 return fail;
+            }
+            if (localSourceTableNames.Length == 1)
+            {
+                singleProbedTableDefPage = probedPage;
             }
         }
         return null;
     }
 
-    private static CallResult? PrepareLocalSourcesForSelectOpen(DatabaseObject database, SelectSyntax syntax, ref bool tableDefRefreshed)
+    private static CallResult? PrepareLocalSourcesForSelectOpen(DatabaseObject database, SelectSyntax syntax, ref bool tableDefRefreshed, out ulong singleProbedTableDefPage)
     {
+        singleProbedTableDefPage = 0;
         if (database.Exclusive || !database.Session.HasExternalLockFile)
         {
             return null;
         }
         HashSet<string>? visitedNames = null;
-        return PrepareSelectSyntaxSources(database, syntax, ref visitedNames, ref tableDefRefreshed);
+        int probedCount = 0;
+        ulong lastProbedPage = 0;
+        CallResult? fail = PrepareSelectSyntaxSources(database, syntax, ref visitedNames, ref tableDefRefreshed, ref probedCount, ref lastProbedPage);
+        if (fail is null && probedCount == 1)
+        {
+            singleProbedTableDefPage = lastProbedPage;
+        }
+        return fail;
     }
 
-    private static CallResult? PrepareSelectSyntaxSources(DatabaseObject database, SelectSyntax syntax, ref HashSet<string>? visitedNames, ref bool tableDefRefreshed)
+    private static CallResult? PrepareSelectSyntaxSources(DatabaseObject database, SelectSyntax syntax, ref HashSet<string>? visitedNames, ref bool tableDefRefreshed, ref int probedCount, ref ulong lastProbedPage)
     {
         foreach (SourceSyntax source in syntax.From)
         {
-            if (PrepareSourceSyntax(database, source, ref visitedNames, ref tableDefRefreshed) is { } fail)
+            if (PrepareSourceSyntax(database, source, ref visitedNames, ref tableDefRefreshed, ref probedCount, ref lastProbedPage) is { } fail)
             {
                 return fail;
             }
         }
         foreach (UnionArm arm in syntax.Unions)
         {
-            if (PrepareSelectSyntaxSources(database, arm.Select, ref visitedNames, ref tableDefRefreshed) is { } fail)
+            if (PrepareSelectSyntaxSources(database, arm.Select, ref visitedNames, ref tableDefRefreshed, ref probedCount, ref lastProbedPage) is { } fail)
             {
                 return fail;
             }
@@ -1977,7 +2080,7 @@ internal static unsafe class SelectRoute
         return null;
     }
 
-    private static CallResult? PrepareSourceSyntax(DatabaseObject database, SourceSyntax source, ref HashSet<string>? visitedNames, ref bool tableDefRefreshed)
+    private static CallResult? PrepareSourceSyntax(DatabaseObject database, SourceSyntax source, ref HashSet<string>? visitedNames, ref bool tableDefRefreshed, ref int probedCount, ref ulong lastProbedPage)
     {
         switch (source)
         {
@@ -1986,21 +2089,40 @@ internal static unsafe class SelectRoute
                 {
                     return null;
                 }
-                return PrepareLocalSourceName(database, named.Name, ref tableDefRefreshed);
+                CallResult? res = PrepareLocalSourceName(database, named.Name, ref tableDefRefreshed, out ulong probedPage);
+                if (res is null && probedPage != 0)
+                {
+                    probedCount++;
+                    lastProbedPage = probedPage;
+                }
+                return res;
             case JoinSource join:
-                return PrepareSourceSyntax(database, join.Left, ref visitedNames, ref tableDefRefreshed)
-                    ?? PrepareSourceSyntax(database, join.Right, ref visitedNames, ref tableDefRefreshed);
+                return PrepareSourceSyntax(database, join.Left, ref visitedNames, ref tableDefRefreshed, ref probedCount, ref lastProbedPage)
+                    ?? PrepareSourceSyntax(database, join.Right, ref visitedNames, ref tableDefRefreshed, ref probedCount, ref lastProbedPage);
             case SubquerySource sub:
-                return PrepareSelectSyntaxSources(database, sub.Query, ref visitedNames, ref tableDefRefreshed);
+                return PrepareSelectSyntaxSources(database, sub.Query, ref visitedNames, ref tableDefRefreshed, ref probedCount, ref lastProbedPage);
             default:
                 return null;
         }
     }
 
-    private static CallResult? PrepareLocalSourceName(DatabaseObject database, string name, ref bool tableDefRefreshed)
+    private static CallResult? PrepareLocalSourceName(DatabaseObject database, string name, ref bool tableDefRefreshed, out ulong probedTableDefPage)
     {
-        CatalogEntry? entry = database.Catalog.LocalTables(database.Format)
-            .FirstOrDefault(e => string.Equals(e.Name, name, StringComparison.OrdinalIgnoreCase));
+        probedTableDefPage = 0;
+        CatalogEntry? entry = null;
+        if (database.Catalog.TablesContainer is int container)
+        {
+            IReadOnlyList<CatalogEntry> localTables = database.Catalog.EntriesOfType(database.Format.Catalog.LocalTableType);
+            for (int i = 0; i < localTables.Count; i++)
+            {
+                CatalogEntry candidate = localTables[i];
+                if (candidate.ParentId == container && string.Equals(candidate.Name, name, StringComparison.OrdinalIgnoreCase))
+                {
+                    entry = candidate;
+                    break;
+                }
+            }
+        }
         if (entry is null || entry.Id <= 0 || (entry.Flags & TableDefObject.SystemObjectFlag) != 0)
         {
             return null;
@@ -2009,6 +2131,7 @@ internal static unsafe class SelectRoute
         {
             return database.Fail(3261, DaoErrors.TableExclusivelyLockedByUser(entry.Name, exclUser, exclMachine));
         }
+        probedTableDefPage = (ulong)(uint)entry.Id;
         if (!database.ReadOnly && database.Workspace.Transactions.Depth == 0 && database.SharedHold(entry.Name) == TableHold.None)
         {
             if (database.Session.RefreshTableDefForOpen((uint)entry.Id, entry.Name, out bool tableDefMissing))

@@ -4584,11 +4584,13 @@ public sealed class ComDatabaseSession : IPublicationTarget
         ulong diskExtent = Math.Max(_extentPages, _fileCoordinator?.DiskExtentPages ?? 0UL);
         bool externalWriteDetected = DetectExternalOsWrite(file, ref diskExtent);
         bool hasPendingExternal = externalWriteDetected || TrySnapshotPendingExternalRefreshEpoch(out _);
-        List<ulong> residentTdefPages = CollectResidentTableDefSegmentPages(tableDefPage);
-        bool hasInProcessExternal = _fileCoordinator is not null
-            && (_fileCoordinator.IsTableExternallyDropped(this, tableName)
-                || _fileCoordinator.HasPendingExternalPages(this, residentTdefPages)
-                || HasPendingExternalCatalogWrites());
+        bool hasInProcessExternal = false;
+        if (_fileCoordinator is not null)
+        {
+            hasInProcessExternal = _fileCoordinator.IsTableExternallyDropped(this, tableName)
+                || HasPendingExternalCatalogWrites()
+                || (!hasPendingExternal && _fileCoordinator.HasPendingExternalPages(this, CollectResidentTableDefSegmentPages(tableDefPage)));
+        }
         if (!hasPendingExternal && !hasInProcessExternal)
         {
             return false;

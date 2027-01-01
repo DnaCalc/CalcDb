@@ -2,6 +2,7 @@ using System.Buffers;
 using CalcDb.Com.Com;
 using CalcDb.Foundation;
 using CalcDb.Values;
+using System.Numerics;
 
 namespace CalcDb.Com.Dao;
 
@@ -23,7 +24,7 @@ internal static class DaoGetRowsRules
     public static CallResult? CheckCountCeiling(
         int colCount,
         int count,
-        Func<int, string, CallResult> fail,
+        DaoObject caller,
         bool isMdb,
         int recordsetType,
         int options,
@@ -33,7 +34,7 @@ internal static class DaoGetRowsRules
         {
             if (colCount > 0 && (long)count > uint.MaxValue / ((long)colCount * 24L))
             {
-                return fail(3035, DaoErrors.SystemResourceExceeded);
+                return caller.Fail(3035, DaoErrors.SystemResourceExceeded);
             }
             return null;
         }
@@ -74,14 +75,43 @@ internal unsafe struct DaoGetRowsBuffer : IDisposable
 {
     /// <summary>2,048 cells × 24 bytes = 49,152 bytes per pooled chunk (strictly SOH, zero LOH).</summary>
     public const int ChunkCells = 2_048;
-    private const int ChunkShift = 11;
-    private const int ChunkMask = ChunkCells - 1;
+    private const int DefaultChunkShift = 11;
+    private const int MinHintChunkCells = 16;
 
+    private readonly int _chunkCells;
+    private readonly int _chunkShift;
+    private readonly int _chunkMask;
     private NativeVariant[]? _firstChunk;
     private List<NativeVariant[]>? _extraChunks;
     private NativeVariant[]? _currentChunk;
     private int _currentChunkOffset;
     private int _count;
+
+    /// <summary>
+    /// Creates a pooled-chunk staging buffer sized to a power-of-two chunk in <c>[16, 2048]</c> cells based on
+    /// <paramref name="maxCellsHint"/> so small bounded <c>GetRows(N)</c> calls (e.g. <c>GetRows(100)</c> × 3 cols)
+    /// rent a compact SOH pool bucket (12 KiB) instead of 48 KiB, while large/unbounded reads use <see cref="ChunkCells"/>.
+    /// </summary>
+    public DaoGetRowsBuffer(int maxCellsHint)
+    {
+        if (maxCellsHint > 0 && maxCellsHint < ChunkCells)
+        {
+            int rounded = (int)BitOperations.RoundUpToPowerOf2((uint)Math.Max(MinHintChunkCells, maxCellsHint));
+            _chunkCells = Math.Min(rounded, ChunkCells);
+            _chunkShift = BitOperations.TrailingZeroCount(_chunkCells);
+            _chunkMask = _chunkCells - 1;
+        }
+        else
+        {
+            _chunkCells = ChunkCells;
+            _chunkShift = DefaultChunkShift;
+            _chunkMask = ChunkCells - 1;
+        }
+    }
+
+    private readonly int EffectiveChunkCells => _chunkCells > 0 ? _chunkCells : ChunkCells;
+    private readonly int EffectiveChunkShift => _chunkCells > 0 ? _chunkShift : DefaultChunkShift;
+    private readonly int EffectiveChunkMask => _chunkCells > 0 ? _chunkMask : ChunkCells - 1;
 
     /// <summary>Total number of staged variant cells currently held by this buffer.</summary>
     public readonly int Count => _count;
@@ -89,7 +119,8 @@ internal unsafe struct DaoGetRowsBuffer : IDisposable
     /// <summary>Append one owned <see cref="NativeVariant"/> cell into the chunked staging buffer.</summary>
     public void Add(NativeVariant cell)
     {
-        if (_currentChunk is null || _currentChunkOffset == ChunkCells)
+        int chunkCells = EffectiveChunkCells;
+        if (_currentChunk is null || _currentChunkOffset == chunkCells)
         {
             GrowChunk();
         }
@@ -104,14 +135,15 @@ internal unsafe struct DaoGetRowsBuffer : IDisposable
     /// </summary>
     public void AddRange(Span<NativeVariant> cells)
     {
+        int chunkCells = EffectiveChunkCells;
         int offset = 0;
         while (offset < cells.Length)
         {
-            if (_currentChunk is null || _currentChunkOffset == ChunkCells)
+            if (_currentChunk is null || _currentChunkOffset == chunkCells)
             {
                 GrowChunk();
             }
-            int take = Math.Min(cells.Length - offset, ChunkCells - _currentChunkOffset);
+            int take = Math.Min(cells.Length - offset, chunkCells - _currentChunkOffset);
             Span<NativeVariant> slice = cells.Slice(offset, take);
             slice.CopyTo(_currentChunk.AsSpan(_currentChunkOffset, take));
             slice.Clear();
@@ -127,21 +159,22 @@ internal unsafe struct DaoGetRowsBuffer : IDisposable
     /// <see cref="CalcDb.Sql.SelectCursor.ReadBatch"/> can write owned <see cref="NativeVariant"/> values straight
     /// into the staging buffer without an intermediate copy (Perf-4). Returns <see langword="false"/> only when
     /// fewer than <paramref name="colCount"/> cells remain in the current chunk (or <paramref name="colCount"/>
-    /// exceeds <see cref="ChunkCells"/>). Pair a positive read with <see cref="CommitWritableSpan(int)"/>.
+    /// exceeds the active chunk size). Pair a positive read with <see cref="CommitWritableSpan(int)"/>.
     /// </summary>
     public bool TryGetWritableChunkSpan(int maxRows, int colCount, out Span<NativeVariant> destination, out int maxChunkRows)
     {
-        if (maxRows <= 0 || colCount <= 0 || colCount > ChunkCells)
+        int chunkCells = EffectiveChunkCells;
+        if (maxRows <= 0 || colCount <= 0 || colCount > chunkCells)
         {
             destination = default;
             maxChunkRows = 0;
             return false;
         }
-        if (_currentChunk is null || _currentChunkOffset == ChunkCells)
+        if (_currentChunk is null || _currentChunkOffset == chunkCells)
         {
             GrowChunk();
         }
-        int freeCells = ChunkCells - _currentChunkOffset;
+        int freeCells = chunkCells - _currentChunkOffset;
         int fitRows = freeCells / colCount;
         if (fitRows <= 0)
         {
@@ -172,10 +205,12 @@ internal unsafe struct DaoGetRowsBuffer : IDisposable
         {
             return;
         }
+        int shift = EffectiveChunkShift;
+        int mask = EffectiveChunkMask;
         for (int i = savedCount; i < _count; i++)
         {
-            int chunkIndex = i >> ChunkShift;
-            int offset = i & ChunkMask;
+            int chunkIndex = i >> shift;
+            int offset = i & mask;
             NativeVariant[] chunk = chunkIndex == 0 ? _firstChunk! : _extraChunks![chunkIndex - 1];
             DaoFieldValueCodec.ClearVariant(ref chunk[offset]);
         }
@@ -194,8 +229,8 @@ internal unsafe struct DaoGetRowsBuffer : IDisposable
             _currentChunkOffset = 0;
             return;
         }
-        int lastValidChunkIndex = (savedCount - 1) >> ChunkShift;
-        int usedInLastChunk = ((savedCount - 1) & ChunkMask) + 1;
+        int lastValidChunkIndex = (savedCount - 1) >> shift;
+        int usedInLastChunk = ((savedCount - 1) & mask) + 1;
         if (_extraChunks is not null)
         {
             for (int k = _extraChunks.Count - 1; k >= lastValidChunkIndex; k--)
@@ -222,12 +257,13 @@ internal unsafe struct DaoGetRowsBuffer : IDisposable
         {
             if (rows > 0 && colCount > 0 && _count > 0)
             {
+                int chunkCells = EffectiveChunkCells;
                 NativeVariant* dst = (NativeVariant*)SafeArrays.ElementPointer(array, 0, 0);
                 int remaining = _count;
                 int written = 0;
                 if (_firstChunk is not null)
                 {
-                    int toCopy = Math.Min(remaining, ChunkCells);
+                    int toCopy = Math.Min(remaining, chunkCells);
                     CopyChunk(_firstChunk, toCopy, dst);
                     written += toCopy;
                     remaining -= toCopy;
@@ -236,7 +272,7 @@ internal unsafe struct DaoGetRowsBuffer : IDisposable
                 {
                     for (int k = 0; k < _extraChunks.Count && remaining > 0; k++)
                     {
-                        int toCopy = Math.Min(remaining, ChunkCells);
+                        int toCopy = Math.Min(remaining, chunkCells);
                         CopyChunk(_extraChunks[k], toCopy, dst + written);
                         written += toCopy;
                         remaining -= toCopy;
@@ -256,7 +292,7 @@ internal unsafe struct DaoGetRowsBuffer : IDisposable
 
     private void GrowChunk()
     {
-        NativeVariant[] next = ArrayPool<NativeVariant>.Shared.Rent(ChunkCells);
+        NativeVariant[] next = ArrayPool<NativeVariant>.Shared.Rent(EffectiveChunkCells);
         if (_firstChunk is null)
         {
             _firstChunk = next;
@@ -283,10 +319,12 @@ internal unsafe struct DaoGetRowsBuffer : IDisposable
     {
         if (_count > 0)
         {
+            int shift = EffectiveChunkShift;
+            int mask = EffectiveChunkMask;
             for (int i = 0; i < _count; i++)
             {
-                int chunkIndex = i >> ChunkShift;
-                int offset = i & ChunkMask;
+                int chunkIndex = i >> shift;
+                int offset = i & mask;
                 NativeVariant[] chunk = chunkIndex == 0 ? _firstChunk! : _extraChunks![chunkIndex - 1];
                 DaoFieldValueCodec.ClearVariant(ref chunk[offset]);
             }

@@ -1967,7 +1967,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         int colCount = columns.Count;
         // r-q124-getrows-ceiling (table-cursors-ceilings-*, empty-bof-eof-precedence-*, deleted-row0-unshrunk-*):
         // x64 3035 threshold precedes empty/EOF/BOF 3021 and self-deleted row 0 across table cursors 1, 2, 4, 8.
-        if (DaoGetRowsRules.CheckCountCeiling(colCount, count, (code, msg) => Fail(code, msg), IsMdb, RecordsetType, _options, "table recordset") is { } ceilingFail)
+        if (DaoGetRowsRules.CheckCountCeiling(colCount, count, this, IsMdb, RecordsetType, _options, "table recordset") is { } ceilingFail)
         {
             return ceilingFail;
         }
@@ -1981,7 +1981,9 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         {
             Database.RefreshIfPageTimeoutExpired();
         }
-        using var buffer = new DaoGetRowsBuffer();
+        long requestedCells = (long)count * colCount;
+        int bufferHint = requestedCells > 0 && requestedCells < DaoGetRowsBuffer.ChunkCells ? (int)requestedCells : 0;
+        using var buffer = new DaoGetRowsBuffer(bufferHint);
         int rows = 0;
         while (rows < count && !Cursor.Eof)
         {

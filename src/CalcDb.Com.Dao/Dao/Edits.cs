@@ -124,6 +124,25 @@ internal sealed class UnpublishedChanges
     /// level changes written to that file are in the overlay and readable, so they are left out too; a change with no
     /// physical form, one of another file and one awaiting publication still count.
     /// </summary>
+    /// <summary>
+    /// O(workspaces) fast check whether <see cref="Visible"/> could possibly return <see langword="true"/> for any table
+    /// (returns <see langword="false"/> immediately when <paramref name="reader"/> has <c>Depth == 0</c> and no workspace
+    /// has <see cref="TransactionCoordinator.PendingPublication"/> entries, avoiding per-call source-cache lookups and
+    /// string comparisons on hot scan loops; v1.4.1 W225B).
+    /// </summary>
+    public bool HasAnyPotentialUnpublished(TransactionCoordinator reader)
+    {
+        for (int i = 0; i < _workspaces.Count; i++)
+        {
+            TransactionCoordinator w = _workspaces[i];
+            if ((ReferenceEquals(w, reader) && w.Depth > 0) || w.PendingPublication.Count > 0)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
     public bool Visible(TransactionCoordinator reader, string file, string table, MutationSemantics? own = null, PageCache? readsOverlayOf = null)
     {
         foreach (TransactionCoordinator w in _workspaces)
@@ -543,27 +562,27 @@ internal static unsafe class DaoLongValueChunks
             case NativeKind.Null:
                 return CallResult.OfScalar(VarType.Null, 0);
             case NativeKind.Text when daoType == 12:
-            {
-                string text = value.Text ?? "";
-                if (offset >= text.Length || bytes == 0)
                 {
-                    return CallResult.Of(OwnedVariant.FromText(""));
+                    string text = value.Text ?? "";
+                    if (offset >= text.Length || bytes == 0)
+                    {
+                        return CallResult.Of(OwnedVariant.FromText(""));
+                    }
+                    int take = Math.Min(bytes, text.Length - offset);
+                    return CallResult.OfOwnedBstr(Bstrs.FromUnits(take, (text, offset), static (dest, s) => s.text.AsSpan(s.offset, dest.Length).CopyTo(dest)));
                 }
-                int take = Math.Min(bytes, text.Length - offset);
-                return CallResult.OfOwnedBstr(Bstrs.FromUnits(take, (text, offset), static (dest, s) => s.text.AsSpan(s.offset, dest.Length).CopyTo(dest)));
-            }
             case NativeKind.LongBinary when daoType == 11:
-            {
-                byte[] raw = value.Bytes ?? [];
-                if (bytes == 0 || offset >= raw.Length)
                 {
-                    return CallResult.Of(OwnedVariant.TakeArray(0, VarType.UI1));
+                    byte[] raw = value.Bytes ?? [];
+                    if (bytes == 0 || offset >= raw.Length)
+                    {
+                        return CallResult.Of(OwnedVariant.TakeArray(0, VarType.UI1));
+                    }
+                    int take = Math.Min(bytes, raw.Length - offset);
+                    nint slice = SafeArrays.Create(VarType.UI1, (0, take));
+                    raw.AsSpan(offset, take).CopyTo(new Span<byte>(SafeArrays.ElementPointer(slice, 0), take));
+                    return CallResult.Of(OwnedVariant.TakeArray(slice, VarType.UI1));
                 }
-                int take = Math.Min(bytes, raw.Length - offset);
-                nint slice = SafeArrays.Create(VarType.UI1, (0, take));
-                raw.AsSpan(offset, take).CopyTo(new Span<byte>(SafeArrays.ElementPointer(slice, 0), take));
-                return CallResult.Of(OwnedVariant.TakeArray(slice, VarType.UI1));
-            }
             default:
                 return CallResult.Fail(Failure.NotModelled("NotModelled.GetChunkValue", $"Field.GetChunk of a {value.Kind} value of type {daoType} ({columnName}: not recorded)"));
         }

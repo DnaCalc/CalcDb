@@ -271,7 +271,17 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
     private readonly bool _isLazyUnorderedSnapshot;
     private readonly bool _canUseZeroCopyEpochSnapshot;
     private bool _isZeroCopyEpochSnapshot;
+    private bool _isDeferredViewSnapshot;
+    private ulong _deferredSnapshotExtentPages;
+    private RowReader? _deferredSnapshotReader;
     private readonly int _fastScalarStandCol;
+    private ComDatabaseSession _primarySession;
+    private PageCache _primaryCache;
+    private readonly bool _hasComplexColumn;
+    private bool _canUseDirectBaseRead;
+    private RowReader? _directBaseReader;
+    private readonly ColumnDescriptor[]? _directBaseColumns;
+    private int _directReaderOrdinal = -1;
     private List<LazySnapshotEpoch>? _snapshotEpochs;
     private int _snapshotCapturedCount;
     private int _lastIsolatedSnapshotOrdinal = -1;
@@ -475,6 +485,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         set
         {
             _selectOrdinalValue = value;
+            _directReaderOrdinal = -1;
             if (value > _maxVisitedOrdinal && !IsOnAddedRow)
             {
                 _maxVisitedOrdinal = value;
@@ -559,7 +570,8 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         IDisposable? linkedSnapshotScope = null,
         bool hasWhere = false,
         bool isRecordedMdbR109RecordCountShape = false,
-        ISqlTempStore? tempStore = null) : base(Decl, Vtable, database.Engine, "DAO.Recordset", new ConnectionPointHub())
+        ISqlTempStore? tempStore = null,
+        ColumnDescriptor[]? simpleBaseColumns = null) : base(Decl, Vtable, database.Engine, "DAO.Recordset", new ConnectionPointHub())
     {
         Database = database;
         Plan = plan;
@@ -586,13 +598,15 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         _derivedSpec = derivedSpec;
         _isDerived = isDerived;
         _name = name ?? "";
-        _openLevels = [.. database.Workspace.Transactions.Frames];
-        ComDatabaseSession primarySession = PrimarySession;
-        _openOverlay = database.Workspace.Transactions.OverlayOf(primarySession.Cache);
+        _openLevels = database.Workspace.Transactions.Depth == 0 ? [] : [.. database.Workspace.Transactions.Frames];
+        ComDatabaseSession primarySession = ResolvePrimarySessionDirect();
+        _primarySession = primarySession;
+        _primaryCache = primarySession.Cache;
+        _openOverlay = database.Workspace.Transactions.OverlayOf(_primaryCache);
         _snapshotView = snapshotView;
         _snapshotOverlay = snapshotOverlay;
         _linkedSnapshotScope = linkedSnapshotScope;
-        _openPublishedSerial = primarySession.Cache.PublishedSerial;
+        _openPublishedSerial = _primaryCache.PublishedSerial;
         _isSingleTableRowSelect = singleTableRowSelect;
         _hasOrderBy = hasOrderBy;
         _hasWhere = hasWhere;
@@ -621,11 +635,27 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             && !SelectRoute.ProjectsMemoOrOle(plan);
         FromTempQueryDef = fromTempQueryDef;
         HasFixedCrosstabPivotIn = hasFixedCrosstabPivotIn;
+        bool allSimpleBase = simpleBaseColumns is not null
+            ? simpleBaseColumns.Length == cursor.Columns.Count && simpleBaseColumns.Length > 0
+            : AllSimpleBaseColumns(cursor.Columns);
+        _hasComplexColumn = !allSimpleBase && HasAnyComplexColumn(cursor.Columns);
+        _directBaseColumns = simpleBaseColumns;
+        _directBaseReader = singleTableRowSelect ? ((IExpressionRow)cursor).Source(0) as RowReader : null;
+        _canUseDirectBaseRead = singleTableRowSelect
+            && allSimpleBase
+            && _directBaseReader is not null
+            && !database.Sql.HasLinkedTargetSessions;
+        _isDeferredViewSnapshot = snapshotView is not null
+            && snapshotOverlay is null
+            && _canUseDirectBaseRead;
+        _deferredSnapshotExtentPages = _isDeferredViewSnapshot
+            ? Math.Max(primarySession.PageCount, _primaryCache.KnownExtentPages)
+            : 0;
         _canUseZeroCopyEpochSnapshot = _isLazyUnorderedSnapshot
             && singleTableRowSelect
             && plan.Sources.Count == 1
             && plan.Sources[0].Table is not null
-            && AllSimpleBaseColumns(cursor.Columns);
+            && allSimpleBase;
         _isZeroCopyEpochSnapshot = _canUseZeroCopyEpochSnapshot;
         _fastScalarStandCol = FindZeroAllocStandColumn(cursor.Columns);
         _snapshotEpochs = _isZeroCopyEpochSnapshot ? [] : null;
@@ -1228,7 +1258,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 return CallResult.Fail(Failure.NotModelled("NotModelled.Edit.SnapshotAfterPublish", $"{FormatMemberName(prefix, member)}: a row-backed SELECT snapshot after a write was published to its Database (not recorded)"));
             }
         }
-        if (Plan.Sources.Count > 0)
+        if (Plan.Sources.Count > 0 && Database.Engine.Changes.HasAnyPotentialUnpublished(Database.Workspace.Transactions))
         {
             SourceCacheEntry[] cache = EnsureSourceCache();
             for (int i = 0; i < cache.Length; i++)
@@ -2624,6 +2654,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
 
     private MoveOutcome StepCursorFirstNonDeleted(out int rawOrdinal)
     {
+        _directReaderOrdinal = -1;
         Database.Sql.ClearLastLinkedError();
         rawOrdinal = 0;
         MoveOutcome outcome = Cursor.MoveFirst();
@@ -2640,6 +2671,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
 
     private MoveOutcome StepCursorLastNonDeleted(out int rawOrdinal)
     {
+        _directReaderOrdinal = -1;
         Database.Sql.ClearLastLinkedError();
         MoveOutcome outcome = Cursor.MoveLast();
         rawOrdinal = (int)Math.Max(0, Cursor.RecordCount - 1);
@@ -2656,6 +2688,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
 
     private MoveOutcome StepCursorNextNonDeleted(ref int rawOrdinal)
     {
+        _directReaderOrdinal = -1;
         Database.Sql.ClearLastLinkedError();
         MoveOutcome outcome = Cursor.MoveNext();
         while (outcome is MoveOutcome.Moved or MoveOutcome.ReachedBoundary
@@ -2671,6 +2704,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
 
     private MoveOutcome StepCursorPreviousNonDeleted(ref int rawOrdinal)
     {
+        _directReaderOrdinal = -1;
         Database.Sql.ClearLastLinkedError();
         MoveOutcome outcome = Cursor.MovePrevious();
         while (outcome is MoveOutcome.Moved or MoveOutcome.ReachedBoundary
@@ -3035,6 +3069,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
 
     private CallResult MoveCursorToOrdinal(int target)
     {
+        _directReaderOrdinal = -1;
         Database.Sql.ClearLastLinkedError();
         if (Cursor.TryJumpToObserved(target))
         {
@@ -3184,6 +3219,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         }
 
         DiscardPendingFindEdits();
+        _directReaderOrdinal = -1;
         if (isEffectivelyEmpty)
         {
             _noMatch = true;
@@ -3526,27 +3562,38 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
     {
         matched = false;
         failureResult = null;
+        RowReader? isolatedFindReader = null;
         if (_isSingleTableRowSelect)
         {
-            // Position SelectCursor's underlying RowReader onto the current ordinal unconditionally before criteria.Test
-            // (CurrentCursorSingleTableRowId calls Cursor.Read -> Stand(row)); short-circuiting when _deletedRows is null
-            // would leave _readers[0] positioned at whatever row was last read or scanned.
-            RowId? currentRowId = CurrentCursorSingleTableRowId(out bool externallyDeleted);
-            if (externallyDeleted)
+            if (_isDeferredViewSnapshot && _primaryCache.PublishedSerial != _openPublishedSerial)
             {
-                // evidence/r-q119-dao-find-seek-recovery/find-sql-and-deleted-accdb, find-sql-and-deleted-mdb (rsSql):
-                // A row deleted externally before a lazy dynaset keyset ever populated past row 0 is absent from the
-                // populated keyset (decreasing RecordCount and shifting later AbsolutePositions).
-                if (!_familyPopulatedHere && RecordsetType == 2 && ord > 0 && (_deletedOrdinals ??= []).Add(ord))
+                if (!TryResolveDeferredViewReaderForCurrentCursorPosition(out isolatedFindReader) || isolatedFindReader is null)
                 {
-                    _deletedBaseCount++;
+                    return false;
                 }
-                return false;
             }
-            if ((_deletedOrdinals is { Count: > 0 } && _deletedOrdinals.Contains(ord))
-                || (currentRowId is { } rid && _deletedRows is { Count: > 0 } && _deletedRows.Contains(rid)))
+            else
             {
-                return false;
+                // Position SelectCursor's underlying RowReader onto the current ordinal unconditionally before criteria.Test
+                // (CurrentCursorSingleTableRowId calls Cursor.Read -> Stand(row)); short-circuiting when _deletedRows is null
+                // would leave _readers[0] positioned at whatever row was last read or scanned.
+                RowId? currentRowId = CurrentCursorSingleTableRowId(out bool externallyDeleted);
+                if (externallyDeleted)
+                {
+                    // evidence/r-q119-dao-find-seek-recovery/find-sql-and-deleted-accdb, find-sql-and-deleted-mdb (rsSql):
+                    // A row deleted externally before a lazy dynaset keyset ever populated past row 0 is absent from the
+                    // populated keyset (decreasing RecordCount and shifting later AbsolutePositions).
+                    if (!_familyPopulatedHere && RecordsetType == 2 && ord > 0 && (_deletedOrdinals ??= []).Add(ord))
+                    {
+                        _deletedBaseCount++;
+                    }
+                    return false;
+                }
+                if ((_deletedOrdinals is { Count: > 0 } && _deletedOrdinals.Contains(ord))
+                    || (currentRowId is { } rid && _deletedRows is { Count: > 0 } && _deletedRows.Contains(rid)))
+                {
+                    return false;
+                }
             }
         }
         else
@@ -3569,7 +3616,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 }
             }
         }
-        var projectedRow = new SelectProjectedRow(Cursor);
+        var projectedRow = new SelectProjectedRow(Cursor, isolatedFindReader);
         RowTest tested = criteria.Test(projectedRow);
         if (projectedRow.SawDeletedRow)
         {
@@ -4397,12 +4444,13 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         public override bool LeadsIndex(ColumnBinding field) => _indexedFirst.Contains((field.Source, field.Column.PhysicalNumber));
     }
 
-    private sealed class SelectProjectedRow(SelectCursor cursor) : IExpressionRow
+    private sealed class SelectProjectedRow(SelectCursor cursor, RowReader? source0Override = null) : IExpressionRow
     {
         public bool SawDeletedRow { get; private set; }
         public SqlFailure? ReadFailure { get; private set; }
 
-        public IRecordCursor? Source(int source) => ((IExpressionRow)cursor).Source(source);
+        public IRecordCursor? Source(int source) =>
+            source == 0 && source0Override is not null ? source0Override : ((IExpressionRow)cursor).Source(source);
 
         public NativeVariant Slot(int slot)
         {
@@ -4657,6 +4705,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
 
     private CallResult Moved(MoveOutcome outcome, bool fromMoveNext = false)
     {
+        _directReaderOrdinal = -1;
         _readsNullAfterAddNewRollback = false;
         if (Cursor.FetchFailure is { } fetch)
         {
@@ -5098,7 +5147,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         int colCount = Cursor.Columns.Count;
         // r-q124-getrows-ceiling (select-3035-cursors-*, select-options256-and-midband-*, empty-bof-eof-precedence-*, deleted-row0-unshrunk-*):
         // x64 3035 threshold precedes empty/EOF/BOF 3021 and self-deleted row 0 across SELECT cursors 2, 4, 8 and Options 0/256.
-        if (DaoGetRowsRules.CheckCountCeiling(colCount, count, (code, msg) => Fail(code, msg), IsMdb, RecordsetType, _options, "SELECT") is { } ceilingFail)
+        if (DaoGetRowsRules.CheckCountCeiling(colCount, count, this, IsMdb, RecordsetType, _options, "SELECT") is { } ceilingFail)
         {
             return ceilingFail;
         }
@@ -5146,6 +5195,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         {
             return CallResult.Fail(Failure.NotModelled("NotModelled.GetRowsFetchFailure", "GetRows after a WHERE fetch failure (not recorded)"));
         }
+        _directReaderOrdinal = -1;
         // Hoist dbPageTimeout check once per GetRows call (v1.3.1 Perf-1) rather than per cell.
         if (CanRefreshPageTimeout)
         {
@@ -5157,8 +5207,8 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         // Gate 4 Finding 1 & 2: require _snapshotRows is null (respecting RegisterView fallback isolation) and disable
         // for 1-column non-scalar SELECTs (Text/Memo/Binary/OLE/Guid/DT2) so column 0 is never double-decoded.
         int fastStandCol = _fastScalarStandCol;
-        bool canUseFastBaseRowPath = _isSingleTableRowSelect
-            && ((IExpressionRow)Cursor).Source(0) is RowReader
+        IReadOnlyList<ResultColumn> resultColumns = Cursor.Columns;
+        bool canUseFastBaseRowPath = _canUseDirectBaseRead
             && _snapshotRows is null
             && !Database.Sql.HasLinkedTargetSessions
             && AfterRollbackState == SelectAfterRollback.None
@@ -5169,19 +5219,9 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             && !ReadsNullAfterAddNewRollback
             && !IsAppendOnly
             && !_keyset.HasLiveAddedRows
-            && AllSimpleBaseColumns(Cursor.Columns)
             && (fastStandCol >= 0 || colCount > 1)
             && TransactionRefusal("Field.Value") is null;
-        ColumnDescriptor[]? fastColumns = null;
-        IReadOnlyList<ResultColumn> resultColumns = Cursor.Columns;
-        if (canUseFastBaseRowPath)
-        {
-            fastColumns = new ColumnDescriptor[colCount];
-            for (int c = 0; c < colCount; c++)
-            {
-                fastColumns[c] = resultColumns[c].SourceColumn!.Column;
-            }
-        }
+        ColumnDescriptor[]? fastColumns = _directBaseColumns;
         bool hasAccdbSnapshotOleColumn = false;
         bool canUseCursorBulkPath = !canUseFastBaseRowPath
             && Plan.HostContext is null
@@ -5203,7 +5243,9 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             && !(Plan.IsUnion && colCount == 1 && !IsMdb && !_hasOrderBy && RecordsetType == 4)
             && TransactionRefusal("Field.Value") is null
             && IsBulkCursorReadable(resultColumns, IsMdb, RecordsetType, out hasAccdbSnapshotOleColumn);
-        using var buffer = new DaoGetRowsBuffer();
+        long requestedCells = (long)count * colCount;
+        int bufferHint = requestedCells > 0 && requestedCells < DaoGetRowsBuffer.ChunkCells ? (int)requestedCells : 0;
+        using var buffer = new DaoGetRowsBuffer(bufferHint);
         int rows = 0;
         if (canUseCursorBulkPath)
         {
@@ -5369,6 +5411,8 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             bool rowFailed = false;
             bool skipDeletedRow = false;
             RowReader? fastRowReader = null;
+            bool hasStandScalar = false;
+            NativeVariant standScalarValue = default;
             bool useFastForThisRow = canUseFastBaseRowPath && !IsOnAddedRow;
             if (useFastForThisRow)
             {
@@ -5379,14 +5423,38 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 else
                 {
                     int standIndex = fastStandCol >= 0 ? fastStandCol : 0;
-                    _ = Cursor.Read(standIndex, out _, out _);
-                    fastRowReader = ((IExpressionRow)Cursor).Source(0) as RowReader;
+                    if (Cursor.Read(standIndex, out NativeVariant stoodValue, out _))
+                    {
+                        fastRowReader = _directBaseReader;
+                        // W225B: reuse the fixed-width scalar already decoded while standing RowReader so
+                        // fastStandCol is never decoded twice per row (11 -> 10 isam.field.decodes on 10-col Wide100k).
+                        if (fastStandCol >= 0)
+                        {
+                            hasStandScalar = true;
+                            standScalarValue = stoodValue;
+                        }
+                    }
+                    else
+                    {
+                        fastRowReader = null;
+                    }
                 }
             }
             for (int c = 0; c < colCount; c++)
             {
+                if (hasStandScalar && c == fastStandCol)
+                {
+                    buffer.Add(standScalarValue);
+                    continue;
+                }
                 CallResult cell = useFastForThisRow && fastRowReader is not null
-                    ? DaoFieldValueCodec.ReadSelectBaseColumnFromReader(fastRowReader, fastColumns![c], resultColumns[c], this, fromCollect: false, fromGetRows: true)
+                    ? DaoFieldValueCodec.ReadSelectBaseColumnFromReader(
+                        fastRowReader,
+                        fastColumns is not null ? fastColumns[c] : resultColumns[c].SourceColumn!.Column,
+                        resultColumns[c],
+                        this,
+                        fromCollect: false,
+                        fromGetRows: true)
                     : SelectFieldObject.ReadValue(this, c, fromGetRows: true);
                 if (cell.Failure is { } failure)
                 {
@@ -5924,11 +5992,27 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         }
         SelectCursor previousCursor = Cursor;
         ISqlTempStore? previousTempStore = _tempStore;
+        RowReader? previousDeferredSnapshotReader = _deferredSnapshotReader;
         PrivateOverlay? previousSnapshotOverlay = _snapshotOverlay;
         ReadView? previousSnapshotView = _snapshotView;
         IDisposable? previousLinkedScope = _linkedSnapshotScope;
-        ComDatabaseSession primarySession = PrimarySession;
+        ComDatabaseSession primarySession = ResolvePrimarySessionDirect();
+        _primarySession = primarySession;
+        _primaryCache = primarySession.Cache;
         Cursor = next;
+        _directBaseReader = _isSingleTableRowSelect ? ((IExpressionRow)next).Source(0) as RowReader : null;
+        _canUseDirectBaseRead = _isSingleTableRowSelect
+            && _directBaseReader is not null
+            && !Database.Sql.HasLinkedTargetSessions
+            && (_directBaseColumns is not null || AllSimpleBaseColumns(next.Columns));
+        _directReaderOrdinal = -1;
+        _deferredSnapshotReader = null;
+        _isDeferredViewSnapshot = nextSnapshotView is not null
+            && nextSnapshotOverlay is null
+            && _canUseDirectBaseRead;
+        _deferredSnapshotExtentPages = _isDeferredViewSnapshot
+            ? Math.Max(primarySession.PageCount, _primaryCache.KnownExtentPages)
+            : 0;
         _tempStore = nextTempStore;
         _snapshotView = nextSnapshotView;
         _snapshotOverlay = nextSnapshotOverlay;
@@ -5978,6 +6062,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         _selectOrdinal = next.Bof || next.Eof ? -1 : 0;
         ClearSnapshotRows();
         CaptureNewlyPopulatedSnapshotRows(_selectOrdinal);
+        previousDeferredSnapshotReader?.Dispose();
         previousCursor.Dispose();
         previousTempStore?.Dispose();
         previousLinkedScope?.Dispose();
@@ -6007,6 +6092,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
     /// <summary>MoveFirst/MoveLast/MoveNext/MovePrevious/Move discard any pending Edit or AddNew (CUR-EDIT, option-join-addnew-delete #33).</summary>
     private CallResult? DiscardPendingEdit()
     {
+        _directReaderOrdinal = -1;
         _lockEditsChangedDuringEdit = false;
         if (_frame is { } frame)
         {
@@ -6231,6 +6317,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
     {
         if (invalidateChild)
         {
+            _directReaderOrdinal = -1;
             DiscardComplexChildStage();
             _childRowToken++;
             _readsNullAfterAddNewRollback = false;
@@ -6448,7 +6535,72 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         return Database.Session;
     }
 
-    internal ComDatabaseSession PrimarySession => Plan.Sources.Count > 0 ? SessionOfSource(0, out _) : Database.Session;
+    private ComDatabaseSession ResolvePrimarySessionDirect()
+    {
+        if (Database.Sql.HasLinkedTargetSessions
+            && Plan.Sources.Count > 0
+            && Plan.Sources[0].Table is { } table
+            && Database.Sql.TryGetLinkedTarget(table, out ComDatabaseSession? linkedSession, out _)
+            && linkedSession is not null)
+        {
+            return linkedSession;
+        }
+        return Database.Session;
+    }
+
+    internal ComDatabaseSession PrimarySession => !Database.Sql.HasLinkedTargetSessions
+        ? Database.Session
+        : (Plan.Sources.Count > 0 ? SessionOfSource(0, out _) : Database.Session);
+
+    internal bool HasComplexColumn => _hasComplexColumn;
+
+    private static bool HasAnyComplexColumn(IReadOnlyList<ResultColumn> columns)
+    {
+        for (int i = 0; i < columns.Count; i++)
+        {
+            if (columns[i] is { Origin: ColumnOrigin.BaseColumn, SourceColumn.Column.TypeCode: NativeTypes.Complex })
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    internal bool TryReadDirectBaseColumn(int ordinal, bool fromCollect, bool fromGetRows, out CallResult result)
+    {
+        if (_canUseDirectBaseRead
+            && _snapshotRows is null
+            && _directReaderOrdinal == _selectOrdinal
+            && _selectOrdinal >= 0
+            && _directBaseReader is { Current: not null } reader)
+        {
+            ResultColumn readColumn = Cursor.Columns[ordinal];
+            ColumnDescriptor col = _directBaseColumns is not null
+                ? _directBaseColumns[ordinal]
+                : readColumn.SourceColumn!.Column;
+            result = DaoFieldValueCodec.ReadSelectBaseColumnFromReader(
+                reader,
+                col,
+                readColumn,
+                this,
+                fromCollect,
+                fromGetRows);
+            return true;
+        }
+        result = default;
+        return false;
+    }
+
+    internal void NoteDirectBaseReaderPositioned()
+    {
+        if (_canUseDirectBaseRead
+            && _snapshotRows is null
+            && _selectOrdinal >= 0
+            && _directBaseReader is { Current: not null })
+        {
+            _directReaderOrdinal = _selectOrdinal;
+        }
+    }
 
     private string SourceDatabaseName(int sourceIndex, ComDatabaseSession session, CatalogEntry? entry, out string tableName)
     {
@@ -8623,15 +8775,82 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         return rid;
     }
 
+    private bool TryResolveDeferredViewReaderForCurrentCursorPosition(out RowReader? reader)
+    {
+        reader = null;
+        if (!_isDeferredViewSnapshot || _snapshotView is null || _primaryCache.PublishedSerial == _openPublishedSerial)
+        {
+            return false;
+        }
+        int standIndex = _fastScalarStandCol >= 0 ? _fastScalarStandCol : 0;
+        _ = Cursor.Read(standIndex, out _, out _);
+        if (_directBaseReader?.Current is not { } rid)
+        {
+            return false;
+        }
+        return TryOpenAndPositionDeferredViewReader(rid, out reader);
+    }
+
+    private bool TryOpenAndPositionDeferredViewReader(RowId rid, out RowReader? reader)
+    {
+        reader = null;
+        if (_snapshotView is null)
+        {
+            return false;
+        }
+        _snapshotOverlay ??= _primaryCache.CreateOverlay(EngineState.NextLocker(), _snapshotView);
+        if (_deferredSnapshotReader is null)
+        {
+            TableDefinition table = Plan.Sources[0].Table!;
+            _deferredSnapshotReader = RowReader.Open(
+                new PageSource(_primaryCache, _snapshotOverlay),
+                _primarySession.Format,
+                table,
+                _deferredSnapshotExtentPages,
+                out _);
+            if (_deferredSnapshotReader is null)
+            {
+                return false;
+            }
+            _deferredSnapshotReader.QueryTextRoundTrip = true;
+        }
+        _deferredSnapshotReader.Position(rid);
+        reader = _deferredSnapshotReader;
+        return true;
+    }
+
     private bool TryResolveIsolatedSnapshotReaderForCurrentRow(out RowReader? reader)
     {
         reader = null;
+        if (_isDeferredViewSnapshot)
+        {
+            if (_primaryCache.PublishedSerial == _openPublishedSerial
+                || IsAtBof
+                || IsAtEof
+                || _selectOrdinal < 0)
+            {
+                return false;
+            }
+            if (ResolveIsolatedSnapshotRowId() is not { } deferredRid)
+            {
+                return false;
+            }
+            return TryOpenAndPositionDeferredViewReader(deferredRid, out reader);
+        }
         if (!_isZeroCopyEpochSnapshot
-            || _snapshotEpochs is not { Count: > 0 }
+            || _snapshotEpochs is not { Count: > 0 } epochs
             || IsAtBof
             || IsAtEof
             || _selectOrdinal < 0
             || _selectOrdinal >= _snapshotCapturedCount)
+        {
+            return false;
+        }
+        // W225B fast path: uncontested single-epoch lazy snapshot whose serial still matches the live cache never
+        // needs FindSnapshotEpoch / EnsureSourceCache / isolated ReadView positioning.
+        if (epochs.Count == 1
+            && !Database.Sql.HasLinkedTargetSessions
+            && epochs[0].PublishedSerial == _primaryCache.PublishedSerial)
         {
             return false;
         }
@@ -8663,6 +8882,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             {
                 return false;
             }
+            epoch.Reader.QueryTextRoundTrip = true;
         }
         epoch.Reader.Position(rid);
         reader = epoch.Reader;
@@ -8671,6 +8891,24 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
 
     internal bool TryReadIsolatedLazySnapshotCell(int ordinal, bool fromCollect, bool fromGetRows, out CallResult result)
     {
+        if (!_isZeroCopyEpochSnapshot && !_isDeferredViewSnapshot)
+        {
+            result = default;
+            return false;
+        }
+        if (_isDeferredViewSnapshot && _primaryCache.PublishedSerial == _openPublishedSerial)
+        {
+            result = default;
+            return false;
+        }
+        if (_isZeroCopyEpochSnapshot
+            && _snapshotEpochs is { Count: 1 } epochs
+            && !Database.Sql.HasLinkedTargetSessions
+            && epochs[0].PublishedSerial == _primaryCache.PublishedSerial)
+        {
+            result = default;
+            return false;
+        }
         if (TryResolveIsolatedSnapshotReaderForCurrentRow(out RowReader? reader) && reader is not null)
         {
             ResultColumn readColumn = Cursor.Columns[ordinal];
@@ -8824,6 +9062,11 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             _lostCurrentAfterWhereFailure = false;
             _seeChangesRow = null;
             _seeChangesValues = null;
+            _deferredSnapshotReader?.Dispose();
+            _deferredSnapshotReader = null;
+            _isDeferredViewSnapshot = false;
+            _directBaseReader = null;
+            _directReaderOrdinal = -1;
             ClearSnapshotRows();
             Cursor.Dispose();
             _tempStore?.Dispose();
@@ -10579,7 +10822,8 @@ internal sealed unsafe class SelectFieldObject : DaoObject
             // fails 3021 ("No current record.") from DAO.Field with IErrorInfo.
             return CallResult.Fail(Failure.Dao(3021, "DAO.Field", DaoErrors.NoCurrentRecord) with { PublishesErrorInfo = true });
         }
-        if (recordset.Cursor.Columns[ordinal] is { Origin: ColumnOrigin.BaseColumn, SourceColumn: { } complexSc }
+        if (recordset.HasComplexColumn
+            && recordset.Cursor.Columns[ordinal] is { Origin: ColumnOrigin.BaseColumn, SourceColumn: { } complexSc }
             && complexSc.Column.TypeCode == NativeTypes.Complex)
         {
             int? initialFkId;
@@ -10647,34 +10891,34 @@ internal sealed unsafe class SelectFieldObject : DaoObject
                 getParentStage: () => recordset.CurrentComplexChildStage,
                 getOrCreateParentStage: recordset.GetOrCreateComplexChildStage);
         }
-        if (recordset.Cursor.Columns[ordinal] is { Origin: ColumnOrigin.BaseColumn, SourceColumn: { } sc }
-            && recordset.FrameForSourceIfEditing(sc.SourceIndex) is { } frame)
-        {
-            if (fromCollect)
-            {
-                // evidence/r-q93-ready-gate/expr-financial-math-bitexact-and-notmodelled-accdb/r-q93-ready-gate.expr-financial-math-bitexact-and-notmodelled-accdb.b4ce3ced09.a1.json
-                // (calls 234..254): single-table ACCDB SELECT dynaset (type 2, non-appendOnly) AddNew Collect GET
-                // reads VT_NULL or evaluated DefaultValue before put, staged values after put, and restores row on CancelUpdate.
-                bool recordedCollectEdit = recordset.IsSingleTableRowSelect
-                    && sc.SourceIndex == 0
-                    && (frame.Mode == EditMode.Edit
-                        || (frame.Mode == EditMode.AddNew && recordset.RecordsetType == 2 && !recordset.IsMdb && !recordset.IsAppendOnly));
-                if (!recordedCollectEdit)
-                {
-                    return CallResult.Fail(Failure.NotModelled("NotModelled.CollectDuringEdit", "Recordset.Collect while an edit is pending outside single-table Edit or ACCDB dynaset AddNew on a SELECT recordset (not recorded)"));
-                }
-                FieldResult buffered = frame.Read(sc.Column);
-                if (!buffered.Succeeded
-                    || (sc.Column.TypeCode == NativeTypes.Numeric && sc.Column.CalculatedResultType is null && sc.Column.NumericPrecision == 38 && buffered.Value.Kind != NativeKind.Null))
-                {
-                    return CallResult.Fail(Failure.NotModelled("NotModelled.CollectDuringEditFailure", $"Recordset.Collect read failure during {frame.Mode} on column {sc.Column.Name} (not recorded)"));
-                }
-                return FieldObject.Published(buffered, sc.Column);
-            }
-            return FieldObject.Published(frame.Read(sc.Column), sc.Column);
-        }
         if (recordset.HasPendingEdit)
         {
+            if (recordset.Cursor.Columns[ordinal] is { Origin: ColumnOrigin.BaseColumn, SourceColumn: { } sc }
+                && recordset.FrameForSourceIfEditing(sc.SourceIndex) is { } frame)
+            {
+                if (fromCollect)
+                {
+                    // evidence/r-q93-ready-gate/expr-financial-math-bitexact-and-notmodelled-accdb/r-q93-ready-gate.expr-financial-math-bitexact-and-notmodelled-accdb.b4ce3ced09.a1.json
+                    // (calls 234..254): single-table ACCDB SELECT dynaset (type 2, non-appendOnly) AddNew Collect GET
+                    // reads VT_NULL or evaluated DefaultValue before put, staged values after put, and restores row on CancelUpdate.
+                    bool recordedCollectEdit = recordset.IsSingleTableRowSelect
+                        && sc.SourceIndex == 0
+                        && (frame.Mode == EditMode.Edit
+                            || (frame.Mode == EditMode.AddNew && recordset.RecordsetType == 2 && !recordset.IsMdb && !recordset.IsAppendOnly));
+                    if (!recordedCollectEdit)
+                    {
+                        return CallResult.Fail(Failure.NotModelled("NotModelled.CollectDuringEdit", "Recordset.Collect while an edit is pending outside single-table Edit or ACCDB dynaset AddNew on a SELECT recordset (not recorded)"));
+                    }
+                    FieldResult buffered = frame.Read(sc.Column);
+                    if (!buffered.Succeeded
+                        || (sc.Column.TypeCode == NativeTypes.Numeric && sc.Column.CalculatedResultType is null && sc.Column.NumericPrecision == 38 && buffered.Value.Kind != NativeKind.Null))
+                    {
+                        return CallResult.Fail(Failure.NotModelled("NotModelled.CollectDuringEditFailure", $"Recordset.Collect read failure during {frame.Mode} on column {sc.Column.Name} (not recorded)"));
+                    }
+                    return FieldObject.Published(buffered, sc.Column);
+                }
+                return FieldObject.Published(frame.Read(sc.Column), sc.Column);
+            }
             if (fromCollect)
             {
                 return CallResult.Fail(Failure.NotModelled("NotModelled.CollectDuringEdit", "Recordset.Collect while an edit is pending on a SELECT recordset (not recorded)"));
@@ -10724,12 +10968,24 @@ internal sealed unsafe class SelectFieldObject : DaoObject
         {
             return isolatedResult;
         }
+        if (recordset.TryReadDirectBaseColumn(ordinal, fromCollect, fromGetRows, out CallResult directResult))
+        {
+            return directResult;
+        }
         NativeVariant value;
         SqlFailure? failure;
-        recordset.Database.Sql.ClearLastLinkedError();
-        bool readOk = recordset.TryReadLazySnapshotCell(ordinal, out value, out failure)
+        if (recordset.Database.Sql.HasLinkedTargetSessions)
+        {
+            recordset.Database.Sql.ClearLastLinkedError();
+        }
+        bool usedLazySnapshotRows = recordset.TryReadLazySnapshotCell(ordinal, out value, out failure);
+        bool readOk = usedLazySnapshotRows
             ? failure is null
             : recordset.Cursor.Read(ordinal, out value, out failure);
+        if (readOk && !usedLazySnapshotRows)
+        {
+            recordset.NoteDirectBaseReaderPositioned();
+        }
         if (!readOk)
         {
             if (SelectRoute.TryLinkedTargetFailure(
