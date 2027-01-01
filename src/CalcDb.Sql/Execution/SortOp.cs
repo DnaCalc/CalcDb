@@ -564,7 +564,104 @@ public sealed unsafe class SortOp : IPhysicalOperator
         failure = null;
         BoundSelect plan = host.Plan;
         int k = plan.Order.Count;
-        var keys = new List<NativeVariant>(rows.Count * k);
+        int rowCount = rows.Count;
+
+        // Wave W225 fast path: single bare non-calculated Long ORDER BY key on a single base table (e.g. Q_ByCategory
+        // ORDER BY ItemId in qdf-param-loop-1000). Reads directly via RowReader without allocating ExpressionEvaluator,
+        // List<NativeVariant>, or int[] order when rows are already strictly ordered (or distinct non-null Longs).
+        if (k == 1
+            && plan.Top is null
+            && rowCount > 0
+            && plan.Sources.Count == 1
+            && plan.Sources[0].Subquery is null
+            && plan.Tree is null
+            && !plan.Grouped
+            && host.Readers.Length == 1
+            && host.Readers[0] is { } fastReader)
+        {
+            OrderKey ord0 = plan.Order[0];
+            int oc0 = ord0.OutputColumnIndex;
+            bool isConstOrd0 = oc0 >= 0 && oc0 < host.Constants.Length && host.Constants[oc0].Vt != (ushort)VarType.Empty;
+            bool isVolatileOrd0 = oc0 >= 0 && oc0 < plan.ColumnList.Count && Family2ExecutionHelpers.IsVolatileOrExternalColumn(plan.ColumnList[oc0]);
+            if (!isConstOrd0
+                && !isVolatileOrd0
+                && !ord0.CoerceToText
+                && !ord0.MemoPrefix
+                && !ord0.IsGuid
+                && ord0.Program.BareField is { Source: 0, Column: { CalculatedResultType: null, TypeCode: NativeTypes.Long } longCol })
+            {
+                int[]? rentedKeys = rowCount > 64 ? new int[rowCount] : null;
+                Span<int> fastKeys = rentedKeys is not null ? rentedKeys : stackalloc int[rowCount];
+                bool desc = ord0.Descending;
+                bool allNonNullOk = true;
+                bool strictlyOrdered = true;
+                int prevKey = 0;
+
+                for (int r = 0; r < rowCount; r++)
+                {
+                    ResultRow rr = rows[r];
+                    if (rr.Tuple >= 0 || rr.Group >= 0)
+                    {
+                        allNonNullOk = false;
+                        break;
+                    }
+                    fastReader.Position(rr.Root);
+                    FieldResult fr = fastReader.Read(longCol);
+                    if (!fr.Succeeded || fr.Value.Kind != NativeKind.Long)
+                    {
+                        allNonNullOk = false;
+                        break;
+                    }
+                    int val = (int)fr.Value.Integer;
+                    fastKeys[r] = val;
+                    if (r > 0 && strictlyOrdered && (desc ? val >= prevKey : val <= prevKey))
+                    {
+                        strictlyOrdered = false;
+                    }
+                    prevKey = val;
+                }
+
+                if (allNonNullOk && strictlyOrdered)
+                {
+                    if (rows.Capacity > Math.Max(64, rowCount * 2))
+                    {
+                        rows.TrimExcess();
+                    }
+                    host.ClearSortedColumnCache();
+                    return new CursorSortResult(plan, rows, topAlreadyCut: false, allOrderKeysEqual: false);
+                }
+                if (allNonNullOk && rowCount > 1)
+                {
+                    int[] sortKeys = rentedKeys ?? fastKeys.ToArray();
+                    int[] sortIdx = new int[rowCount];
+                    for (int i = 0; i < rowCount; i++)
+                    {
+                        sortIdx[i] = i;
+                    }
+                    Array.Sort(sortKeys, sortIdx);
+                    bool allDistinct = true;
+                    for (int i = 1; i < rowCount; i++)
+                    {
+                        if (sortKeys[i] == sortKeys[i - 1])
+                        {
+                            allDistinct = false;
+                            break;
+                        }
+                    }
+                    if (allDistinct)
+                    {
+                        if (desc)
+                        {
+                            Array.Reverse(sortIdx);
+                        }
+                        host.ClearSortedColumnCache();
+                        return new CursorSortResult(plan, ReorderRows(rows, sortIdx), topAlreadyCut: false, allOrderKeysEqual: false);
+                    }
+                }
+            }
+        }
+
+        var keys = new List<NativeVariant>(rowCount * k);
         Dictionary<int, NativeVariant[]>? sortRawKeyCache = null;
         Dictionary<int, bool[]>? sortRawKeyIsDt2 = null;
         Dictionary<int, bool[]>? sortRowPopulated = null;
@@ -690,7 +787,6 @@ public sealed unsafe class SortOp : IPhysicalOperator
             SelectProjectionCoercer.DisposeEvaluators(orderKeyEvals);
         }
 
-        int rowCount = rows.Count;
         if (k == 1 && plan.Top is null && sortRawKeyCache is null && rowCount > 0)
         {
             OrderKey ord0 = plan.Order[0];

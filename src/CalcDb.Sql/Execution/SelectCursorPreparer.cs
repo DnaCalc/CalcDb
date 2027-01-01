@@ -2192,21 +2192,41 @@ internal sealed unsafe class SelectCursorPreparer(
             return null;
         }
         if (!derived
-            && (CompositeIndexSeek.TryCollectCandidates(plan, database, parameters, requiredIndex: null, preserveIndexOrderIfPurePk: false, out RowId[]? intCandidates, out _, out failure)
+            && (CompositeIndexSeek.TryCollectCandidates(plan, database, parameters, requiredIndex: null, preserveIndexOrderIfPurePk: false, out RowId[]? intCandidates, out _, out bool exactFullWhere, out failure)
                 || (failure is null && MultiIndexSeekOp.TryCollectMultiSeekCandidates(plan, database, parameters, out intCandidates, out failure))))
         {
             _executedIndexSeek = true;
             _executedIndexSeekTable = plan.Sources[0].TableName;
-            foreach (RowId r in intCandidates!)
+            bool skipWhereRecheck = exactFullWhere
+                && !skipDeletedRows
+                && !isSubquery
+                && !plan.IsDomainAggregate
+                && plan.Where is { UsesSubqueries: false, UsesDomainFunctions: false, HasVolatileOrHostCall: false };
+            if (skipWhereRecheck)
             {
-                var row = new ResultRow(r, -1, roots.Count);
-                if (Where(row, out failure) is not bool keep)
+                roots.EnsureCapacity(intCandidates!.Length);
+                for (int ci = 0; ci < intCandidates.Length; ci++)
                 {
-                    return null;
+                    roots.Add(new ResultRow(intCandidates[ci], -1, ci));
                 }
-                if (keep)
+                if (intCandidates.Length > 0)
                 {
-                    roots.Add(row);
+                    _hasWhereMatch = true;
+                }
+            }
+            else
+            {
+                foreach (RowId r in intCandidates!)
+                {
+                    var row = new ResultRow(r, -1, roots.Count);
+                    if (Where(row, out failure) is not bool keep)
+                    {
+                        return null;
+                    }
+                    if (keep)
+                    {
+                        roots.Add(row);
+                    }
                 }
             }
             return roots;
@@ -2770,12 +2790,20 @@ internal sealed unsafe class SelectCursorPreparer(
                     return null;
                 }
             }
-            List<ResultRow>? roots = Qualifying(out failure);
-            if (roots is null)
+            if (plan.Grouped
+                && HashAggregateOp.TryExecuteSingleTableScanForCursor(this, skipDeletedRows, out List<ResultRow>? streamedGroupRows, out failure))
             {
-                return null;
+                rows = streamedGroupRows;
             }
-            rows = plan.Grouped ? HashAggregateOp.ExecuteForCursor(this, roots, out failure) : roots;
+            else
+            {
+                List<ResultRow>? roots = Qualifying(out failure);
+                if (roots is null)
+                {
+                    return null;
+                }
+                rows = plan.Grouped ? HashAggregateOp.ExecuteForCursor(this, roots, out failure) : roots;
+            }
         }
         if (rows is null)
         {
@@ -2783,10 +2811,13 @@ internal sealed unsafe class SelectCursorPreparer(
         }
         if (plan.Predicate == SelectPredicate.Distinct)
         {
-            rows = HashDistinctOp.ExecuteForCursor(this, rows, out failure);
-            if (rows is null)
+            if (!CanElideDistinctAfterGroupBy())
             {
-                return null;
+                rows = HashDistinctOp.ExecuteForCursor(this, rows, out failure);
+                if (rows is null)
+                {
+                    return null;
+                }
             }
         }
         else if (plan.Predicate == SelectPredicate.DistinctRow && _distinctRowSource >= 0)
@@ -2898,4 +2929,111 @@ internal sealed unsafe class SelectCursorPreparer(
 
     private static bool IsPureCrossTree(SourceNode node) =>
         node is TableNode || (node is CrossNode cross && cross.Items.All(IsPureCrossTree));
+
+    /// <summary>
+    /// Returns true when <c>SELECT DISTINCT</c> over a <c>GROUP BY</c> result is provably redundant because every
+    /// group key is projected directly without Memo/Text/expression-error hazards and (when no explicit
+    /// <c>ORDER BY</c> follows) the leading projected columns match the ascending <c>GROUP BY</c> key order
+    /// already emitted by <see cref="HashAggregateOp"/> (Wave W225).
+    /// </summary>
+    private bool CanElideDistinctAfterGroupBy()
+    {
+        if (!plan.Grouped
+            || plan.Keys.Count == 0
+            || plan.IsRecordedDerivedMemoDistinct
+            || plan.ColumnList.Count < plan.Keys.Count)
+        {
+            return false;
+        }
+
+        int keyCount = plan.Keys.Count;
+        int totalSlots = keyCount + plan.Aggregates.Count;
+
+        for (int k = 0; k < keyCount; k++)
+        {
+            if (plan.KeyMemoPrefix[k] || plan.KeyCoerceToText[k])
+            {
+                return false;
+            }
+            if (plan.Keys[k].BareField is not { Column: { CalculatedResultType: null } keyCol }
+                || keyCol.TypeCode is not (NativeTypes.Boolean or NativeTypes.Byte or NativeTypes.Integer
+                    or NativeTypes.Long or NativeTypes.BigInt or NativeTypes.Currency
+                    or NativeTypes.Single or NativeTypes.Double or NativeTypes.DateTime))
+            {
+                return false;
+            }
+        }
+
+        Span<bool> seenKey = keyCount <= 16 ? stackalloc bool[keyCount] : new bool[keyCount];
+        bool noDatabaseOrder = plan.Context.DatabaseOrder is null;
+        for (int c = 0; c < plan.ColumnList.Count; c++)
+        {
+            if (_reads[c] is not null)
+            {
+                return false;
+            }
+            ResultColumn col = plan.ColumnList[c];
+            if (_constants[c].Vt != (ushort)VarType.Empty)
+            {
+                if (col.FieldType is 12 or 9 or 11 or 26
+                    || (noDatabaseOrder && (col.FieldType == 10 || _constants[c].Vt == (ushort)VarType.Bstr)))
+                {
+                    return false;
+                }
+                continue;
+            }
+            if (col.ConditionalPlan is not null
+                || col.Origin is not (ColumnOrigin.GroupKey or ColumnOrigin.Aggregate)
+                || col.Program.BareSlot is not int slot
+                || slot < 0
+                || slot >= totalSlots)
+            {
+                return false;
+            }
+            if (col.FieldType is 12 or 9 or 11 or 26
+                || col.SourceColumn?.Column.TypeCode is NativeTypes.Memo or NativeTypes.Binary or NativeTypes.Ole or NativeTypes.ExtendedDateTime
+                || col.AggregateColumn?.TypeCode is NativeTypes.Memo or NativeTypes.Binary or NativeTypes.Ole or NativeTypes.ExtendedDateTime
+                || (col.SourceColumn?.Column is { TypeCode: NativeTypes.Numeric, NumericPrecision: > 28 })
+                || (col.AggregateColumn is { TypeCode: NativeTypes.Numeric, NumericPrecision: > 28 })
+                || (noDatabaseOrder
+                    && (col.FieldType == 10
+                        || col.SourceColumn?.Column.TypeCode == NativeTypes.Text
+                        || col.AggregateColumn?.TypeCode == NativeTypes.Text)))
+            {
+                return false;
+            }
+            if (col.Origin == ColumnOrigin.GroupKey && slot < keyCount)
+            {
+                seenKey[slot] = true;
+            }
+        }
+
+        for (int k = 0; k < keyCount; k++)
+        {
+            if (!seenKey[k])
+            {
+                return false;
+            }
+        }
+
+        bool hasOrder = !elideOrderBy && plan.Order.Count > 0;
+        if (!hasOrder)
+        {
+            // Without an explicit ORDER BY, DISTINCT orders by projected columns 0..N-1.
+            // HashAggregateOp already outputs rows strictly ordered by Keys[0..K-1], so elision is order-exact
+            // when the leading K projected columns are Keys[0..K-1] in exact ascending order.
+            for (int k = 0; k < keyCount; k++)
+            {
+                ResultColumn col = plan.ColumnList[k];
+                if (_constants[k].Vt != (ushort)VarType.Empty
+                    || col.Origin != ColumnOrigin.GroupKey
+                    || col.Program.BareSlot != k)
+                {
+                    return false;
+                }
+            }
+        }
+
+        return true;
+    }
 }

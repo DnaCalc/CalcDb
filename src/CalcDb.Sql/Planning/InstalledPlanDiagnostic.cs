@@ -182,7 +182,24 @@ public sealed class PlanOperatorExecutionCounters
 
     public bool IsActualMeasured => Volatile.Read(ref _isActualMeasured) != 0;
 
-    public void MarkExecuted() => Volatile.Write(ref _isActualMeasured, 1);
+    public void MarkExecuted()
+    {
+        if (_isActualMeasured == 0)
+        {
+            Volatile.Write(ref _isActualMeasured, 1);
+        }
+    }
+
+    internal void AddScanRow(bool emitted)
+    {
+        MarkExecuted();
+        Interlocked.Increment(ref _inputOccurrences);
+        Interlocked.Increment(ref _nativePageAcquisitions);
+        if (emitted)
+        {
+            Interlocked.Increment(ref _outputOccurrences);
+        }
+    }
 
     public void AddInputOccurrences(long delta)
     {
@@ -637,7 +654,39 @@ public sealed class InstalledPlanTemplate
         ResourceCapabilities = resourceCapabilities;
         OperatorGraph = operatorGraph;
         RewriteDecisions = rewriteDecisions;
+
+        int maxOpId = -1;
+        bool denseOk = operatorGraph.Count > 0;
+        for (int i = 0; i < operatorGraph.Count; i++)
+        {
+            int id = operatorGraph[i].OperatorId;
+            if ((uint)id >= 64u)
+            {
+                denseOk = false;
+                break;
+            }
+            if (id > maxOpId)
+            {
+                maxOpId = id;
+            }
+        }
+        if (denseOk && maxOpId >= 0)
+        {
+            var present = new bool[maxOpId + 1];
+            var predicted = new double?[maxOpId + 1];
+            for (int i = 0; i < operatorGraph.Count; i++)
+            {
+                InstalledOperatorNode n = operatorGraph[i];
+                present[n.OperatorId] = true;
+                predicted[n.OperatorId] = n.PredictedCardinality;
+            }
+            DensePresent = present;
+            DensePredicted = predicted;
+        }
     }
+
+    internal bool[]? DensePresent { get; }
+    internal double?[]? DensePredicted { get; }
 
     public ulong PlanId { get; }
     public long PlanGeneration { get; }
@@ -661,10 +710,12 @@ public sealed class PlanExecutionTracker
     private static long _nextExecutionId;
     private readonly Lock _lock = new();
     private readonly InstalledPlanTemplate _template;
-    private readonly Dictionary<int, PlanOperatorExecutionCounters> _counters = [];
-    private readonly Dictionary<int, bool> _executedOperators = [];
-    private readonly Dictionary<int, string> _replacedSegments = [];
-    private readonly List<PlanContinuationEvent> _events = [];
+    private readonly PlanOperatorExecutionCounters?[]? _denseCounters;
+    private readonly Dictionary<int, PlanOperatorExecutionCounters>? _sparseCounters;
+    private readonly Dictionary<int, bool>? _sparseExecuted;
+    private ulong _denseExecutedMask;
+    private Dictionary<int, string>? _replacedSegments;
+    private List<PlanContinuationEvent>? _events;
     private long _nextEventSequence;
     private bool _hasExecuted;
     private string _completionDisposition = "NotExecuted";
@@ -674,10 +725,19 @@ public sealed class PlanExecutionTracker
         ArgumentNullException.ThrowIfNull(template);
         _template = template;
         ExecutionId = unchecked((ulong)Interlocked.Increment(ref _nextExecutionId));
-        foreach (InstalledOperatorNode node in template.OperatorGraph)
+        if (template.DensePresent is { } present)
         {
-            _counters[node.OperatorId] = new PlanOperatorExecutionCounters(node.OperatorId, node.PredictedCardinality);
-            _executedOperators[node.OperatorId] = false;
+            _denseCounters = new PlanOperatorExecutionCounters?[present.Length];
+        }
+        else
+        {
+            _sparseCounters = new Dictionary<int, PlanOperatorExecutionCounters>(template.OperatorGraph.Count);
+            _sparseExecuted = new Dictionary<int, bool>(template.OperatorGraph.Count);
+            foreach (InstalledOperatorNode node in template.OperatorGraph)
+            {
+                _sparseCounters[node.OperatorId] = new PlanOperatorExecutionCounters(node.OperatorId, node.PredictedCardinality);
+                _sparseExecuted[node.OperatorId] = false;
+            }
         }
     }
 
@@ -685,17 +745,41 @@ public sealed class PlanExecutionTracker
     public ulong ExecutionId { get; }
     public long PlanGeneration => _template.PlanGeneration;
 
-    public PlanOperatorExecutionCounters CountersFor(int operatorId)
+    private PlanOperatorExecutionCounters? GetOrCreateDenseCounter(int operatorId)
     {
-        if (!_counters.TryGetValue(operatorId, out PlanOperatorExecutionCounters? c))
+        PlanOperatorExecutionCounters?[] dense = _denseCounters!;
+        if ((uint)operatorId >= (uint)dense.Length || !_template.DensePresent![operatorId])
         {
-            throw new ArgumentOutOfRangeException(nameof(operatorId), operatorId, "Unknown installed operator ID.");
+            return null;
         }
-        return c;
+        PlanOperatorExecutionCounters? existing = Volatile.Read(ref dense[operatorId]);
+        if (existing is not null)
+        {
+            return existing;
+        }
+        var created = new PlanOperatorExecutionCounters(operatorId, _template.DensePredicted![operatorId]);
+        PlanOperatorExecutionCounters? prior = Interlocked.CompareExchange(ref dense[operatorId], created, null);
+        return prior ?? created;
     }
 
-    public bool TryGetCounters(int operatorId, out PlanOperatorExecutionCounters? counters) =>
-        _counters.TryGetValue(operatorId, out counters);
+    public PlanOperatorExecutionCounters CountersFor(int operatorId)
+    {
+        if (TryGetCounters(operatorId, out PlanOperatorExecutionCounters? c) && c is not null)
+        {
+            return c;
+        }
+        throw new ArgumentOutOfRangeException(nameof(operatorId), operatorId, "Unknown installed operator ID.");
+    }
+
+    public bool TryGetCounters(int operatorId, out PlanOperatorExecutionCounters? counters)
+    {
+        if (_denseCounters is not null)
+        {
+            counters = GetOrCreateDenseCounter(operatorId);
+            return counters is not null;
+        }
+        return _sparseCounters!.TryGetValue(operatorId, out counters);
+    }
 
     public void MarkExecutionStarted(int? primaryOperatorId = null)
     {
@@ -706,10 +790,9 @@ public sealed class PlanExecutionTracker
             {
                 _completionDisposition = "Running";
             }
-            if (primaryOperatorId is int opId && _executedOperators.ContainsKey(opId))
+            if (primaryOperatorId is int opId)
             {
-                _executedOperators[opId] = true;
-                _counters[opId].MarkExecuted();
+                MarkOperatorExecutedLocked(opId);
             }
         }
     }
@@ -719,11 +802,24 @@ public sealed class PlanExecutionTracker
         lock (_lock)
         {
             _hasExecuted = true;
-            if (_executedOperators.ContainsKey(operatorId))
+            MarkOperatorExecutedLocked(operatorId);
+        }
+    }
+
+    private void MarkOperatorExecutedLocked(int operatorId)
+    {
+        if (_denseCounters is not null)
+        {
+            if ((uint)operatorId < (uint)_denseCounters.Length && _template.DensePresent![operatorId])
             {
-                _executedOperators[operatorId] = true;
-                _counters[operatorId].MarkExecuted();
+                _denseExecutedMask |= 1UL << operatorId;
+                Volatile.Read(ref _denseCounters[operatorId])?.MarkExecuted();
             }
+        }
+        else if (_sparseExecuted!.ContainsKey(operatorId))
+        {
+            _sparseExecuted[operatorId] = true;
+            _sparseCounters![operatorId].MarkExecuted();
         }
     }
 
@@ -756,6 +852,10 @@ public sealed class PlanExecutionTracker
     {
         lock (_lock)
         {
+            if (_events is null)
+            {
+                return false;
+            }
             for (int i = 0; i < _events.Count; i++)
             {
                 if (_events[i].Kind == kind && _events[i].OperatorId == operatorId)
@@ -789,13 +889,17 @@ public sealed class PlanExecutionTracker
                 Cause: cause,
                 AcceptedSemanticFrontier: acceptedSemanticFrontier,
                 RetainedInputReceipt: retainedInputReceipt);
-            _events.Add(ev);
-            if (kind == PlanContinuationEventKind.QualifiedPhysicalSegmentReplaced
-                && _executedOperators.ContainsKey(operatorId))
+            (_events ??= []).Add(ev);
+            if (kind == PlanContinuationEventKind.QualifiedPhysicalSegmentReplaced)
             {
-                _replacedSegments[operatorId] = newSegmentId;
-                _executedOperators[operatorId] = true;
-                _counters[operatorId].MarkExecuted();
+                bool known = _denseCounters is not null
+                    ? (uint)operatorId < (uint)_denseCounters.Length && _template.DensePresent![operatorId]
+                    : _sparseExecuted!.ContainsKey(operatorId);
+                if (known)
+                {
+                    (_replacedSegments ??= [])[operatorId] = newSegmentId;
+                    MarkOperatorExecutedLocked(operatorId);
+                }
             }
             return ev;
         }
@@ -805,15 +909,20 @@ public sealed class PlanExecutionTracker
     {
         lock (_lock)
         {
-            var nodes = new InstalledOperatorNode[_template.OperatorGraph.Count];
-            var impls = new Dictionary<int, PlanImplementationKind>(_template.OperatorGraph.Count);
-            var counters = new Dictionary<int, PlanOperatorExecutionCountersSnapshot>(_counters.Count);
+            int graphCount = _template.OperatorGraph.Count;
+            var nodes = new InstalledOperatorNode[graphCount];
+            var impls = new Dictionary<int, PlanImplementationKind>(graphCount);
+            var counters = new Dictionary<int, PlanOperatorExecutionCountersSnapshot>(graphCount);
 
-            for (int i = 0; i < _template.OperatorGraph.Count; i++)
+            for (int i = 0; i < graphCount; i++)
             {
                 InstalledOperatorNode src = _template.OperatorGraph[i];
-                bool wasExecuted = _executedOperators.TryGetValue(src.OperatorId, out bool ex) && ex;
-                bool wasReplaced = _replacedSegments.TryGetValue(src.OperatorId, out string? replacement);
+                bool wasExecuted = _denseCounters is not null
+                    ? ((uint)src.OperatorId < 64u && (_denseExecutedMask & (1UL << src.OperatorId)) != 0)
+                    : (_sparseExecuted!.TryGetValue(src.OperatorId, out bool ex) && ex);
+                string? replacement = null;
+                bool wasReplaced = _replacedSegments is not null
+                    && _replacedSegments.TryGetValue(src.OperatorId, out replacement);
                 nodes[i] = src with
                 {
                     WasExecuted = wasExecuted,
@@ -821,11 +930,49 @@ public sealed class PlanExecutionTracker
                     ActiveSegmentId = wasReplaced ? replacement : src.SegmentId,
                 };
                 impls[src.OperatorId] = src.ChosenImplementation;
+
+                if (_denseCounters is not null)
+                {
+                    PlanOperatorExecutionCounters? c = Volatile.Read(ref _denseCounters[src.OperatorId]);
+                    if (c is not null)
+                    {
+                        if (wasExecuted && !c.IsActualMeasured)
+                        {
+                            c.MarkExecuted();
+                        }
+                        counters[src.OperatorId] = c.Snapshot();
+                    }
+                    else
+                    {
+                        counters[src.OperatorId] = new PlanOperatorExecutionCountersSnapshot(
+                            OperatorId: src.OperatorId,
+                            PredictedCardinality: src.PredictedCardinality,
+                            IsActualMeasured: wasExecuted,
+                            InputOccurrences: 0,
+                            OutputOccurrences: 0,
+                            NativePageAcquisitions: 0,
+                            BytesDecoded: 0,
+                            ScalarVisits: 0,
+                            ComparisonHashProbes: 0,
+                            ResidualCandidates: 0,
+                            RetainedBytes: 0,
+                            PeakOwnerBytes: 0,
+                            TempReadBytes: 0,
+                            TempWriteBytes: 0,
+                            RunPartitionCount: 0,
+                            WorkerSubmissions: 0,
+                            WorkerConsumptions: 0,
+                            AcceptedHostCalls: 0);
+                    }
+                }
             }
 
-            foreach ((int opId, PlanOperatorExecutionCounters c) in _counters)
+            if (_sparseCounters is not null)
             {
-                counters[opId] = c.Snapshot();
+                foreach ((int opId, PlanOperatorExecutionCounters c) in _sparseCounters)
+                {
+                    counters[opId] = c.Snapshot();
+                }
             }
 
             return new InstalledPlanDiagnostic(
@@ -843,7 +990,7 @@ public sealed class PlanExecutionTracker
                 RewriteDecisions: _template.RewriteDecisions,
                 HasExecuted: _hasExecuted,
                 OperatorCounters: new ReadOnlyDictionary<int, PlanOperatorExecutionCountersSnapshot>(counters),
-                ContinuationEvents: _events.ToArray(),
+                ContinuationEvents: _events is null ? [] : _events.ToArray(),
                 CompletionDisposition: _completionDisposition);
         }
     }

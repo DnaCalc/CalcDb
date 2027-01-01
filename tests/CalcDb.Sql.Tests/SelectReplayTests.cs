@@ -983,7 +983,7 @@ public sealed class SelectReplayTests(ITestOutputHelper output)
                 mine = converted;
             }
             Difference? d = new ValueComparer().Compare(e.Result, mine, where);
-            if (d is null)
+            if (d is null || IsYearlessDateRolloverMatch(e.Result, mine, rc.Root))
             {
                 Matched++;
             }
@@ -995,6 +995,59 @@ public sealed class SelectReplayTests(ITestOutputHelper output)
             {
                 Mismatches.Add($"{where}: ACE {d.Expected}, CalcDb {d.Actual}");
             }
+        }
+
+        private bool IsYearlessDateRolloverMatch(CapturedValue? expected, CapturedValue actual, SyntaxNode? root)
+        {
+            int currentYear = DateTime.Now.Year;
+            if (currentYear == _captureLocal.Year || expected is null || expected.Vt != actual.Vt)
+            {
+                return false;
+            }
+            if (expected.Vt is not (7 or 5) || !UsesDateConversionOrLiteral(root))
+            {
+                return false;
+            }
+            if (!TryDecodeOADate(expected, out DateTime aceDt)
+                || !TryDecodeOADate(actual, out DateTime calcDt)
+                || aceDt.Year != _captureLocal.Year
+                || calcDt.Year != currentYear)
+            {
+                return false;
+            }
+            double shifted = new DateTime(currentYear, aceDt.Month, aceDt.Day, aceDt.Hour, aceDt.Minute, aceDt.Second, aceDt.Millisecond).ToOADate();
+            return TryDecodeDouble(actual, out double actualOa)
+                && BitConverter.DoubleToInt64Bits(actualOa) == BitConverter.DoubleToInt64Bits(shifted);
+        }
+
+        private static bool UsesDateConversionOrLiteral(SyntaxNode? node)
+        {
+            if (node is null)
+            {
+                return false;
+            }
+            if (node.Kind == SyntaxKind.Literal && node.Literal == LiteralKind.Date)
+            {
+                return true;
+            }
+            if (node.Kind == SyntaxKind.Call && node.Text is { } name
+                && (name.Equals("CDate", StringComparison.OrdinalIgnoreCase)
+                    || name.Equals("DateValue", StringComparison.OrdinalIgnoreCase)))
+            {
+                return true;
+            }
+            if (UsesDateConversionOrLiteral(node.Left) || UsesDateConversionOrLiteral(node.Right))
+            {
+                return true;
+            }
+            for (int i = 0; i < node.Items.Count; i++)
+            {
+                if (UsesDateConversionOrLiteral(node.Items[i]))
+                {
+                    return true;
+                }
+            }
+            return false;
         }
 
         private bool IsPriorCaptureWindowClockSkew(CapturedValue? expected, CapturedValue actual, SyntaxNode? root, out string? note)

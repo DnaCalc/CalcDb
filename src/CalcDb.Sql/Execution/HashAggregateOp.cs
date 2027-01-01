@@ -28,6 +28,567 @@ namespace CalcDb.Sql.Execution;
 public sealed class HashAggregateOp : IPhysicalOperator
 {
     private const long ResidentGroupOverheadBytes = 96;
+    private const int BudgetLeaseBatchGroups = 256;
+
+    /// <summary>
+    /// Open-addressed primitive <see cref="long"/> hash table for single fixed-width scalar <c>GROUP BY</c> keys
+    /// (<c>Long</c>, <c>Integer</c>, <c>Byte</c>, <c>Currency</c>, <c>DateTime</c>, <c>Boolean</c>) with a dedicated
+    /// <c>NULL</c> group slot and primitive <see cref="Array.Sort{TKey,TValue}(TKey[],TValue[])"/> key-order drain
+    /// (Wave W225). Bypasses per-row <see cref="GroupCompositeKeyStore"/> byte-array encoding and FNV hashing while
+    /// falling back seamlessly to <see cref="GroupRelationalHashStore"/> on mixed runtime <see cref="VarType"/>s.
+    /// </summary>
+    private struct ScalarLongGroupHashTable
+    {
+        private long[] _keys;
+        private int[] _groupIds;
+        private int _mask;
+        private int _count;
+        private int _nullGroupId;
+        private VarType _vt;
+
+        public ScalarLongGroupHashTable(int initialCapacity = 64)
+        {
+            int cap = 64;
+            while (cap < initialCapacity)
+            {
+                cap <<= 1;
+            }
+            _keys = new long[cap];
+            _groupIds = new int[cap];
+            Array.Fill(_groupIds, -1);
+            _mask = cap - 1;
+            _count = 0;
+            _nullGroupId = -1;
+            _vt = VarType.Empty;
+        }
+
+        public static bool CanAttemptForPlan(BoundSelect plan, SqlKeyColumnSpec[] keySpecs) =>
+            plan.Keys.Count == 1
+            && !plan.KeyCoerceToText[0]
+            && !plan.KeyMemoPrefix[0]
+            && !keySpecs[0].IsGuid
+            && keySpecs[0].BareNativeType is null
+                or NativeTypes.Long
+                or NativeTypes.Integer
+                or NativeTypes.Byte
+                or NativeTypes.Currency
+                or NativeTypes.DateTime
+                or NativeTypes.Boolean;
+
+        public bool TryExtractKey(in NativeVariant v, out bool isNull, out long key)
+        {
+            if (v.Vt == (ushort)VarType.Null)
+            {
+                isNull = true;
+                key = 0;
+                return true;
+            }
+            var vt = (VarType)v.Vt;
+            if (vt is not (VarType.I4 or VarType.I2 or VarType.UI1 or VarType.Currency or VarType.Date or VarType.Bool))
+            {
+                isNull = false;
+                key = 0;
+                return false;
+            }
+            if (_vt == VarType.Empty)
+            {
+                _vt = vt;
+            }
+            else if (_vt != vt)
+            {
+                isNull = false;
+                key = 0;
+                return false;
+            }
+
+            isNull = false;
+            switch (vt)
+            {
+                case VarType.I4:
+                    key = (int)v.Int64;
+                    return true;
+                case VarType.I2:
+                    key = (short)v.Int64;
+                    return true;
+                case VarType.UI1:
+                    key = (byte)v.Int64;
+                    return true;
+                case VarType.Currency:
+                    key = v.Int64;
+                    return true;
+                case VarType.Bool:
+                    key = (short)v.Int64 != 0 ? -1L : 0L;
+                    return true;
+                case VarType.Date:
+                    // Preserve exact IEEE-754 bits (including -0.0 distinct from +0.0 and NaN) so grouping and
+                    // DoubleBitsToSortableInt64 ordering match RelationalOrder.Compare bit-for-bit (BUG-CRB-015).
+                    key = v.Int64;
+                    return true;
+                default:
+                    key = 0;
+                    return false;
+            }
+        }
+
+        public readonly int FindGroup(bool isNull, long key)
+        {
+            if (isNull)
+            {
+                return _nullGroupId;
+            }
+            ulong h = unchecked((ulong)key * 0x9E3779B97F4A7C15UL);
+            int slot = (int)((h ^ (h >> 32)) & (uint)_mask);
+            long[] keys = _keys;
+            int[] ids = _groupIds;
+            int mask = _mask;
+            while (true)
+            {
+                int g = ids[slot];
+                if (g < 0)
+                {
+                    return -1;
+                }
+                if (keys[slot] == key)
+                {
+                    return g;
+                }
+                slot = (slot + 1) & mask;
+            }
+        }
+
+        public void AddGroup(bool isNull, long key, int groupId)
+        {
+            if (isNull)
+            {
+                _nullGroupId = groupId;
+                return;
+            }
+            if ((_count + 1) * 10 >= _keys.Length * 7)
+            {
+                Grow();
+            }
+            ulong h = unchecked((ulong)key * 0x9E3779B97F4A7C15UL);
+            int slot = (int)((h ^ (h >> 32)) & (uint)_mask);
+            while (_groupIds[slot] >= 0)
+            {
+                slot = (slot + 1) & _mask;
+            }
+            _keys[slot] = key;
+            _groupIds[slot] = groupId;
+            _count++;
+        }
+
+        public void SetExpectedVarType(VarType vt) => _vt = vt;
+
+        public readonly void WriteSortedGroupIds(List<int> target)
+        {
+            target.Clear();
+            if (_nullGroupId >= 0)
+            {
+                target.Add(_nullGroupId);
+            }
+            if (_count == 0)
+            {
+                return;
+            }
+            long[] sortedKeys = new long[_count];
+            int[] sortedIds = new int[_count];
+            int pos = 0;
+            bool isDate = _vt == VarType.Date;
+            for (int i = 0; i < _groupIds.Length; i++)
+            {
+                int g = _groupIds[i];
+                if (g >= 0)
+                {
+                    long k = _keys[i];
+                    sortedKeys[pos] = isDate ? DoubleBitsToSortableInt64(k) : k;
+                    sortedIds[pos] = g;
+                    pos++;
+                }
+            }
+            if (_count > 1)
+            {
+                Array.Sort(sortedKeys, sortedIds);
+            }
+            for (int i = 0; i < sortedIds.Length; i++)
+            {
+                target.Add(sortedIds[i]);
+            }
+        }
+
+        private static long DoubleBitsToSortableInt64(long bits) =>
+            bits >= 0 ? bits : unchecked((long)((ulong)bits ^ 0x7FFF_FFFF_FFFF_FFFFUL));
+
+        private void Grow()
+        {
+            int newCap = _keys.Length << 1;
+            int newMask = newCap - 1;
+            long[] newKeys = new long[newCap];
+            int[] newIds = new int[newCap];
+            Array.Fill(newIds, -1);
+
+            long[] oldKeys = _keys;
+            int[] oldIds = _groupIds;
+            for (int i = 0; i < oldIds.Length; i++)
+            {
+                int g = oldIds[i];
+                if (g < 0)
+                {
+                    continue;
+                }
+                long k = oldKeys[i];
+                ulong h = unchecked((ulong)k * 0x9E3779B97F4A7C15UL);
+                int slot = (int)((h ^ (h >> 32)) & (uint)newMask);
+                while (newIds[slot] >= 0)
+                {
+                    slot = (slot + 1) & newMask;
+                }
+                newKeys[slot] = k;
+                newIds[slot] = g;
+            }
+
+            _keys = newKeys;
+            _groupIds = newIds;
+            _mask = newMask;
+        }
+    }
+
+    /// <summary>
+    /// Batched <see cref="BudgetLease"/> reserver avoiding 50k+ per-group atomic budget reservations while
+    /// preserving exact tight-budget spill detection (Wave W225).
+    /// </summary>
+    private struct BatchedBudgetReserver
+    {
+        private readonly SqlExecutionBudget? _budget;
+        private readonly List<BudgetLease>? _leases;
+        private long _prepaidBytes;
+
+        public BatchedBudgetReserver(SqlExecutionBudget? budget)
+        {
+            _budget = budget;
+            _leases = budget is not null ? new List<BudgetLease>(16) : null;
+            _prepaidBytes = 0;
+        }
+
+        public bool TryConsume(long bytes)
+        {
+            if (_budget is null)
+            {
+                return true;
+            }
+            if (_prepaidBytes >= bytes)
+            {
+                _prepaidBytes -= bytes;
+                return true;
+            }
+            long needed = bytes - _prepaidBytes;
+            long chunk = Math.Max(needed, Math.Min(bytes * BudgetLeaseBatchGroups, 64L * 1024L));
+            long remaining = _budget.OrdinaryRemainingBytes;
+            long request = remaining >= chunk ? chunk : needed;
+            if (!_budget.TryReserve(BudgetAccount.OperatorState, request, out BudgetLease lease))
+            {
+                return false;
+            }
+            _leases!.Add(lease);
+            _prepaidBytes += request - bytes;
+            return true;
+        }
+
+        public void ReleaseAll()
+        {
+            if (_budget is null || _leases is null)
+            {
+                return;
+            }
+            for (int i = 0; i < _leases.Count; i++)
+            {
+                BudgetLease l = _leases[i];
+                _budget.Release(ref l);
+            }
+            _leases.Clear();
+            _prepaidBytes = 0;
+        }
+    }
+
+    private readonly struct FastDirectAggSpec(byte kind, ColumnDescriptor? col)
+    {
+        // 0 = CountRows, 1 = Count(fixed), 2 = Sum(int->double), 3 = Sum(double->double), 4 = Sum(currency)
+        public readonly byte Kind = kind;
+        public readonly ColumnDescriptor? Column = col;
+    }
+
+    private static bool TryPrepareDirectBareSingleTableFastPath(
+        BoundSelect plan,
+        HashSet<ColumnDescriptor>? mixedBigIntSumColumns,
+        out ColumnDescriptor? keyCol,
+        out VarType keyVt,
+        out FastDirectAggSpec[]? aggSpecs)
+    {
+        keyCol = null;
+        keyVt = VarType.Empty;
+        aggSpecs = null;
+        if (plan.Keys.Count != 1
+            || plan.Sources.Count != 1
+            || plan.Sources[0].Subquery is not null
+            || plan.Tree is not null
+            || plan.ComplexExpansionList.Count > 0
+            || plan.KeyCoerceToText[0]
+            || plan.KeyMemoPrefix[0]
+            || mixedBigIntSumColumns is not null
+            || plan.Keys[0].BareField is not { Source: 0, Column: { CalculatedResultType: null } kc })
+        {
+            return false;
+        }
+
+        keyVt = kc.TypeCode switch
+        {
+            NativeTypes.Long => VarType.I4,
+            NativeTypes.Integer => VarType.I2,
+            NativeTypes.Byte => VarType.UI1,
+            NativeTypes.Currency => VarType.Currency,
+            NativeTypes.DateTime => VarType.Date,
+            NativeTypes.Boolean => VarType.Bool,
+            _ => VarType.Empty,
+        };
+        if (keyVt == VarType.Empty)
+        {
+            return false;
+        }
+
+        List<AggregateSpec> aggregates = plan.Aggregates;
+        var specs = new FastDirectAggSpec[aggregates.Count];
+        for (int a = 0; a < aggregates.Count; a++)
+        {
+            AggregateSpec agg = aggregates[a];
+            if (agg.Kind == AggregateKind.CountRows)
+            {
+                specs[a] = new FastDirectAggSpec(0, null);
+                continue;
+            }
+            if (agg.Argument?.BareField is not { Source: 0, Column: { CalculatedResultType: null } ac })
+            {
+                return false;
+            }
+            if (agg.Kind == AggregateKind.Count
+                && ac.TypeCode is NativeTypes.Boolean or NativeTypes.Byte or NativeTypes.Integer
+                    or NativeTypes.Long or NativeTypes.BigInt or NativeTypes.Currency
+                    or NativeTypes.Single or NativeTypes.Double or NativeTypes.DateTime)
+            {
+                specs[a] = new FastDirectAggSpec(1, ac);
+                continue;
+            }
+            if (agg.Kind == AggregateKind.Sum)
+            {
+                if (ac.TypeCode is NativeTypes.Long or NativeTypes.Integer or NativeTypes.Byte
+                    && agg.Result != VarType.Currency
+                    && agg.Result != VarType.Decimal
+                    && !agg.DecimalSumToDouble)
+                {
+                    specs[a] = new FastDirectAggSpec(2, ac);
+                    continue;
+                }
+                if (ac.TypeCode == NativeTypes.Double
+                    && agg.Result != VarType.Currency
+                    && agg.Result != VarType.Decimal
+                    && !agg.DecimalSumToDouble)
+                {
+                    specs[a] = new FastDirectAggSpec(3, ac);
+                    continue;
+                }
+                if (ac.TypeCode == NativeTypes.Currency && agg.Result == VarType.Currency)
+                {
+                    specs[a] = new FastDirectAggSpec(4, ac);
+                    continue;
+                }
+            }
+            return false;
+        }
+
+        keyCol = kc;
+        aggSpecs = specs;
+        return true;
+    }
+
+    private static bool TryReadDirectKeyField(
+        RowReader reader,
+        ColumnDescriptor keyCol,
+        VarType keyVt,
+        out bool isNull,
+        out long key,
+        out NativeVariant variant,
+        out bool deletedRow,
+        out SqlFailure? failure)
+    {
+        isNull = false;
+        key = 0;
+        variant = default;
+        deletedRow = false;
+        failure = null;
+
+        FieldResult fr = reader.Read(keyCol);
+        if (fr.Failure is { } failKind)
+        {
+            if (failKind == CursorFailure.DeletedRecord)
+            {
+                deletedRow = true;
+                failure = SqlFailure.Ace(SqlPhase.Open, 3167, "Record is deleted.");
+                return false;
+            }
+            failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.Storage", fr.Detail ?? "storage failure");
+            return false;
+        }
+        NativeValue nv = fr.Value;
+        if (nv.Kind == NativeKind.Failed)
+        {
+            failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.Storage", nv.Failure ?? "storage failure");
+            return false;
+        }
+        if (nv.Kind == NativeKind.Null)
+        {
+            isNull = true;
+            variant = new NativeVariant { Vt = (ushort)VarType.Null };
+            return true;
+        }
+        switch (keyVt)
+        {
+            case VarType.I4:
+                {
+                    int i4 = (int)nv.Integer;
+                    key = i4;
+                    variant = new NativeVariant { Vt = (ushort)VarType.I4, Int64 = i4 };
+                    return true;
+                }
+            case VarType.I2:
+                {
+                    short i2 = (short)nv.Integer;
+                    key = i2;
+                    variant = new NativeVariant { Vt = (ushort)VarType.I2, Int64 = i2 };
+                    return true;
+                }
+            case VarType.UI1:
+                {
+                    byte u1 = (byte)nv.Integer;
+                    key = u1;
+                    variant = new NativeVariant { Vt = (ushort)VarType.UI1, Int64 = u1 };
+                    return true;
+                }
+            case VarType.Currency:
+                {
+                    long cy = nv.Integer;
+                    key = cy;
+                    variant = new NativeVariant { Vt = (ushort)VarType.Currency, Int64 = cy };
+                    return true;
+                }
+            case VarType.Bool:
+                {
+                    long b = nv.Boolean ? -1L : 0L;
+                    key = b;
+                    variant = new NativeVariant { Vt = (ushort)VarType.Bool, Int64 = b };
+                    return true;
+                }
+            case VarType.Date:
+                {
+                    // Preserve exact IEEE-754 bits (including -0.0 distinct from +0.0 and NaN) so grouping and
+                    // DoubleBitsToSortableInt64 ordering match RelationalOrder.Compare bit-for-bit (BUG-CRB-015).
+                    long bits = (long)nv.Bits;
+                    key = bits;
+                    variant = new NativeVariant { Vt = (ushort)VarType.Date, Int64 = bits };
+                    return true;
+                }
+            default:
+                failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.AggregateArgumentType", "unsupported fast key type");
+                return false;
+        }
+    }
+
+    private static bool TryStepDirectAggregates(
+        RowReader reader,
+        FastDirectAggSpec[] aggSpecs,
+        Span<AggregateState> groupStates,
+        out bool deletedRow,
+        out SqlFailure? failure)
+    {
+        deletedRow = false;
+        failure = null;
+        for (int a = 0; a < aggSpecs.Length; a++)
+        {
+            FastDirectAggSpec spec = aggSpecs[a];
+            ref AggregateState st = ref groupStates[a];
+            if (spec.Kind == 0)
+            {
+                st.Count++;
+                continue;
+            }
+            FieldResult fr = reader.Read(spec.Column!);
+            if (fr.Failure is { } failKind)
+            {
+                if (failKind == CursorFailure.DeletedRecord)
+                {
+                    deletedRow = true;
+                    failure = SqlFailure.Ace(SqlPhase.Open, 3167, "Record is deleted.");
+                    return false;
+                }
+                failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.Storage", fr.Detail ?? "storage failure");
+                return false;
+            }
+            NativeValue nv = fr.Value;
+            if (nv.Kind == NativeKind.Failed)
+            {
+                failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.Storage", nv.Failure ?? "storage failure");
+                return false;
+            }
+            if (nv.Kind == NativeKind.Null)
+            {
+                continue;
+            }
+            switch (spec.Kind)
+            {
+                case 1:
+                    st.Count++;
+                    break;
+                case 2:
+                    {
+                        st.Seen = true;
+                        st.Count++;
+                        st.Sum += (double)nv.Integer;
+                        if (double.IsInfinity(st.Sum))
+                        {
+                            failure = SqlFailure.Ace(SqlPhase.Open, AceError.Overflow, AceError.Describe(AceError.Overflow));
+                            return false;
+                        }
+                        break;
+                    }
+                case 3:
+                    {
+                        st.Seen = true;
+                        st.Count++;
+                        st.Sum += BitConverter.Int64BitsToDouble((long)nv.Bits);
+                        if (double.IsInfinity(st.Sum))
+                        {
+                            failure = SqlFailure.Ace(SqlPhase.Open, AceError.Overflow, AceError.Describe(AceError.Overflow));
+                            return false;
+                        }
+                        break;
+                    }
+                case 4:
+                    {
+                        st.Seen = true;
+                        st.Count++;
+                        try
+                        {
+                            st.Money = checked(st.Money + nv.Integer);
+                        }
+                        catch (OverflowException)
+                        {
+                            failure = SqlFailure.Ace(SqlPhase.Open, AceError.Overflow, AceError.Describe(AceError.Overflow));
+                            return false;
+                        }
+                        break;
+                    }
+            }
+        }
+        return true;
+    }
 
     private readonly IPhysicalOperator _child;
     private readonly BoundSelect _bound;
@@ -190,18 +751,8 @@ public sealed class HashAggregateOp : IPhysicalOperator
         var states = new List<AggregateState>();
         using var statesScope = new AggregateListScope(states);
         var groupIds = new List<int>();
-        var leases = new List<BudgetLease>();
         bool trackBudget = keys > 0 && context.ExecutionOptions?.Budget is not null;
-
-        void ReleaseLeases()
-        {
-            for (int i = 0; i < leases.Count; i++)
-            {
-                BudgetLease l = leases[i];
-                context.Budget.Release(ref l);
-            }
-            leases.Clear();
-        }
+        var budgetReserver = new BatchedBudgetReserver(trackBudget ? context.Budget : null);
 
         int NewGroup()
         {
@@ -225,12 +776,14 @@ public sealed class HashAggregateOp : IPhysicalOperator
 
         HashSet<ColumnDescriptor>? mixedBigIntSumColumns = AggregateEvaluator.FindMixedBigIntSumColumns(aggregates);
         DatabaseCollation? groupCollation = _bound.Context.DatabaseOrder as DatabaseCollation;
-        bool useGroupComposite = keys > 0 && groupCollation is not null;
+        SqlKeyColumnSpec[] keySpecs = Family2ExecutionHelpers.BuildGroupKeySpecs(_bound);
+        bool useScalarLongHash = ScalarLongGroupHashTable.CanAttemptForPlan(_bound, keySpecs);
+        var scalarLongHash = useScalarLongHash ? new ScalarLongGroupHashTable(64) : default;
+        bool useGroupComposite = !useScalarLongHash && keys > 0 && groupCollation is not null;
         var groupCommons = new VarType[keys];
         var groupGuid = new bool[keys];
         var groupBareType = new byte?[keys];
         var groupExtent = new TextKeyExtent[keys];
-        SqlKeyColumnSpec[] keySpecs = Family2ExecutionHelpers.BuildGroupKeySpecs(_bound);
         for (int k = 0; k < keys; k++)
         {
             groupGuid[k] = keySpecs[k].IsGuid;
@@ -247,6 +800,20 @@ public sealed class HashAggregateOp : IPhysicalOperator
         SqlFailure? unprobedMixedBigInt = null;
         Func<ExpressionFailure, SqlFailure> mapFail = f => SqlFailure.Of(f, SqlPhase.Open, _bound.Source, 0, _bound.Source.Length);
 
+        ColumnDescriptor? directKeyCol = null;
+        VarType directKeyVt = VarType.Empty;
+        FastDirectAggSpec[]? directAggSpecs = null;
+        bool useDirectBare = useScalarLongHash
+            && _coveringCursor is null
+            && _activeReader is not null
+            && !_childCarriesComplexSlots
+            && !_childMaterializesValues
+            && TryPrepareDirectBareSingleTableFastPath(_bound, mixedBigIntSumColumns, out directKeyCol, out directKeyVt, out directAggSpecs);
+        if (useDirectBare)
+        {
+            scalarLongHash.SetExpectedVarType(directKeyVt);
+        }
+
         bool allowGroupByAllLengths = Family2ExecutionHelpers.IsGeneralCollation(_bound.Context.DatabaseOrder)
             && context.CursorKind == ResultKind.Snapshot
             && !context.IsSubquery
@@ -255,14 +822,18 @@ public sealed class HashAggregateOp : IPhysicalOperator
             && _bound.Sources[0].Subquery is null
             && _bound.ComplexExpansionList.Count == 0;
 
-        ExpressionEvaluator[] keyEvaluators = CreateKeyEvaluators(_bound);
-        ExpressionEvaluator?[] aggArgEvaluators = CreateAggArgEvaluators(_bound);
+        ExpressionEvaluator[]? keyEvaluators = useDirectBare ? null : CreateKeyEvaluators(_bound);
+        ExpressionEvaluator?[]? aggArgEvaluators = useDirectBare ? null : CreateAggArgEvaluators(_bound);
         using ExpressionEvaluator? havingEval = _bound.Having?.CreateEvaluator();
         try
         {
+            long directGroupBytes = ResidentGroupOverheadBytes + 16L + (aggregates.Count * 64L);
+            AggregateState[]? directStagedStates = useDirectBare && context.SkipDeletedRows && aggregates.Count > 0
+                ? new AggregateState[aggregates.Count]
+                : null;
             while (true)
             {
-                if (context.CancellationToken.IsCancellationRequested)
+                if ((InputRowCount & 4095) == 0 && context.CancellationToken.IsCancellationRequested)
                 {
                     failure = SqlFailure.Canceled(SqlPhase.Open);
                     return false;
@@ -279,9 +850,87 @@ public sealed class HashAggregateOp : IPhysicalOperator
                 }
 
                 InputRowCount++;
+                if (useDirectBare && row.PrimaryRowId != default)
+                {
+                    _activeReader!.Position(row.PrimaryRowId);
+                    if (!TryReadDirectKeyField(_activeReader, directKeyCol!, directKeyVt, out bool isNullKey, out long scalarKey, out NativeVariant keyVar, out bool deletedKey, out failure))
+                    {
+                        if (deletedKey && context.SkipDeletedRows)
+                        {
+                            failure = null;
+                            continue;
+                        }
+                        return false;
+                    }
+                    int gDirect = scalarLongHash.FindGroup(isNullKey, scalarKey);
+                    if (gDirect < 0)
+                    {
+                        if (directStagedStates is not null)
+                        {
+                            Array.Clear(directStagedStates);
+                            if (!TryStepDirectAggregates(_activeReader, directAggSpecs!, directStagedStates, out bool deletedAggNew, out failure))
+                            {
+                                if (deletedAggNew)
+                                {
+                                    failure = null;
+                                    continue;
+                                }
+                                return false;
+                            }
+                        }
+                        if (!budgetReserver.TryConsume(directGroupBytes))
+                        {
+                            if (context.TempStore is null)
+                            {
+                                failure = SqlFailure.ResourceExceeded(
+                                    SqlPhase.Open,
+                                    "Resource.AggregateBudgetExceeded",
+                                    $"HashAggregateOp exceeded resident budget ({context.Budget.OrdinaryLimitBytes} bytes) without an ISqlTempStore");
+                                return false;
+                            }
+                            budgetReserver.ReleaseAll();
+                            probe[0] = keyVar;
+                            bool spilledDirectOk = ExecuteStandaloneSpilled(
+                                context,
+                                preloadedSlots: slots,
+                                preloadedStates: states,
+                                preloadedGroupCount: groupIds.Count,
+                                pendingKey: probe,
+                                hasPendingRow: true,
+                                pendingRow: row,
+                                preloadedUnprobedMixedBigInt: unprobedMixedBigInt,
+                                out failure);
+                            Family2ExecutionHelpers.ClearProbe(probe, 1);
+                            return spilledDirectOk;
+                        }
+                        gDirect = NewGroup();
+                        slots[gDirect * slotWidth] = keyVar;
+                        if (directStagedStates is not null)
+                        {
+                            directStagedStates.CopyTo(CollectionsMarshal.AsSpan(states).Slice(gDirect * aggregates.Count, aggregates.Count));
+                        }
+                        scalarLongHash.AddGroup(isNullKey, scalarKey, gDirect);
+                        groupIds.Add(gDirect);
+                        if (directStagedStates is not null)
+                        {
+                            continue;
+                        }
+                    }
+                    if (!TryStepDirectAggregates(_activeReader, directAggSpecs!, CollectionsMarshal.AsSpan(states).Slice(gDirect * aggregates.Count, aggregates.Count), out bool deletedAgg, out failure))
+                    {
+                        if (deletedAgg && context.SkipDeletedRows)
+                        {
+                            failure = null;
+                            continue;
+                        }
+                        return false;
+                    }
+                    continue;
+                }
+
                 BindStandaloneRow(row);
 
-                if (!EvaluateGroupKeys(_bound, _evalRow!, keys, keyEvaluators, probe, allowGroupByAllLengths, allowDerivedBaseMemo: false, isDerivedOrSubquery: context.IsSubquery, mapFail, out failure))
+                if (!EvaluateGroupKeys(_bound, _evalRow!, keys, keyEvaluators!, probe, allowGroupByAllLengths, allowDerivedBaseMemo: false, isDerivedOrSubquery: context.IsSubquery, mapFail, out failure))
                 {
                     ReleasePhysicalRowValues(ref row);
                     Family2ExecutionHelpers.ClearProbe(probe, keys);
@@ -295,8 +944,21 @@ public sealed class HashAggregateOp : IPhysicalOperator
                 }
                 else
                 {
+                    bool scalarIsNull = false;
+                    long scalarKey = 0;
                     int probeKeyLen = 0;
-                    if (useGroupComposite
+                    if (useScalarLongHash && !scalarLongHash.TryExtractKey(in probe[0], out scalarIsNull, out scalarKey))
+                    {
+                        useScalarLongHash = false;
+                        if (groupIds.Count > 0)
+                        {
+                            relationalHash.BuildFromExistingGroups(groupIds.Count, slots, slotWidth, keys, relationalComparer, hashSeed);
+                            relationalHashInitialized = true;
+                        }
+                    }
+
+                    if (!useScalarLongHash
+                        && useGroupComposite
                         && !AggregateEvaluator.TryEncodeGroupCompositeKey(probe, keys, groupCollation, groupCommons, groupGuid, groupBareType, groupExtent, ref compositeKeys, out probeKeyLen))
                     {
                         useGroupComposite = false;
@@ -307,10 +969,14 @@ public sealed class HashAggregateOp : IPhysicalOperator
                         }
                     }
 
-                    ReadOnlySpan<byte> probeKeySpan = useGroupComposite ? compositeKeys.ProbeSpan(probeKeyLen) : default;
+                    ReadOnlySpan<byte> probeKeySpan = !useScalarLongHash && useGroupComposite ? compositeKeys.ProbeSpan(probeKeyLen) : default;
                     ulong relHashVal = 0;
                     bool hasRelHash = false;
-                    if (useGroupComposite)
+                    if (useScalarLongHash)
+                    {
+                        group = scalarLongHash.FindGroup(scalarIsNull, scalarKey);
+                    }
+                    else if (useGroupComposite)
                     {
                         group = compositeKeys.FindGroup(probeKeySpan);
                     }
@@ -333,10 +999,9 @@ public sealed class HashAggregateOp : IPhysicalOperator
                     if (group < 0)
                     {
                         long groupBytes = ResidentGroupOverheadBytes
-                            + TempRecordCodec.EstimateOwnedBytes(probe.AsSpan(0, keys))
+                            + (useScalarLongHash ? 16L : TempRecordCodec.EstimateOwnedBytes(probe.AsSpan(0, keys)))
                             + (aggregates.Count * 64L);
-                        BudgetLease lease = default;
-                        if (trackBudget && !context.Budget.TryReserve(BudgetAccount.OperatorState, groupBytes, out lease))
+                        if (!budgetReserver.TryConsume(groupBytes))
                         {
                             if (context.TempStore is null)
                             {
@@ -350,7 +1015,7 @@ public sealed class HashAggregateOp : IPhysicalOperator
                             }
 
                             // Spill all resident groups + current pending row + remaining child rows into SpillableAggregateStore!
-                            ReleaseLeases();
+                            budgetReserver.ReleaseAll();
                             bool spilledOk = ExecuteStandaloneSpilled(
                                 context,
                                 preloadedSlots: slots,
@@ -372,7 +1037,11 @@ public sealed class HashAggregateOp : IPhysicalOperator
                             slots[(group * slotWidth) + k] = probe[k];
                             probe[k] = default;
                         }
-                        if (useGroupComposite)
+                        if (useScalarLongHash)
+                        {
+                            scalarLongHash.AddGroup(scalarIsNull, scalarKey, group);
+                        }
+                        else if (useGroupComposite)
                         {
                             compositeKeys.AddKey(probeKeySpan);
                         }
@@ -382,17 +1051,13 @@ public sealed class HashAggregateOp : IPhysicalOperator
                             relationalHashInitialized = true;
                         }
                         groupIds.Add(group);
-                        if (trackBudget)
-                        {
-                            leases.Add(lease);
-                        }
                     }
                     Family2ExecutionHelpers.ClearProbe(probe, keys);
                 }
 
                 for (int a = 0; a < aggregates.Count; a++)
                 {
-                    if (!AggregateEvaluator.Step(_bound, _evalRow!, aggregates[a], aggArgEvaluators[a], ref CollectionsMarshal.AsSpan(states)[(group * aggregates.Count) + a], mixedBigIntSumColumns, ref unprobedMixedBigInt, mapFail, out failure))
+                    if (!AggregateEvaluator.Step(_bound, _evalRow!, aggregates[a], aggArgEvaluators![a], ref CollectionsMarshal.AsSpan(states)[(group * aggregates.Count) + a], mixedBigIntSumColumns, ref unprobedMixedBigInt, mapFail, out failure))
                     {
                         ReleasePhysicalRowValues(ref row);
                         return false;
@@ -404,7 +1069,11 @@ public sealed class HashAggregateOp : IPhysicalOperator
 
             if (keys > 0 && groupIds.Count > 1)
             {
-                if (useGroupComposite)
+                if (useScalarLongHash)
+                {
+                    scalarLongHash.WriteSortedGroupIds(groupIds);
+                }
+                else if (useGroupComposite)
                 {
                     compositeKeys.SortGroupIds(groupIds);
                 }
@@ -476,7 +1145,7 @@ public sealed class HashAggregateOp : IPhysicalOperator
         {
             SelectProjectionCoercer.DisposeEvaluators(keyEvaluators);
             SelectProjectionCoercer.DisposeEvaluators(aggArgEvaluators);
-            ReleaseLeases();
+            budgetReserver.ReleaseAll();
             Family2ExecutionHelpers.ClearProbe(probe, keys);
             compositeKeys.Dispose();
             Family2ExecutionHelpers.ClearSlots(slots);
@@ -877,9 +1546,238 @@ public sealed class HashAggregateOp : IPhysicalOperator
     // =========================================================================
 
     /// <summary>
+    /// Fast streaming single-table base-scan <c>GROUP BY</c> cutover for direct bare fixed-width keys and simple
+    /// aggregates (<c>COUNT(*)</c>, <c>COUNT(col)</c>, <c>SUM(col)</c>) with zero upfront <c>List&lt;ResultRow&gt;</c>
+    /// materialization and on-demand tight-budget spill fallback (Wave W225).
+    /// </summary>
+    internal static bool TryExecuteSingleTableScanForCursor(
+        IFamily2ExecutionHost host,
+        bool skipDeletedRows,
+        out List<ResultRow>? rows,
+        out SqlFailure? failure)
+    {
+        rows = null;
+        failure = null;
+        BoundSelect plan = host.Plan;
+        int keys = plan.Keys.Count;
+        if (keys != 1
+            || plan.Where is not null
+            || plan.Tree is not null
+            || plan.IsUnion
+            || plan.IsCrosstab
+            || plan.Sources.Count != 1
+            || plan.Sources[0].Subquery is not null
+            || plan.ComplexExpansionList.Count > 0
+            || plan.Subqueries.Count > 0
+            || host.Derived
+            || host.Readers.Length == 0
+            || host.Readers[0] is not { } reader)
+        {
+            return false;
+        }
+
+        if (host.ExecutionOptions is { OnDemandSpillOnly: false } opts
+            && (opts.Budget is not null || opts.TempStore is not null))
+        {
+            return false;
+        }
+
+        List<AggregateSpec> aggregates = plan.Aggregates;
+        HashSet<ColumnDescriptor>? mixedBigIntSumColumns = AggregateEvaluator.FindMixedBigIntSumColumns(aggregates);
+        if (!TryPrepareDirectBareSingleTableFastPath(plan, mixedBigIntSumColumns, out ColumnDescriptor? keyCol, out VarType keyVt, out FastDirectAggSpec[]? aggSpecs))
+        {
+            return false;
+        }
+
+        int slotWidth = 1 + aggregates.Count;
+        host.SlotWidth = slotWidth;
+        List<NativeVariant> slots = host.Slots;
+        var states = new List<AggregateState>();
+        using var statesScope = new AggregateListScope(states);
+        var sorted = new List<int>();
+        var scalarLongHash = new ScalarLongGroupHashTable(64);
+        scalarLongHash.SetExpectedVarType(keyVt);
+
+        bool trackBudget = host.ExecutionOptions is { OnDemandSpillOnly: true, Budget: not null };
+        var budgetReserver = new BatchedBudgetReserver(trackBudget ? host.GetSpillBudget() : null);
+        long groupBytes = ResidentGroupOverheadBytes + 16L + (aggregates.Count * 64L);
+        AggregateState[]? stagedStates = skipDeletedRows && aggregates.Count > 0
+            ? new AggregateState[aggregates.Count]
+            : null;
+        long scannedRows = 0;
+
+        try
+        {
+            for (RowId? root = reader.Scan.Next(null); root is { } rid; root = reader.Scan.Next(rid))
+            {
+                if ((scannedRows++ & 4095) == 0 && host.CancellationToken.IsCancellationRequested)
+                {
+                    failure = SqlFailure.Canceled(SqlPhase.Open);
+                    return true;
+                }
+
+                reader.Position(rid);
+                if (!TryReadDirectKeyField(reader, keyCol!, keyVt, out bool isNullKey, out long scalarKey, out NativeVariant keyVar, out bool deletedKey, out failure))
+                {
+                    if (deletedKey && skipDeletedRows)
+                    {
+                        failure = null;
+                        continue;
+                    }
+                    return true;
+                }
+
+                int g = scalarLongHash.FindGroup(isNullKey, scalarKey);
+                if (g < 0)
+                {
+                    if (stagedStates is not null)
+                    {
+                        Array.Clear(stagedStates);
+                        if (!TryStepDirectAggregates(reader, aggSpecs!, stagedStates, out bool deletedAggNew, out failure))
+                        {
+                            if (deletedAggNew)
+                            {
+                                failure = null;
+                                continue;
+                            }
+                            return true;
+                        }
+                    }
+                    if (!budgetReserver.TryConsume(groupBytes))
+                    {
+                        if (host.ExecutionOptions?.TempStore is null)
+                        {
+                            failure = SqlFailure.ResourceExceeded(
+                                SqlPhase.Open,
+                                "Resource.AggregateBudgetExceeded",
+                                $"HashAggregateOp exceeded resident budget ({host.GetSpillBudget().OrdinaryLimitBytes} bytes) without an ISqlTempStore");
+                            return true;
+                        }
+
+                        // Spill preloaded resident groups + remaining scan rows (starting at rid) via SpillableAggregateStore!
+                        budgetReserver.ReleaseAll();
+                        var preloadedSlots = new List<NativeVariant>(slots);
+                        slots.Clear();
+                        var remaining = new List<ResultRow> { new(rid, -1, 0) };
+                        for (RowId? rem = reader.Scan.Next(rid); rem is { } remId; rem = reader.Scan.Next(remId))
+                        {
+                            remaining.Add(new ResultRow(remId, -1, remaining.Count));
+                        }
+                        if (reader.Scan.LastFailure is { } remScanFail)
+                        {
+                            Family2ExecutionHelpers.ClearSlots(preloadedSlots);
+                            failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.Storage", remScanFail.Predicate);
+                            return true;
+                        }
+                        try
+                        {
+                            rows = ExecuteSpilledForCursor(
+                                host,
+                                remaining,
+                                keys,
+                                aggregates,
+                                mixedBigIntSumColumns,
+                                out failure,
+                                preloadedSlots: preloadedSlots,
+                                preloadedStates: states,
+                                preloadedGroupCount: sorted.Count,
+                                skipDeletedRows: skipDeletedRows);
+                            return true;
+                        }
+                        finally
+                        {
+                            Family2ExecutionHelpers.ClearSlots(preloadedSlots);
+                        }
+                    }
+
+                    g = slots.Count / slotWidth;
+                    slots.Add(keyVar);
+                    for (int i = 1; i < slotWidth; i++)
+                    {
+                        slots.Add(default);
+                    }
+                    for (int a = 0; a < aggregates.Count; a++)
+                    {
+                        states.Add(stagedStates is not null ? stagedStates[a] : default);
+                    }
+                    scalarLongHash.AddGroup(isNullKey, scalarKey, g);
+                    sorted.Add(g);
+                    if (stagedStates is not null)
+                    {
+                        continue;
+                    }
+                }
+
+                if (!TryStepDirectAggregates(reader, aggSpecs!, CollectionsMarshal.AsSpan(states).Slice(g * aggregates.Count, aggregates.Count), out bool deletedAgg, out failure))
+                {
+                    if (deletedAgg && skipDeletedRows)
+                    {
+                        failure = null;
+                        continue;
+                    }
+                    return true;
+                }
+            }
+
+            if (reader.Scan.LastFailure is { } scanFail)
+            {
+                failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.Storage", scanFail.Predicate);
+                return true;
+            }
+
+            if (sorted.Count > 1)
+            {
+                scalarLongHash.WriteSortedGroupIds(sorted);
+            }
+        }
+        finally
+        {
+            budgetReserver.ReleaseAll();
+        }
+
+        int groupCount = slots.Count / slotWidth;
+        Span<AggregateState> stateSpan = CollectionsMarshal.AsSpan(states);
+        for (int g = 0; g < groupCount; g++)
+        {
+            for (int a = 0; a < aggregates.Count; a++)
+            {
+                slots[(g * slotWidth) + 1 + a] = AggregateEvaluator.Finish(plan, aggregates[a], ref stateSpan[(g * aggregates.Count) + a], out failure);
+                if (failure is not null)
+                {
+                    return true;
+                }
+            }
+        }
+
+        var result = new List<ResultRow>(sorted.Count);
+        using ExpressionEvaluator? havingEval = plan.Having?.CreateEvaluator();
+        foreach (int g in sorted)
+        {
+            if (havingEval is not null)
+            {
+                host.CurrentGroup = g;
+                RowTest t = havingEval.Test(host);
+                if (t == RowTest.Failed)
+                {
+                    failure = host.At(havingEval.LastFailure!);
+                    return true;
+                }
+                if (t == RowTest.NoMatch)
+                {
+                    continue;
+                }
+            }
+            result.Add(new ResultRow(default, g, result.Count));
+        }
+
+        rows = result;
+        return true;
+    }
+
+    /// <summary>
     /// Live cursor cutover entry point replacing <c>SelectCursor.Preparer.Groups</c> and <c>SpilledGroups</c>
-    /// (Master Plan §5.4, Wave R6). Uses <see cref="GroupCompositeKeyStore"/> + <see cref="GroupRelationalHashStore"/>
-    /// (eliminating the legacy <c>O(G^2)</c> sorted-list insertion fallback) and <see cref="SpillableAggregateStore"/>.
+    /// (Master Plan §5.4, Wave R6). Uses <see cref="ScalarLongGroupHashTable"/>, <see cref="GroupCompositeKeyStore"/>,
+    /// and <see cref="GroupRelationalHashStore"/> with batched on-demand budget checks and <see cref="SpillableAggregateStore"/>.
     /// </summary>
     internal static List<ResultRow>? ExecuteForCursor(
         IFamily2ExecutionHost host,
@@ -894,7 +1792,10 @@ public sealed class HashAggregateOp : IPhysicalOperator
         host.SlotWidth = slotWidth;
 
         HashSet<ColumnDescriptor>? mixedBigIntSumColumns = AggregateEvaluator.FindMixedBigIntSumColumns(aggregates);
-        if (keys > 0 && host.ShouldSpillForEstimatedBytes((long)roots.Count * Math.Max(1, slotWidth) * 64L))
+        bool forceSpill = keys > 0
+            && host.ExecutionOptions is { OnDemandSpillOnly: false } forceOpts
+            && (forceOpts.Budget is not null || forceOpts.TempStore is not null);
+        if (forceSpill)
         {
             return ExecuteSpilledForCursor(host, roots, keys, aggregates, mixedBigIntSumColumns, out failure);
         }
@@ -903,6 +1804,8 @@ public sealed class HashAggregateOp : IPhysicalOperator
         var states = new List<AggregateState>();
         using var statesScope = new AggregateListScope(states);
         var sorted = new List<int>();
+        bool trackBudget = keys > 0 && host.ExecutionOptions is { OnDemandSpillOnly: true, Budget: not null };
+        var budgetReserver = new BatchedBudgetReserver(trackBudget ? host.GetSpillBudget() : null);
 
         int NewGroup()
         {
@@ -927,12 +1830,14 @@ public sealed class HashAggregateOp : IPhysicalOperator
         bool hasDerivedSource = plan.Sources.Count == 1 && plan.Sources[0].Subquery is not null;
         TextCollation? collation = plan.Context.DatabaseOrder;
         DatabaseCollation? groupCollation = collation as DatabaseCollation;
-        bool useGroupComposite = keys > 0 && groupCollation is not null;
+        SqlKeyColumnSpec[] keySpecs = Family2ExecutionHelpers.BuildGroupKeySpecs(plan);
+        bool useScalarLongHash = ScalarLongGroupHashTable.CanAttemptForPlan(plan, keySpecs);
+        var scalarLongHash = useScalarLongHash ? new ScalarLongGroupHashTable(64) : default;
+        bool useGroupComposite = !useScalarLongHash && keys > 0 && groupCollation is not null;
         var groupCommons = new VarType[keys];
         var groupGuid = new bool[keys];
         var groupBareType = new byte?[keys];
         var groupExtent = new TextKeyExtent[keys];
-        SqlKeyColumnSpec[] keySpecs = Family2ExecutionHelpers.BuildGroupKeySpecs(plan);
         for (int k = 0; k < keys; k++)
         {
             groupGuid[k] = keySpecs[k].IsGuid;
@@ -979,14 +1884,90 @@ public sealed class HashAggregateOp : IPhysicalOperator
         Func<ExpressionFailure, SqlFailure> mapFail = host.At;
         bool isDerivedOrSubquery = host.IsDerivedTable || host.IsSubquery;
 
-        ExpressionEvaluator[] keyEvaluators = CreateKeyEvaluators(plan);
-        ExpressionEvaluator?[] aggArgEvaluators = CreateAggArgEvaluators(plan);
+        ColumnDescriptor? directKeyCol = null;
+        VarType directKeyVt = VarType.Empty;
+        FastDirectAggSpec[]? directAggSpecs = null;
+        bool useDirectBare = useScalarLongHash
+            && host.Readers.Length == 1
+            && host.Readers[0] is not null
+            && TryPrepareDirectBareSingleTableFastPath(plan, mixedBigIntSumColumns, out directKeyCol, out directKeyVt, out directAggSpecs);
+        if (useDirectBare)
+        {
+            scalarLongHash.SetExpectedVarType(directKeyVt);
+        }
+
+        ExpressionEvaluator[]? keyEvaluators = useDirectBare ? null : CreateKeyEvaluators(plan);
+        ExpressionEvaluator?[]? aggArgEvaluators = useDirectBare ? null : CreateAggArgEvaluators(plan);
         try
         {
-            foreach (ResultRow root in roots)
+            long directGroupBytes = ResidentGroupOverheadBytes + 16L + (aggregates.Count * 64L);
+            RowReader? directReader = useDirectBare ? host.Readers[0] : null;
+            for (int rowIdx = 0; rowIdx < roots.Count; rowIdx++)
             {
+                if ((rowIdx & 4095) == 0 && host.CancellationToken.IsCancellationRequested)
+                {
+                    failure = SqlFailure.Canceled(SqlPhase.Open);
+                    return null;
+                }
+                ResultRow root = roots[rowIdx];
+
+                if (useDirectBare && root.Tuple < 0 && root.Group < 0)
+                {
+                    directReader!.Position(root.Root);
+                    if (!TryReadDirectKeyField(directReader, directKeyCol!, directKeyVt, out bool isNullKey, out long scalarKey, out NativeVariant keyVar, out _, out failure))
+                    {
+                        return null;
+                    }
+                    int gDirect = scalarLongHash.FindGroup(isNullKey, scalarKey);
+                    if (gDirect < 0)
+                    {
+                        if (!budgetReserver.TryConsume(directGroupBytes))
+                        {
+                            if (host.ExecutionOptions?.TempStore is null)
+                            {
+                                failure = SqlFailure.ResourceExceeded(
+                                    SqlPhase.Open,
+                                    "Resource.AggregateBudgetExceeded",
+                                    $"HashAggregateOp exceeded resident budget ({host.GetSpillBudget().OrdinaryLimitBytes} bytes) without an ISqlTempStore");
+                                return null;
+                            }
+                            budgetReserver.ReleaseAll();
+                            var preloadedSlots = new List<NativeVariant>(slots);
+                            slots.Clear();
+                            try
+                            {
+                                return ExecuteSpilledForCursor(
+                                    host,
+                                    roots,
+                                    keys,
+                                    aggregates,
+                                    mixedBigIntSumColumns,
+                                    out failure,
+                                    startIndex: rowIdx,
+                                    preloadedSlots: preloadedSlots,
+                                    preloadedStates: states,
+                                    preloadedGroupCount: sorted.Count,
+                                    preloadedUnprobedMixedBigInt: unprobedMixedBigInt);
+                            }
+                            finally
+                            {
+                                Family2ExecutionHelpers.ClearSlots(preloadedSlots);
+                            }
+                        }
+                        gDirect = NewGroup();
+                        slots[gDirect * slotWidth] = keyVar;
+                        scalarLongHash.AddGroup(isNullKey, scalarKey, gDirect);
+                        sorted.Add(gDirect);
+                    }
+                    if (!TryStepDirectAggregates(directReader, directAggSpecs!, CollectionsMarshal.AsSpan(states).Slice(gDirect * aggregates.Count, aggregates.Count), out _, out failure))
+                    {
+                        return null;
+                    }
+                    continue;
+                }
+
                 host.Stand(root);
-                if (!EvaluateGroupKeys(plan, host, keys, keyEvaluators, probe, allowGroupByAllLengths, allowDerivedBaseMemoGroupBy, isDerivedOrSubquery, mapFail, out failure))
+                if (!EvaluateGroupKeys(plan, host, keys, keyEvaluators!, probe, allowGroupByAllLengths, allowDerivedBaseMemoGroupBy, isDerivedOrSubquery, mapFail, out failure))
                 {
                     Family2ExecutionHelpers.ClearProbe(probe, keys);
                     return null;
@@ -999,8 +1980,21 @@ public sealed class HashAggregateOp : IPhysicalOperator
                 }
                 else
                 {
+                    bool scalarIsNull = false;
+                    long scalarKey = 0;
                     int probeKeyLen = 0;
-                    if (useGroupComposite
+                    if (useScalarLongHash && !scalarLongHash.TryExtractKey(in probe[0], out scalarIsNull, out scalarKey))
+                    {
+                        useScalarLongHash = false;
+                        if (sorted.Count > 0)
+                        {
+                            groupRelationalHash.BuildFromExistingGroups(sorted.Count, slots, slotWidth, keys, relationalComparer, hashSeed);
+                            relationalHashInitialized = true;
+                        }
+                    }
+
+                    if (!useScalarLongHash
+                        && useGroupComposite
                         && !AggregateEvaluator.TryEncodeGroupCompositeKey(probe, keys, groupCollation, groupCommons, groupGuid, groupBareType, groupExtent, ref groupCompositeKeys, out probeKeyLen))
                     {
                         useGroupComposite = false;
@@ -1011,10 +2005,14 @@ public sealed class HashAggregateOp : IPhysicalOperator
                         }
                     }
 
-                    ReadOnlySpan<byte> probeKeySpan = useGroupComposite ? groupCompositeKeys.ProbeSpan(probeKeyLen) : default;
+                    ReadOnlySpan<byte> probeKeySpan = !useScalarLongHash && useGroupComposite ? groupCompositeKeys.ProbeSpan(probeKeyLen) : default;
                     ulong relHashVal = 0;
                     bool hasRelHash = false;
-                    if (useGroupComposite)
+                    if (useScalarLongHash)
+                    {
+                        group = scalarLongHash.FindGroup(scalarIsNull, scalarKey);
+                    }
+                    else if (useGroupComposite)
                     {
                         group = groupCompositeKeys.FindGroup(probeKeySpan);
                     }
@@ -1035,13 +2033,55 @@ public sealed class HashAggregateOp : IPhysicalOperator
 
                     if (group < 0)
                     {
+                        long groupBytes = ResidentGroupOverheadBytes
+                            + (useScalarLongHash ? 16L : TempRecordCodec.EstimateOwnedBytes(probe.AsSpan(0, keys)))
+                            + (aggregates.Count * 64L);
+                        if (!budgetReserver.TryConsume(groupBytes))
+                        {
+                            Family2ExecutionHelpers.ClearProbe(probe, keys);
+                            if (host.ExecutionOptions?.TempStore is null)
+                            {
+                                failure = SqlFailure.ResourceExceeded(
+                                    SqlPhase.Open,
+                                    "Resource.AggregateBudgetExceeded",
+                                    $"HashAggregateOp exceeded resident budget ({host.GetSpillBudget().OrdinaryLimitBytes} bytes) without an ISqlTempStore");
+                                return null;
+                            }
+                            budgetReserver.ReleaseAll();
+                            var preloadedSlots = new List<NativeVariant>(slots);
+                            slots.Clear();
+                            try
+                            {
+                                return ExecuteSpilledForCursor(
+                                    host,
+                                    roots,
+                                    keys,
+                                    aggregates,
+                                    mixedBigIntSumColumns,
+                                    out failure,
+                                    startIndex: rowIdx,
+                                    preloadedSlots: preloadedSlots,
+                                    preloadedStates: states,
+                                    preloadedGroupCount: sorted.Count,
+                                    preloadedUnprobedMixedBigInt: unprobedMixedBigInt);
+                            }
+                            finally
+                            {
+                                Family2ExecutionHelpers.ClearSlots(preloadedSlots);
+                            }
+                        }
+
                         group = NewGroup();
                         for (int k = 0; k < keys; k++)
                         {
                             slots[(group * slotWidth) + k] = probe[k];
                             probe[k] = default;
                         }
-                        if (useGroupComposite)
+                        if (useScalarLongHash)
+                        {
+                            scalarLongHash.AddGroup(scalarIsNull, scalarKey, group);
+                        }
+                        else if (useGroupComposite)
                         {
                             groupCompositeKeys.AddKey(probeKeySpan);
                         }
@@ -1057,7 +2097,7 @@ public sealed class HashAggregateOp : IPhysicalOperator
 
                 for (int a = 0; a < aggregates.Count; a++)
                 {
-                    if (!AggregateEvaluator.Step(plan, host, aggregates[a], aggArgEvaluators[a], ref CollectionsMarshal.AsSpan(states)[(group * aggregates.Count) + a], mixedBigIntSumColumns, ref unprobedMixedBigInt, mapFail, out failure))
+                    if (!AggregateEvaluator.Step(plan, host, aggregates[a], aggArgEvaluators![a], ref CollectionsMarshal.AsSpan(states)[(group * aggregates.Count) + a], mixedBigIntSumColumns, ref unprobedMixedBigInt, mapFail, out failure))
                     {
                         return null;
                     }
@@ -1066,7 +2106,11 @@ public sealed class HashAggregateOp : IPhysicalOperator
 
             if (keys > 0 && sorted.Count > 1)
             {
-                if (useGroupComposite)
+                if (useScalarLongHash)
+                {
+                    scalarLongHash.WriteSortedGroupIds(sorted);
+                }
+                else if (useGroupComposite)
                 {
                     groupCompositeKeys.SortGroupIds(sorted);
                 }
@@ -1080,6 +2124,7 @@ public sealed class HashAggregateOp : IPhysicalOperator
         {
             SelectProjectionCoercer.DisposeEvaluators(keyEvaluators);
             SelectProjectionCoercer.DisposeEvaluators(aggArgEvaluators);
+            budgetReserver.ReleaseAll();
             Family2ExecutionHelpers.ClearProbe(probe, keys);
             groupCompositeKeys.Dispose();
         }
@@ -1132,7 +2177,13 @@ public sealed class HashAggregateOp : IPhysicalOperator
         int keys,
         List<AggregateSpec> aggregates,
         HashSet<ColumnDescriptor>? mixedBigIntSumColumns,
-        out SqlFailure? failure)
+        out SqlFailure? failure,
+        int startIndex = 0,
+        List<NativeVariant>? preloadedSlots = null,
+        List<AggregateState>? preloadedStates = null,
+        int preloadedGroupCount = 0,
+        SqlFailure? preloadedUnprobedMixedBigInt = null,
+        bool skipDeletedRows = false)
     {
         failure = null;
         BoundSelect plan = host.Plan;
@@ -1181,7 +2232,7 @@ public sealed class HashAggregateOp : IPhysicalOperator
             && !spillDerivedMemoSrc.IsCrosstab;
 
         NativeVariant[] probe = new NativeVariant[keys];
-        SqlFailure? unprobedMixedBigInt = null;
+        SqlFailure? unprobedMixedBigInt = preloadedUnprobedMixedBigInt;
         int preFallbackSpilledRuns = 0;
         int preFallbackEvictions = 0;
         int preFallbackReloads = 0;
@@ -1195,72 +2246,111 @@ public sealed class HashAggregateOp : IPhysicalOperator
         using ExpressionEvaluator? havingEval = plan.Having?.CreateEvaluator();
         try
         {
-            foreach (ResultRow root in roots)
+            bool CheckCursorCompositeFallback(ReadOnlySpan<NativeVariant> keyRow, out SqlFailure? fbFail)
             {
+                fbFail = null;
+                if (!compositeActive || CompositeSqlKeys.TryCheckUniformRowCompatibility(keyRow, keySpecs, collation as DatabaseCollation, seenTypes))
+                {
+                    return true;
+                }
+                compositeActive = false;
+                if (store.SpilledRunCount == 0)
+                {
+                    comparer.UseCompositeIndexKeys = false;
+                    return store.TryResortResidentAfterComparerFallback(out fbFail);
+                }
+                preFallbackSpilledRuns += store.SpilledRunCount;
+                preFallbackEvictions += store.EvictionCount;
+                preFallbackReloads += store.ReloadCount;
+                long oldFrameHeadroom = store.MaxObservedFrameBytes;
+                SqlExecutionBudget spillBudget = host.GetSpillBudget();
+                var relationalComparer = new SqlKeyComparer(collation, keySpecs, useCompositeIndexKeys: false);
+                SpillableAggregateStore relationalStore = new(
+                    relationalComparer,
+                    keys,
+                    aggregates.Count,
+                    spillBudget,
+                    host.ExecutionOptions!.TempStore,
+                    host.ExecutionOptions,
+                    descriptorVersion: 1,
+                    keyDescriptorId: 1,
+                    cancellation: host.CancellationToken);
+                if (!store.TryDrainInKeyOrder(
+                        g =>
+                        {
+                            if (!relationalStore.TryImportGroupState(g, out SqlFailure? impFail))
+                            {
+                                return impFail;
+                            }
+                            if (relationalStore.ResidentGroupCount > 0 && spillBudget.OrdinaryRemainingBytes < oldFrameHeadroom)
+                            {
+                                if (!relationalStore.EvictAllResident(out SqlFailure? evFail))
+                                {
+                                    return evFail;
+                                }
+                            }
+                            return null;
+                        },
+                        out fbFail))
+                {
+                    relationalStore.Dispose();
+                    return false;
+                }
+                preFallbackSpillWriteBytes += store.TotalSpillWriteBytes;
+                store.Dispose();
+                store = relationalStore;
+                comparer = relationalComparer;
+                return true;
+            }
+
+            if (preloadedSlots is not null && preloadedStates is not null && preloadedGroupCount > 0)
+            {
+                Span<AggregateState> preStateSpan = CollectionsMarshal.AsSpan(preloadedStates);
+                for (int g = 0; g < preloadedGroupCount; g++)
+                {
+                    var ownedKeys = new NativeVariant[keys];
+                    for (int k = 0; k < keys; k++)
+                    {
+                        ownedKeys[k] = SelectValues.Copy(preloadedSlots[(g * slotWidth) + k]);
+                    }
+                    if (!CheckCursorCompositeFallback(ownedKeys, out failure))
+                    {
+                        Family2ExecutionHelpers.ClearProbe(ownedKeys, keys);
+                        return null;
+                    }
+                    var accs = new SqlAggregateAccumulator[aggregates.Count];
+                    for (int a = 0; a < aggregates.Count; a++)
+                    {
+                        accs[a] = AggregateEvaluator.ToAccumulator(preStateSpan[(g * aggregates.Count) + a]);
+                        accs[a].Value = SelectValues.Copy(accs[a].Value);
+                    }
+                    using var grpState = new AggregateGroupState(ownedKeys, accs, stateVersion: (ulong)(g + 1), descriptorVersion: 1, completedCellCount: aggregates.Count, orderToken: g);
+                    if (!store.TryImportGroupState(grpState, out failure))
+                    {
+                        return null;
+                    }
+                }
+            }
+
+            for (int rIdx = startIndex; rIdx < roots.Count; rIdx++)
+            {
+                ResultRow root = roots[rIdx];
                 host.Stand(root);
                 if (!EvaluateGroupKeys(plan, host, keys, keyEvaluators, probe, allowGroupByAllLengths, allowDerivedBaseMemoGroupBy, isDerivedOrSubquery, mapFail, out failure))
                 {
                     Family2ExecutionHelpers.ClearProbe(probe, keys);
+                    if (skipDeletedRows && failure is { IsNotModelled: false, Number: 3167 })
+                    {
+                        failure = null;
+                        continue;
+                    }
                     return null;
                 }
 
-                if (compositeActive && !CompositeSqlKeys.TryCheckUniformRowCompatibility(probe, keySpecs, collation as DatabaseCollation, seenTypes))
+                if (!CheckCursorCompositeFallback(probe, out failure))
                 {
-                    compositeActive = false;
-                    if (store.SpilledRunCount == 0)
-                    {
-                        comparer.UseCompositeIndexKeys = false;
-                        if (!store.TryResortResidentAfterComparerFallback(out failure))
-                        {
-                            Family2ExecutionHelpers.ClearProbe(probe, keys);
-                            return null;
-                        }
-                    }
-                    else
-                    {
-                        preFallbackSpilledRuns += store.SpilledRunCount;
-                        preFallbackEvictions += store.EvictionCount;
-                        preFallbackReloads += store.ReloadCount;
-                        long oldFrameHeadroom = store.MaxObservedFrameBytes;
-                        SqlExecutionBudget spillBudget = host.GetSpillBudget();
-                        var relationalComparer = new SqlKeyComparer(collation, keySpecs, useCompositeIndexKeys: false);
-                        SpillableAggregateStore relationalStore = new(
-                            relationalComparer,
-                            keys,
-                            aggregates.Count,
-                            spillBudget,
-                            host.ExecutionOptions!.TempStore,
-                            host.ExecutionOptions,
-                            descriptorVersion: 1,
-                            keyDescriptorId: 1,
-                            cancellation: host.CancellationToken);
-                        if (!store.TryDrainInKeyOrder(
-                                g =>
-                                {
-                                    if (!relationalStore.TryImportGroupState(g, out SqlFailure? impFail))
-                                    {
-                                        return impFail;
-                                    }
-                                    if (relationalStore.ResidentGroupCount > 0 && spillBudget.OrdinaryRemainingBytes < oldFrameHeadroom)
-                                    {
-                                        if (!relationalStore.EvictAllResident(out SqlFailure? evFail))
-                                        {
-                                            return evFail;
-                                        }
-                                    }
-                                    return null;
-                                },
-                                out failure))
-                        {
-                            relationalStore.Dispose();
-                            Family2ExecutionHelpers.ClearProbe(probe, keys);
-                            return null;
-                        }
-                        preFallbackSpillWriteBytes += store.TotalSpillWriteBytes;
-                        store.Dispose();
-                        store = relationalStore;
-                        comparer = relationalComparer;
-                    }
+                    Family2ExecutionHelpers.ClearProbe(probe, keys);
+                    return null;
                 }
 
                 if (!store.TryGetOrCreateGroup(probe, out AggregateGroupState? group, out _, out failure))
