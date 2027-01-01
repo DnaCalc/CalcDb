@@ -687,6 +687,38 @@ public sealed unsafe class Wave225DaoPerfPolishTests(ITestOutputHelper output) :
                 Ok(Method(snap, "Close"));
             }
             Assert.Equal(baselineViews, db.Session.Cache.CaptureRetentionAccounting().RegisteredViews);
+
+            // Gate 4 Blocker #1 regression: 1-column non-scalar (TEXT, fastStandCol == -1) deferred ORDER BY snapshot
+            // MUST NOT bypass _deferredSnapshotReader via Cursor.ReadBatch after concurrent UPDATE/DELETE!
+            SelectRecordsetObject singleTextSnap = Recover<SelectRecordsetObject>(
+                Ok(Method(db, "OpenRecordset", "SELECT Tag FROM OrdT ORDER BY Tag", DbOpenSnapshot)));
+            try
+            {
+                Assert.Equal(baselineViews + 1, db.Session.Cache.CaptureRetentionAccounting().RegisteredViews);
+                Ok(Method(db, "Execute", "UPDATE OrdT SET Tag = 'MOD' WHERE Id = 3", DbFailOnError));
+                Ok(Method(db, "Execute", "DELETE FROM OrdT WHERE Id = 4", DbFailOnError));
+
+                using (OwnedVariant grid = TakeArray(Ok(Method(singleTextSnap, "GetRows", 20))))
+                {
+                    nint psa = grid.Pointer->Pointer;
+                    // Pre-commit snapshot had 9 surviving rows (Id 1, 3..10): Tag values must include Init-3 and Init-4, NEVER 'MOD'!
+                    Assert.Equal([(0, 1), (0, 9)], SafeArrays.Shape(psa));
+                    NativeVariant* basePtr = (NativeVariant*)SafeArrays.ElementPointer(psa, 0, 0);
+                    List<string> tags = [];
+                    for (int r = 0; r < 9; r++)
+                    {
+                        tags.Add(Marshal.PtrToStringBSTR(basePtr[r].Pointer));
+                    }
+                    Assert.Contains("Init-3", tags);
+                    Assert.Contains("Init-4", tags);
+                    Assert.DoesNotContain("MOD", tags);
+                }
+            }
+            finally
+            {
+                Ok(Method(singleTextSnap, "Close"));
+            }
+            Assert.Equal(baselineViews, db.Session.Cache.CaptureRetentionAccounting().RegisteredViews);
         }
         finally
         {

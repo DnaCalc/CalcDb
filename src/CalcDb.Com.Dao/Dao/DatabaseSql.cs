@@ -390,7 +390,9 @@ internal static unsafe class SelectRoute
         bool hasFixedCrosstabPivotIn = plan.IsCrosstab && HasFixedCrosstabPivotIn(sql);
         bool isJet4 = database.Profile.Format == FileFormat.Jet4;
         bool hasCalculatedSourceColumns = HasAnyCalculatedSourceColumn(database, plan);
-        ColumnDescriptor[]? simpleBaseColumns = singleTableRowSelect ? TryExtractSimpleBaseColumns(plan.Columns) : null;
+        ColumnDescriptor[]? simpleBaseColumns = singleTableRowSelect
+            ? TryExtractSimpleBaseColumns(plan.Columns, database.Format.Payload)
+            : null;
         return new PreboundSelectMetadata(
             HasOrderBy: hasOrderBy,
             HasGroupBy: hasGroupBy,
@@ -436,7 +438,7 @@ internal static unsafe class SelectRoute
         return false;
     }
 
-    private static bool IsAllSimpleBaseColumns(IReadOnlyList<ResultColumn> columns)
+    private static bool IsAllSimpleBaseColumns(IReadOnlyList<ResultColumn> columns, ScalarPayloadRules payload)
     {
         int count = columns.Count;
         if (count == 0)
@@ -447,7 +449,8 @@ internal static unsafe class SelectRoute
         {
             ResultColumn c = columns[i];
             if (c.Origin != ColumnOrigin.BaseColumn
-                || c.SourceColumn is not { SourceIndex: 0, Column: { CalculatedResultType: null, TypeCode: not NativeTypes.Complex } })
+                || c.SourceColumn is not { SourceIndex: 0, Column: { CalculatedResultType: null, TypeCode: not NativeTypes.Complex } col }
+                || ScalarCodecs.IsCalculated(col, payload))
             {
                 return false;
             }
@@ -455,9 +458,9 @@ internal static unsafe class SelectRoute
         return true;
     }
 
-    private static ColumnDescriptor[]? TryExtractSimpleBaseColumns(IReadOnlyList<ResultColumn> columns)
+    private static ColumnDescriptor[]? TryExtractSimpleBaseColumns(IReadOnlyList<ResultColumn> columns, ScalarPayloadRules payload)
     {
-        if (!IsAllSimpleBaseColumns(columns))
+        if (!IsAllSimpleBaseColumns(columns, payload))
         {
             return null;
         }
@@ -1862,7 +1865,7 @@ internal static unsafe class SelectRoute
             bool canDeferSnapshotOverlay = recordsetType == 4
                 && !hasAnyLinkedSessions
                 && database.Workspace.Transactions.OverlayOf(database.Cache) is null
-                && IsAllSimpleBaseColumns(plan.Columns);
+                && IsAllSimpleBaseColumns(plan.Columns, database.Format.Payload);
             if (canDeferSnapshotOverlay)
             {
                 scanDatabase = database.Sql;

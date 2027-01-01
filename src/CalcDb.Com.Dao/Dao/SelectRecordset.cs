@@ -637,7 +637,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         HasFixedCrosstabPivotIn = hasFixedCrosstabPivotIn;
         bool allSimpleBase = simpleBaseColumns is not null
             ? simpleBaseColumns.Length == cursor.Columns.Count && simpleBaseColumns.Length > 0
-            : AllSimpleBaseColumns(cursor.Columns);
+            : AllSimpleBaseColumns(cursor.Columns, database.Format.Payload);
         _hasComplexColumn = !allSimpleBase && HasAnyComplexColumn(cursor.Columns);
         _directBaseColumns = simpleBaseColumns;
         _directBaseReader = singleTableRowSelect ? ((IExpressionRow)cursor).Source(0) as RowReader : null;
@@ -5226,6 +5226,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         bool canUseCursorBulkPath = !canUseFastBaseRowPath
             && Plan.HostContext is null
             && !_isLazyUnorderedSnapshot
+            && !(_isDeferredViewSnapshot && _primaryCache.PublishedSerial != _openPublishedSerial)
             && _snapshotRows is null
             && !Database.Sql.HasLinkedTargetSessions
             && AfterRollbackState == SelectAfterRollback.None
@@ -5789,7 +5790,8 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                     _planRef,
                     linkedSnapshotScope: cloneLinkedScope,
                     hasWhere: _hasWhere,
-                    tempStore: cloneTempStore);
+                    tempStore: cloneTempStore,
+                    simpleBaseColumns: _directBaseColumns);
                 if (RecordsetType == 2 && _selectFamily.FullyPopulated)
                 {
                     clone.EnsureFamilyPopulation();
@@ -6004,7 +6006,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         _canUseDirectBaseRead = _isSingleTableRowSelect
             && _directBaseReader is not null
             && !Database.Sql.HasLinkedTargetSessions
-            && (_directBaseColumns is not null || AllSimpleBaseColumns(next.Columns));
+            && (_directBaseColumns is not null || AllSimpleBaseColumns(next.Columns, Database.Format.Payload));
         _directReaderOrdinal = -1;
         _deferredSnapshotReader = null;
         _isDeferredViewSnapshot = nextSnapshotView is not null
@@ -8364,13 +8366,14 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         && Database.Workspace.Transactions.Depth == 0
         && ReferenceEquals(PrimarySession, Database.Session);
 
-    private static bool AllSimpleBaseColumns(IReadOnlyList<ResultColumn> columns)
+    private static bool AllSimpleBaseColumns(IReadOnlyList<ResultColumn> columns, ScalarPayloadRules payload)
     {
         for (int i = 0; i < columns.Count; i++)
         {
             ResultColumn c = columns[i];
             if (c.Origin != ColumnOrigin.BaseColumn
-                || c.SourceColumn is not { SourceIndex: 0, Column: { CalculatedResultType: null, TypeCode: not NativeTypes.Complex } })
+                || c.SourceColumn is not { SourceIndex: 0, Column: { CalculatedResultType: null, TypeCode: not NativeTypes.Complex } col }
+                || ScalarCodecs.IsCalculated(col, payload))
             {
                 return false;
             }

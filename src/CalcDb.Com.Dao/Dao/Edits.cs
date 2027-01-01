@@ -117,14 +117,6 @@ internal sealed class UnpublishedChanges
     public void Register(MutationSemantics semantics, string file) => _files.AddOrUpdate(semantics, file);
 
     /// <summary>
-    /// Whether <paramref name="reader"/> sees an accepted, unpublished change of <paramref name="table"/> in
-    /// <paramref name="file"/>. Changes accepted through <paramref name="own"/> are left out when it is given: the edit
-    /// frame over that semantics decides them itself (its row and key checks). <paramref name="readsOverlayOf"/> is the
-    /// file whose overlay of <paramref name="reader"/> the read goes through (Isam PageSource, task rf2n): the reader's own
-    /// level changes written to that file are in the overlay and readable, so they are left out too; a change with no
-    /// physical form, one of another file and one awaiting publication still count.
-    /// </summary>
-    /// <summary>
     /// O(workspaces) fast check whether <see cref="Visible"/> could possibly return <see langword="true"/> for any table
     /// (returns <see langword="false"/> immediately when <paramref name="reader"/> has <c>Depth == 0</c> and no workspace
     /// has <see cref="TransactionCoordinator.PendingPublication"/> entries, avoiding per-call source-cache lookups and
@@ -142,6 +134,15 @@ internal sealed class UnpublishedChanges
         }
         return false;
     }
+
+    /// <summary>
+    /// Whether <paramref name="reader"/> sees an accepted, unpublished change of <paramref name="table"/> in
+    /// <paramref name="file"/>. Changes accepted through <paramref name="own"/> are left out when it is given: the edit
+    /// frame over that semantics decides them itself (its row and key checks). <paramref name="readsOverlayOf"/> is the
+    /// file whose overlay of <paramref name="reader"/> the read goes through (Isam PageSource, task rf2n): the reader's own
+    /// level changes written to that file are in the overlay and readable, so they are left out too; a change with no
+    /// physical form, one of another file and one awaiting publication still count.
+    /// </summary>
 
     public bool Visible(TransactionCoordinator reader, string file, string table, MutationSemantics? own = null, PageCache? readsOverlayOf = null)
     {
