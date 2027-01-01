@@ -42,8 +42,11 @@ public sealed class IndexedNestedLoopJoinOp : IPhysicalOperator
     private readonly List<NativeVariant[]>?[]? _joinedDerived;
     private readonly SqlKeyComparer _recheckComparer;
     private readonly JoinTuplePredicate? _residualPredicate;
+    private readonly ExpressionProgram? _innerPredicateProgram;
 
     private IndexNavigator? _nav;
+    private ExpressionEvaluator? _innerPredicateEvaluator;
+    private OperatorExpressionRow? _innerEvalRow;
     private bool _hasCurrentOuter;
     private readonly RowId?[] _outerTupleScratch;
     private readonly RowId?[] _probeTuple;
@@ -80,7 +83,8 @@ public sealed class IndexedNestedLoopJoinOp : IPhysicalOperator
         RowReader?[] readers,
         List<NativeVariant[]>?[]? joinedDerived = null,
         int outerSingleSlot = -1,
-        JoinTuplePredicate? residualPredicate = null)
+        JoinTuplePredicate? residualPredicate = null,
+        ExpressionProgram? innerPredicateProgram = null)
     {
         ArgumentNullException.ThrowIfNull(metadata);
         ArgumentNullException.ThrowIfNull(outerInput);
@@ -112,6 +116,7 @@ public sealed class IndexedNestedLoopJoinOp : IPhysicalOperator
         _readers = readers;
         _joinedDerived = joinedDerived;
         _residualPredicate = residualPredicate;
+        _innerPredicateProgram = innerPredicateProgram;
         _outerTupleScratch = new RowId?[_totalSources];
         _probeTuple = new RowId?[_totalSources];
 
@@ -174,6 +179,19 @@ public sealed class IndexedNestedLoopJoinOp : IPhysicalOperator
         _orderToken = 0;
         _eof = false;
         _needsFallback = false;
+
+        _innerPredicateEvaluator?.Dispose();
+        if (_innerPredicateProgram is not null && _readers[_innerSlot] is { } innerRdr)
+        {
+            _innerPredicateEvaluator = _innerPredicateProgram.CreateEvaluator();
+            _innerEvalRow = new OperatorExpressionRow(context);
+            _innerEvalRow.BindReader(innerRdr);
+        }
+        else
+        {
+            _innerPredicateEvaluator = null;
+            _innerEvalRow = null;
+        }
 
         context.MarkOperatorExecuted(Metadata.OperatorId);
         return true;
@@ -272,6 +290,18 @@ public sealed class IndexedNestedLoopJoinOp : IPhysicalOperator
                         {
                             continue;
                         }
+                    }
+
+                    if (_innerPredicateEvaluator is not null)
+                    {
+                        RowReader innerRdr = _readers[_innerSlot]!;
+                        innerRdr.Position(candidateRow);
+                        RowTest innerVerdict = FilterOp.TestPredicateRaw(innerRdr, _innerPredicateEvaluator, _innerEvalRow!, context, out _);
+                        if (innerVerdict == RowTest.NoMatch)
+                        {
+                            continue;
+                        }
+                        // Defer RowTest.Failed to post-join WhereRow so non-surviving rows never spuriously fail.
                     }
 
                     if (_residualPredicate is not null)
@@ -489,6 +519,9 @@ public sealed class IndexedNestedLoopJoinOp : IPhysicalOperator
         _activeIndexScan = false;
         _matchedCurrentOuter = false;
         _nav = null;
+        _innerPredicateEvaluator?.Dispose();
+        _innerPredicateEvaluator = null;
+        _innerEvalRow = null;
     }
 
     public void Dispose()

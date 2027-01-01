@@ -40,10 +40,32 @@ internal static unsafe class CompositeIndexSeek
         bool preserveIndexOrderIfPurePk,
         out RowId[]? candidates,
         out bool inIndexOrder,
+        out SqlFailure? failure) =>
+        TryCollectCandidates(
+            plan,
+            database,
+            parameters,
+            requiredIndex,
+            preserveIndexOrderIfPurePk,
+            out candidates,
+            out inIndexOrder,
+            out _,
+            out failure);
+
+    internal static bool TryCollectCandidates(
+        BoundSelect plan,
+        ISqlDatabase database,
+        NativeVariant[] parameters,
+        PhysicalIndex? requiredIndex,
+        bool preserveIndexOrderIfPurePk,
+        out RowId[]? candidates,
+        out bool inIndexOrder,
+        out bool exactFullWhere,
         out SqlFailure? failure)
     {
         candidates = null;
         inIndexOrder = false;
+        exactFullWhere = false;
         failure = null;
 
         if (plan.Where is null
@@ -189,6 +211,7 @@ internal static unsafe class CompositeIndexSeek
 
         candidates = matched.Count == 0 ? [] : [.. matched];
         inIndexOrder = keepIndexOrder;
+        exactFullWhere = best.IsExactFullWhere;
         return true;
     }
 
@@ -401,6 +424,7 @@ internal static unsafe class CompositeIndexSeek
         public required int EqualityCount { get; init; }
         public required int RangeSides { get; init; }
         public required bool HasResidual { get; init; }
+        public required bool IsExactFullWhere { get; init; }
         public required bool UsedParameter { get; init; }
         public required bool UsedReversedBetween { get; init; }
         public required byte[] StartKey { get; init; }
@@ -653,6 +677,22 @@ internal static unsafe class CompositeIndexSeek
             hasResidual = true;
         }
 
+        bool allMatchedExactFixed = !hasResidual && !usedReversedBetween;
+        if (allMatchedExactFixed)
+        {
+            int matchedCols = eqCount + (rangeSides > 0 ? 1 : 0);
+            for (int i = 0; i < matchedCols; i++)
+            {
+                if (!colBounds.TryGetValue(pi.Columns[i].PhysicalNumber, out ColumnPredicates? mp)
+                    || mp.Column.CalculatedResultType is not null
+                    || mp.Column.TypeCode is not (NativeTypes.Boolean or NativeTypes.Byte or NativeTypes.Integer or NativeTypes.Long or NativeTypes.BigInt or NativeTypes.Currency))
+                {
+                    allMatchedExactFixed = false;
+                    break;
+                }
+            }
+        }
+
         return new SeekCandidate
         {
             Index = pi,
@@ -661,6 +701,7 @@ internal static unsafe class CompositeIndexSeek
             EqualityCount = eqCount,
             RangeSides = rangeSides,
             HasResidual = hasResidual,
+            IsExactFullWhere = allMatchedExactFixed,
             UsedParameter = usedParameter,
             UsedReversedBetween = usedReversedBetween,
             StartKey = startKey,

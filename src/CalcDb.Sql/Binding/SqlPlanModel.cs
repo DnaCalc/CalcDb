@@ -2062,6 +2062,34 @@ public sealed partial class BoundSelect : IDisposable
     private sealed record CachedPhysicalPlanEntry(ResultKind Kind, CalcDb.Sql.Specialization.WorkloadFamily WorkloadFamily, long SchemaGen, int CardBucket, Planning.PhysicalPlan Plan);
 
     private CachedPhysicalPlanEntry? _cachedPhysicalPlan;
+    private string? _cachedNormalizedQueryKey;
+    private string? _cachedCollationKey;
+
+    internal string GetOrComputeNormalizedQueryKey(Func<string, string> normalize)
+    {
+        string? existing = Volatile.Read(ref _cachedNormalizedQueryKey);
+        if (existing is not null)
+        {
+            return existing;
+        }
+        string computed = normalize(Source);
+        Volatile.Write(ref _cachedNormalizedQueryKey, computed);
+        return computed;
+    }
+
+    internal string GetOrComputeCollationKey()
+    {
+        string? existing = Volatile.Read(ref _cachedCollationKey);
+        if (existing is not null)
+        {
+            return existing;
+        }
+        string dbOrder = Context.DatabaseOrder?.Identity ?? "None";
+        string textOrder = Context.TextOrder?.Identity ?? "None";
+        string computed = $"DB:{dbOrder}|Text:{textOrder}|Cmp:{Context.Compare}|Use:{Context.Use}";
+        Volatile.Write(ref _cachedCollationKey, computed);
+        return computed;
+    }
 
     internal Planning.PhysicalPlan? TryGetCachedPhysicalPlan(ResultKind kind, CalcDb.Sql.Specialization.WorkloadFamily workloadFamily, long schemaGen, int cardBucket)
     {

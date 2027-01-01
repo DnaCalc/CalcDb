@@ -2068,23 +2068,60 @@ internal static unsafe class Family3ExecutionHelpers
 /// <see cref="ExpressionProgram"/> on any source slot <c>s &gt;= 0</c> (used when <see cref="LogicalOptimizer"/>
 /// pushes a selective dimension predicate down to a non-zero source slot in a multi-table join tree; Wave R7).
 /// </summary>
-internal sealed class SlotFilterOp(
-    PhysicalPlanNode metadata,
-    IPhysicalOperator child,
-    int sourceSlot,
-    IFamily3ExecutionHost host) : IPhysicalOperator
+internal sealed class SlotFilterOp : IPhysicalOperator
 {
+    private readonly IPhysicalOperator _child;
+    private readonly int _sourceSlot;
+    private readonly IFamily3ExecutionHost? _host;
+    private readonly RowReader? _slotReader;
+    private readonly ExpressionProgram? _predicateProgram;
+
+    private ExpressionEvaluator? _evaluator;
+    private OperatorExpressionRow? _evalRow;
     private bool _eof;
     private bool _disposed;
 
-    public PhysicalPlanNode Metadata { get; } = metadata;
+    public SlotFilterOp(
+        PhysicalPlanNode metadata,
+        IPhysicalOperator child,
+        int sourceSlot,
+        IFamily3ExecutionHost host)
+    {
+        Metadata = metadata;
+        _child = child;
+        _sourceSlot = sourceSlot;
+        _host = host;
+    }
+
+    public SlotFilterOp(
+        PhysicalPlanNode metadata,
+        IPhysicalOperator child,
+        int sourceSlot,
+        RowReader slotReader,
+        ExpressionProgram predicateProgram)
+    {
+        Metadata = metadata;
+        _child = child;
+        _sourceSlot = sourceSlot;
+        _slotReader = slotReader;
+        _predicateProgram = predicateProgram;
+    }
+
+    public PhysicalPlanNode Metadata { get; }
 
     public bool Open(PhysicalExecutionContext context, out SqlFailure? failure)
     {
         _eof = false;
-        if (!child.Open(context, out failure))
+        if (!_child.Open(context, out failure))
         {
             return false;
+        }
+        if (_predicateProgram is not null)
+        {
+            _evaluator?.Dispose();
+            _evaluator = _predicateProgram.CreateEvaluator();
+            _evalRow = new OperatorExpressionRow(context);
+            _evalRow.BindReader(_slotReader);
         }
         context.MarkOperatorExecuted(Metadata.OperatorId);
         return true;
@@ -2107,7 +2144,7 @@ internal sealed class SlotFilterOp(
                 row = default;
                 return PullStatus.Failure;
             }
-            PullStatus st = child.PullNext(context, out row, out failure);
+            PullStatus st = _child.PullNext(context, out row, out failure);
             if (st != PullStatus.Row)
             {
                 if (st == PullStatus.End)
@@ -2116,7 +2153,16 @@ internal sealed class SlotFilterOp(
                 }
                 return st;
             }
-            RowTest wt = host.TestSingleSlotWhere(sourceSlot, row.PrimaryRowId);
+            RowTest wt;
+            if (_evaluator is not null)
+            {
+                _slotReader!.Position(row.PrimaryRowId);
+                wt = FilterOp.TestPredicateRaw(_slotReader, _evaluator, _evalRow!, context, out _);
+            }
+            else
+            {
+                wt = _host!.TestSingleSlotWhere(_sourceSlot, row.PrimaryRowId);
+            }
             if (wt == RowTest.Match)
             {
                 return PullStatus.Row;
@@ -2137,7 +2183,10 @@ internal sealed class SlotFilterOp(
             return;
         }
         _disposed = true;
-        child.Dispose();
+        _evaluator?.Dispose();
+        _evaluator = null;
+        _evalRow = null;
+        _child.Dispose();
     }
 }
 
@@ -3572,7 +3621,7 @@ internal static unsafe class Family3JoinExecutor
                 host.StandOn(tup);
                 return Family3ExecutionHelpers.TestTwoTableJoinCondition(host, textVerifyEval, two, out condFail);
             }
-            : null;
+        : null;
 
         using var inlj = new IndexedNestedLoopJoinOp(
             inljMeta,
@@ -4241,7 +4290,7 @@ internal static unsafe class Family3JoinExecutor
                                 }
                                 return pt;
                             }
-                            : null;
+                        : null;
                         using var nlj = new NestedLoopJoinOp(
                             nljMeta,
                             new TupleListOp(outer, nljMeta),

@@ -120,56 +120,56 @@ public static unsafe class CoveringIndexKeyDecoder
                 return true;
 
             case NativeTypes.Integer:
-            {
-                short i2 = (short)(BinaryPrimitives.ReadUInt16BigEndian(payload) ^ 0x8000);
-                value = new NativeVariant { Vt = (ushort)VarType.I2, Int64 = i2 };
-                return true;
-            }
+                {
+                    short i2 = (short)(BinaryPrimitives.ReadUInt16BigEndian(payload) ^ 0x8000);
+                    value = new NativeVariant { Vt = (ushort)VarType.I2, Int64 = i2 };
+                    return true;
+                }
 
             case NativeTypes.Long:
-            {
-                int i4 = (int)(BinaryPrimitives.ReadUInt32BigEndian(payload) ^ 0x8000_0000u);
-                value = new NativeVariant { Vt = (ushort)VarType.I4, Int64 = i4 };
-                return true;
-            }
+                {
+                    int i4 = (int)(BinaryPrimitives.ReadUInt32BigEndian(payload) ^ 0x8000_0000u);
+                    value = new NativeVariant { Vt = (ushort)VarType.I4, Int64 = i4 };
+                    return true;
+                }
 
             case NativeTypes.BigInt:
-            {
-                long i8 = (long)(BinaryPrimitives.ReadUInt64BigEndian(payload) ^ 0x8000_0000_0000_0000ul);
-                value = new NativeVariant { Vt = (ushort)VarType.I8, Int64 = i8 };
-                return true;
-            }
+                {
+                    long i8 = (long)(BinaryPrimitives.ReadUInt64BigEndian(payload) ^ 0x8000_0000_0000_0000ul);
+                    value = new NativeVariant { Vt = (ushort)VarType.I8, Int64 = i8 };
+                    return true;
+                }
 
             case NativeTypes.Currency:
-            {
-                long cy = (long)(BinaryPrimitives.ReadUInt64BigEndian(payload) ^ 0x8000_0000_0000_0000ul);
-                value = new NativeVariant { Vt = (ushort)VarType.Currency, Int64 = cy };
-                return true;
-            }
+                {
+                    long cy = (long)(BinaryPrimitives.ReadUInt64BigEndian(payload) ^ 0x8000_0000_0000_0000ul);
+                    value = new NativeVariant { Vt = (ushort)VarType.Currency, Int64 = cy };
+                    return true;
+                }
 
             case NativeTypes.Single:
-            {
-                uint enc = BinaryPrimitives.ReadUInt32BigEndian(payload);
-                uint raw = (enc & 0x8000_0000u) != 0 ? (enc ^ 0x8000_0000u) : ~enc;
-                value = new NativeVariant { Vt = (ushort)VarType.R4, Int64 = raw };
-                return true;
-            }
+                {
+                    uint enc = BinaryPrimitives.ReadUInt32BigEndian(payload);
+                    uint raw = (enc & 0x8000_0000u) != 0 ? (enc ^ 0x8000_0000u) : ~enc;
+                    value = new NativeVariant { Vt = (ushort)VarType.R4, Int64 = raw };
+                    return true;
+                }
 
             case NativeTypes.Double:
-            {
-                ulong enc = BinaryPrimitives.ReadUInt64BigEndian(payload);
-                ulong raw = (enc & 0x8000_0000_0000_0000ul) != 0 ? (enc ^ 0x8000_0000_0000_0000ul) : ~enc;
-                value = new NativeVariant { Vt = (ushort)VarType.R8, Int64 = (long)raw };
-                return true;
-            }
+                {
+                    ulong enc = BinaryPrimitives.ReadUInt64BigEndian(payload);
+                    ulong raw = (enc & 0x8000_0000_0000_0000ul) != 0 ? (enc ^ 0x8000_0000_0000_0000ul) : ~enc;
+                    value = new NativeVariant { Vt = (ushort)VarType.R8, Int64 = (long)raw };
+                    return true;
+                }
 
             case NativeTypes.DateTime:
-            {
-                ulong enc = BinaryPrimitives.ReadUInt64BigEndian(payload);
-                ulong raw = (enc & 0x8000_0000_0000_0000ul) != 0 ? (enc ^ 0x8000_0000_0000_0000ul) : ~enc;
-                value = new NativeVariant { Vt = (ushort)VarType.Date, Int64 = (long)raw };
-                return true;
-            }
+                {
+                    ulong enc = BinaryPrimitives.ReadUInt64BigEndian(payload);
+                    ulong raw = (enc & 0x8000_0000_0000_0000ul) != 0 ? (enc ^ 0x8000_0000_0000_0000ul) : ~enc;
+                    value = new NativeVariant { Vt = (ushort)VarType.Date, Int64 = (long)raw };
+                    return true;
+                }
 
             default:
                 return false;
@@ -231,11 +231,13 @@ public sealed class TableScanOp : IPhysicalOperator
     private readonly ExpressionProgram? _predicateProgram;
     private readonly int[]? _pushedColumnOrdinals;
     private readonly RowReader? _externalReader;
+    private readonly bool _deferPredicateErrors;
 
     private RowReader? _ownedReader;
     private RowReader? _reader;
     private ExpressionEvaluator? _predicateEvaluator;
     private OperatorExpressionRow? _evalRow;
+    private PlanOperatorExecutionCounters? _counters;
     private RowId? _current;
     private long _token;
     private bool _started;
@@ -247,13 +249,15 @@ public sealed class TableScanOp : IPhysicalOperator
         TableDefinition table,
         ExpressionProgram? predicateProgram = null,
         int[]? pushedColumnOrdinals = null,
-        RowReader? sharedReader = null)
+        RowReader? sharedReader = null,
+        bool deferPredicateErrors = false)
     {
         Metadata = metadata;
         _table = table;
         _predicateProgram = predicateProgram ?? metadata.PredicateProgram;
         _pushedColumnOrdinals = pushedColumnOrdinals;
         _externalReader = sharedReader;
+        _deferPredicateErrors = deferPredicateErrors;
     }
 
     public PhysicalPlanNode Metadata { get; }
@@ -296,6 +300,7 @@ public sealed class TableScanOp : IPhysicalOperator
         _started = false;
         _eof = false;
         _token = 0;
+        _counters = context.TryCounters(Metadata.OperatorId);
         context.MarkOperatorExecuted(Metadata.OperatorId);
         return true;
     }
@@ -304,7 +309,7 @@ public sealed class TableScanOp : IPhysicalOperator
     {
         row = default;
         failure = null;
-        if (context.CancellationToken.IsCancellationRequested)
+        if ((_token & 4095) == 0 && context.CancellationToken.IsCancellationRequested)
         {
             failure = SqlFailure.Open(SqlPhase.Open, "OperationCancelled", "query execution cancelled");
             return PullStatus.Failure;
@@ -314,7 +319,7 @@ public sealed class TableScanOp : IPhysicalOperator
             return PullStatus.End;
         }
 
-        PlanOperatorExecutionCounters? c = context.TryCounters(Metadata.OperatorId);
+        PlanOperatorExecutionCounters? c = _counters;
         while (true)
         {
             _current = _started ? _reader.Scan.Next(_current) : _reader.Scan.Next(null);
@@ -330,19 +335,18 @@ public sealed class TableScanOp : IPhysicalOperator
                 return PullStatus.End;
             }
 
-            c?.AddInputOccurrences(1);
-            c?.AddNativePageAcquisitions(1);
-
             if (_predicateEvaluator is not null)
             {
                 _reader.Position(id);
                 RowTest verdict = FilterOp.TestPredicateRaw(_reader, _predicateEvaluator, _evalRow!, context, out ExpressionFailure? exprFail);
                 if (verdict == RowTest.NoMatch)
                 {
+                    c?.AddScanRow(emitted: false);
                     continue;
                 }
-                if (verdict == RowTest.Failed)
+                if (verdict == RowTest.Failed && !_deferPredicateErrors)
                 {
+                    c?.AddScanRow(emitted: false);
                     if (context.SkipDeletedRows && !exprFail!.IsNotModelled && exprFail.Number == 3167)
                     {
                         continue;
@@ -358,7 +362,7 @@ public sealed class TableScanOp : IPhysicalOperator
                 }
             }
 
-            c?.AddOutputOccurrences(1);
+            c?.AddScanRow(emitted: true);
             row = PhysicalRow.FromRowId(id, _token++);
             return PullStatus.Row;
         }
@@ -408,7 +412,7 @@ public sealed class TableScanOp : IPhysicalOperator
                 {
                     continue;
                 }
-                if (verdict == RowTest.Failed)
+                if (verdict == RowTest.Failed && !_deferPredicateErrors)
                 {
                     if (context.SkipDeletedRows && !exprFail!.IsNotModelled && exprFail.Number == 3167)
                     {
@@ -465,6 +469,7 @@ public sealed class IndexSeekOp : IPhysicalOperator
     private readonly ExpressionProgram? _residualPredicateProgram;
     private readonly bool _sortByRowId;
     private readonly RowReader? _externalReader;
+    private readonly bool _deferPredicateErrors;
 
     private byte[]? _activeStartKey;
     private bool _activeStartExclusive;
@@ -496,7 +501,8 @@ public sealed class IndexSeekOp : IPhysicalOperator
         ImmutableArray<SargableBoundSpec> seekBounds = default,
         ExpressionProgram? residualPredicateProgram = null,
         bool sortByRowId = false,
-        RowReader? sharedReader = null)
+        RowReader? sharedReader = null,
+        bool deferPredicateErrors = false)
     {
         Metadata = metadata;
         _table = table;
@@ -512,6 +518,7 @@ public sealed class IndexSeekOp : IPhysicalOperator
         _residualPredicateProgram = residualPredicateProgram ?? metadata.PredicateProgram;
         _sortByRowId = sortByRowId;
         _externalReader = sharedReader;
+        _deferPredicateErrors = deferPredicateErrors;
     }
 
     public PhysicalPlanNode Metadata { get; }
@@ -781,7 +788,7 @@ public sealed class IndexSeekOp : IPhysicalOperator
                 {
                     continue;
                 }
-                if (verdict == RowTest.Failed)
+                if (verdict == RowTest.Failed && !_deferPredicateErrors)
                 {
                     if (context.SkipDeletedRows && !exprFail!.IsNotModelled && exprFail.Number == 3167)
                     {
@@ -833,6 +840,7 @@ public sealed unsafe class MultiIndexSeekOp : IPhysicalOperator
     private readonly ImmutableArray<SargableBoundSpec> _seekBounds;
     private readonly ExpressionProgram? _residualPredicateProgram;
     private readonly RowReader? _externalReader;
+    private readonly bool _deferPredicateErrors;
 
     private RowId[]? _dedupedCandidates;
     private int _cursor;
@@ -861,7 +869,8 @@ public sealed unsafe class MultiIndexSeekOp : IPhysicalOperator
         PhysicalIndex index,
         ImmutableArray<SargableBoundSpec> seekBounds,
         ExpressionProgram? residualPredicateProgram = null,
-        RowReader? sharedReader = null)
+        RowReader? sharedReader = null,
+        bool deferPredicateErrors = false)
     {
         Metadata = metadata;
         _table = table;
@@ -869,6 +878,7 @@ public sealed unsafe class MultiIndexSeekOp : IPhysicalOperator
         _seekBounds = seekBounds.IsDefault ? metadata.SeekBounds : seekBounds;
         _residualPredicateProgram = residualPredicateProgram ?? metadata.PredicateProgram;
         _externalReader = sharedReader;
+        _deferPredicateErrors = deferPredicateErrors;
     }
 
     public PhysicalPlanNode Metadata { get; }
@@ -1010,7 +1020,7 @@ public sealed unsafe class MultiIndexSeekOp : IPhysicalOperator
                 {
                     continue;
                 }
-                if (verdict == RowTest.Failed)
+                if (verdict == RowTest.Failed && !_deferPredicateErrors)
                 {
                     if (context.SkipDeletedRows && !exprFail!.IsNotModelled && exprFail.Number == 3167)
                     {
@@ -1322,71 +1332,71 @@ public sealed unsafe class MultiIndexSeekOp : IPhysicalOperator
             case NativeTypes.Integer:
             case NativeTypes.Long:
             case NativeTypes.BigInt:
-            {
-                if (!TryReadInt64Literal(litNode, out long v))
                 {
-                    return false;
+                    if (!TryReadInt64Literal(litNode, out long v))
+                    {
+                        return false;
+                    }
+                    bool inRange = col.TypeCode switch
+                    {
+                        NativeTypes.Byte => v is >= byte.MinValue and <= byte.MaxValue,
+                        NativeTypes.Integer => v is >= short.MinValue and <= short.MaxValue,
+                        NativeTypes.Long => v is >= int.MinValue and <= int.MaxValue,
+                        NativeTypes.BigInt => true,
+                        _ => false,
+                    };
+                    if (!inRange) return false;
+                    return IndexKeys.TryWriteField(dest, codec, ascending, new KeyValue(KeyValueKind.Integer, Integer: v), out written);
                 }
-                bool inRange = col.TypeCode switch
-                {
-                    NativeTypes.Byte => v is >= byte.MinValue and <= byte.MaxValue,
-                    NativeTypes.Integer => v is >= short.MinValue and <= short.MaxValue,
-                    NativeTypes.Long => v is >= int.MinValue and <= int.MaxValue,
-                    NativeTypes.BigInt => true,
-                    _ => false,
-                };
-                if (!inRange) return false;
-                return IndexKeys.TryWriteField(dest, codec, ascending, new KeyValue(KeyValueKind.Integer, Integer: v), out written);
-            }
 
             case NativeTypes.Currency:
-            {
-                if (!TryReadDecimalLiteral(litNode, out decimal dec))
                 {
-                    return false;
+                    if (!TryReadDecimalLiteral(litNode, out decimal dec))
+                    {
+                        return false;
+                    }
+                    decimal scaled = dec * 10000m;
+                    if (scaled != Math.Truncate(scaled) || scaled < long.MinValue || scaled > long.MaxValue)
+                    {
+                        return false;
+                    }
+                    return IndexKeys.TryWriteField(dest, codec, ascending, new KeyValue(KeyValueKind.ScaledCurrency, Integer: (long)scaled), out written);
                 }
-                decimal scaled = dec * 10000m;
-                if (scaled != Math.Truncate(scaled) || scaled < long.MinValue || scaled > long.MaxValue)
-                {
-                    return false;
-                }
-                return IndexKeys.TryWriteField(dest, codec, ascending, new KeyValue(KeyValueKind.ScaledCurrency, Integer: (long)scaled), out written);
-            }
 
             case NativeTypes.DateTime:
-            {
-                if (litNode.Kind != SyntaxKind.Literal || litNode.Literal != LiteralKind.Date || litNode.Value.Vt != (ushort)VarType.Date)
                 {
-                    return false;
+                    if (litNode.Kind != SyntaxKind.Literal || litNode.Literal != LiteralKind.Date || litNode.Value.Vt != (ushort)VarType.Date)
+                    {
+                        return false;
+                    }
+                    double d = litNode.Value.Double;
+                    ulong bits = d == 0.0 ? 0UL : (ulong)BitConverter.DoubleToInt64Bits(d);
+                    return IndexKeys.TryWriteField(dest, codec, ascending, new KeyValue(KeyValueKind.FloatBits, Bits: bits), out written);
                 }
-                double d = litNode.Value.Double;
-                ulong bits = d == 0.0 ? 0UL : (ulong)BitConverter.DoubleToInt64Bits(d);
-                return IndexKeys.TryWriteField(dest, codec, ascending, new KeyValue(KeyValueKind.FloatBits, Bits: bits), out written);
-            }
 
             case NativeTypes.Boolean:
-            {
-                if (litNode.Kind != SyntaxKind.Literal || litNode.Literal != LiteralKind.Boolean)
                 {
-                    return false;
+                    if (litNode.Kind != SyntaxKind.Literal || litNode.Literal != LiteralKind.Boolean)
+                    {
+                        return false;
+                    }
+                    return IndexKeys.TryWriteField(dest, codec, ascending, new KeyValue(KeyValueKind.Boolean, Boolean: litNode.Value.Int64 != 0), out written);
                 }
-                return IndexKeys.TryWriteField(dest, codec, ascending, new KeyValue(KeyValueKind.Boolean, Boolean: litNode.Value.Int64 != 0), out written);
-            }
 
             case NativeTypes.Text:
-            {
-                if (litNode.Kind != SyntaxKind.Literal || litNode.Literal != LiteralKind.Text || litNode.Text is null)
                 {
-                    return false;
+                    if (litNode.Kind != SyntaxKind.Literal || litNode.Literal != LiteralKind.Text || litNode.Text is null)
+                    {
+                        return false;
+                    }
+                    if (litNode.Text.Length > 255)
+                    {
+                        return false; // Over-length text key requires full scan/exact seek extent handling.
+                    }
+                    // Gate 4 B-4: if encoded key exceeds RetainedPrefix (508 bytes), stored entry was CRC16-shortened (FinishComposite); bail to scan!
+                    return IndexKeys.TryWriteField(dest, codec, ascending, KeyValue.OfText(litNode.Text.AsMemory()), out written, TextKeyExtent.WholeSeekArgument)
+                        && written <= IndexKeys.RetainedPrefix;
                 }
-                if (litNode.Text.Length > 255)
-                {
-                    return false; // Over-length text key requires full scan/exact seek extent handling.
-                }
-                // Gate 4 B-4: if encoded key exceeds RetainedPrefix (508 bytes), stored entry was CRC16-shortened (FinishComposite); bail to scan!
-                return IndexKeys.TryWriteField(dest, codec, ascending, KeyValue.OfText(litNode.Text.AsMemory()), out written, TextKeyExtent.WholeSeekArgument)
-                    && written <= IndexKeys.RetainedPrefix;
-            }
 
             default:
                 return false;

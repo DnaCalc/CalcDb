@@ -777,12 +777,15 @@ public sealed class DpccpJoinEnumerator
                 p.RightDerivedColIndex))];
         bool hasResidualJoinPreds = !joinPredicates.IsDefaultOrEmpty && joinPredicates.Length > eqPairs.Count;
 
-        // 1. Baseline: NestedLoopJoin (always semantically valid for every join kind)
+        // 1. Baseline: NestedLoopJoin (always semantically valid for every join kind).
+        //    Each (outer, inner) pair re-stands and evaluates the join predicate across ISAM readers, so
+        //    charge realistic per-pair decode/visit cost (preventing NLJ from beating GraceHashJoin on
+        //    estimated rRows=1 selective dimension joins where actual rRows is 2..10; Wave W225).
         var nlCounts = new EstimatedOperationCounts(
             NativePageReads: 0,
-            BytesDecodedOrCopied: lRows * rRows * 16.0,
-            ScalarVisits: lRows * rRows * Math.Max(1, joinPredicates.Length),
-            ComparisonOrHashProbes: lRows * rRows,
+            BytesDecodedOrCopied: lRows * rRows * 96.0,
+            ScalarVisits: lRows * rRows * Math.Max(2, joinPredicates.Length * 2),
+            ComparisonOrHashProbes: lRows * rRows * 3.0,
             TempIoBytes: 0,
             AllocationRetentionBytes: rRows * 32.0,
             SynchronizationCrossings: 0,

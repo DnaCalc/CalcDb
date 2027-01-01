@@ -194,6 +194,8 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
     private readonly int _slotWidth;
     private readonly List<NativeVariant> _derivedSlots;
     private SelectProjectionCoercer.ColumnEvaluatorSet? _columnEvaluators;
+    private nint[]? _textScratch;
+    private int[]? _textScratchUnits;
     private ExpressionEvaluator? _whereEvaluator;
     private ExpressionEvaluator? _joinOnEvaluator;
 
@@ -1493,6 +1495,27 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         {
             RefreshUpdatedTwoTableJoinTuple(row, two, joinOn);
         }
+        // Wave W225 fast path: direct bare base-column read bypassing ColumnEvaluatorSet / ExpressionEvaluator
+        // (eliminates per-open finalizable ExpressionEvaluator allocations on qdf-param-loop-1000 and bytecode VM
+        // dispatch on single-table Snapshot/Dynaset row loops while preserving exact 3167/FieldRead/Text semantics).
+        if (col.Origin == ColumnOrigin.BaseColumn
+            && col.ConditionalPlan is null
+            && col.Program.BareField is { Column: { CalculatedResultType: null } bareCol } bareField
+            && TryReadBareBaseColumnFast(column, bareField.Source, bareCol, out NativeVariant fastVal, out bool fastHandled, out SqlFailure? fastFailure))
+        {
+            if (fastHandled)
+            {
+                if (fastFailure is not null)
+                {
+                    failure = fastFailure;
+                    return false;
+                }
+                LastReadIsGuid = _types[column] == 15;
+                value = fastVal;
+                RecordDecodedBytes(in value);
+                return true;
+            }
+        }
         _columnEvaluators ??= new SelectProjectionCoercer.ColumnEvaluatorSet(_columns);
         if (!_columnEvaluators.TryEvaluate(column, this, _plan.Context, SqlPhase.Read, _plan.Source, out NativeVariant rawValue, out ColumnSemanticFlags rawFlags, out SqlFailure? evalFailure))
         {
@@ -1538,6 +1561,116 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         value = rawValue;
         RecordDecodedBytes(in value);
         return true;
+    }
+
+    private bool TryReadBareBaseColumnFast(
+        int columnIndex,
+        int sourceIndex,
+        ColumnDescriptor column,
+        out NativeVariant value,
+        out bool handled,
+        out SqlFailure? failure)
+    {
+        value = default;
+        handled = false;
+        failure = null;
+
+        byte tc = column.TypeCode;
+        if (tc is not (NativeTypes.Boolean or NativeTypes.Byte or NativeTypes.Integer or NativeTypes.Long
+            or NativeTypes.BigInt or NativeTypes.Currency or NativeTypes.Single or NativeTypes.Double
+            or NativeTypes.DateTime or NativeTypes.Text))
+        {
+            return false;
+        }
+
+        handled = true;
+        if (_nullExtended[sourceIndex] || _readers[sourceIndex] is not { } reader)
+        {
+            value = new NativeVariant { Vt = (ushort)VarType.Null };
+            return true;
+        }
+
+        FieldResult read;
+        if (tc == NativeTypes.Text)
+        {
+            TextFieldRead text = reader.ReadText(column);
+            if (text.HasText)
+            {
+                int units = text.Shape.Units;
+                nint ptr = EnsureTextScratch(columnIndex, units);
+                text.DecodeInto(new Span<char>((void*)ptr, units));
+                value = new NativeVariant { Vt = (ushort)VarType.Bstr, Pointer = ptr };
+                return true;
+            }
+            read = text.Result;
+        }
+        else
+        {
+            read = reader.Read(column);
+        }
+
+        if (!read.Succeeded)
+        {
+            failure = read.Failure == CursorFailure.DeletedRecord
+                ? SqlFailure.Ace(SqlPhase.Read, 3167, "Record is deleted.")
+                : SqlFailure.Open(SqlPhase.Read, "NotModelled.FieldRead", $"field {column.Name} cannot be read: {read.Failure} {read.Detail}");
+            return true;
+        }
+
+        NativeValue nv = read.Value;
+        if (nv.Kind == NativeKind.Failed)
+        {
+            failure = SqlFailure.Open(SqlPhase.Read, "NotModelled.FieldRead", $"field {column.Name} cannot be read: {nv.Failure}");
+            return true;
+        }
+        if (nv.Kind == NativeKind.Null)
+        {
+            value = new NativeVariant { Vt = (ushort)VarType.Null };
+            return true;
+        }
+        if (nv.Kind == NativeKind.Text)
+        {
+            string s = nv.Text ?? string.Empty;
+            nint ptr = EnsureTextScratch(columnIndex, s.Length);
+            s.AsSpan().CopyTo(new Span<char>((void*)ptr, s.Length));
+            value = new NativeVariant { Vt = (ushort)VarType.Bstr, Pointer = ptr };
+            return true;
+        }
+        value = tc switch
+        {
+            NativeTypes.Boolean => new NativeVariant { Vt = (ushort)VarType.Bool, Int64 = nv.Boolean ? -1 : 0 },
+            NativeTypes.Byte => new NativeVariant { Vt = (ushort)VarType.UI1, Int64 = (byte)nv.Integer },
+            NativeTypes.Integer => new NativeVariant { Vt = (ushort)VarType.I2, Int64 = (short)nv.Integer },
+            NativeTypes.Long => new NativeVariant { Vt = (ushort)VarType.I4, Int64 = (int)nv.Integer },
+            NativeTypes.BigInt => new NativeVariant { Vt = (ushort)VarType.I8, Int64 = nv.Integer },
+            NativeTypes.Currency => new NativeVariant { Vt = (ushort)VarType.Currency, Int64 = nv.Integer },
+            NativeTypes.Single => new NativeVariant { Vt = (ushort)VarType.R4, Int64 = (long)nv.Bits },
+            NativeTypes.Double => new NativeVariant { Vt = (ushort)VarType.R8, Int64 = (long)nv.Bits },
+            NativeTypes.DateTime => new NativeVariant { Vt = (ushort)VarType.Date, Int64 = (long)nv.Bits },
+            _ => default,
+        };
+        return true;
+    }
+
+    private nint EnsureTextScratch(int columnIndex, int units)
+    {
+        _textScratch ??= new nint[_columns.Count];
+        _textScratchUnits ??= new int[_columns.Count];
+        if (_textScratchUnits[columnIndex] < units || _textScratch[columnIndex] == 0)
+        {
+            if (_textScratch[columnIndex] != 0)
+            {
+                NativeMemory.Free((void*)(_textScratch[columnIndex] - 4));
+            }
+            int capacity = Math.Max(units, 64);
+            byte* block = (byte*)NativeMemory.Alloc((nuint)(4 + (2 * capacity) + 2));
+            _textScratch[columnIndex] = (nint)(block + 4);
+            _textScratchUnits[columnIndex] = capacity;
+        }
+        byte* b = (byte*)_textScratch[columnIndex];
+        *(uint*)(b - 4) = (uint)(2 * units);
+        *(char*)(b + (2 * units)) = '\0';
+        return _textScratch[columnIndex];
     }
 
     private void RecordDecodedBytes(in NativeVariant v) => _decodedBytes += EstimateVariantBytes(in v);
@@ -1740,6 +1873,19 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         }
         _columnEvaluators?.Dispose();
         _columnEvaluators = null;
+        if (_textScratch is not null)
+        {
+            for (int i = 0; i < _textScratch.Length; i++)
+            {
+                if (_textScratch[i] != 0)
+                {
+                    NativeMemory.Free((void*)(_textScratch[i] - 4));
+                    _textScratch[i] = 0;
+                }
+            }
+            _textScratch = null;
+            _textScratchUnits = null;
+        }
         _whereEvaluator?.Dispose();
         _whereEvaluator = null;
         _joinOnEvaluator?.Dispose();

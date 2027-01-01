@@ -355,13 +355,19 @@ public sealed class PreparedPlanCache
             ?? (bound.BoundSchemaGeneration > 0
                 ? bound.BoundSchemaGeneration
                 : Math.Max(CurrentSchemaGeneration, database.SchemaGeneration));
-        string normalized = NormalizeQueryKey(queryKey ?? bound.Source);
+        string normalized = queryKey is null
+            ? bound.GetOrComputeNormalizedQueryKey(NormalizeQueryKey)
+            : NormalizeQueryKey(queryKey);
         SqlWildcardMode wildcard = bound.Ansi92Like ? SqlWildcardMode.Ansi92 : SqlWildcardMode.Ansi89;
         uint lcid = bound.Context.Lcid;
-        string dbOrder = bound.Context.DatabaseOrder?.Identity ?? "None";
-        string textOrder = bound.Context.TextOrder?.Identity ?? "None";
-        string collationKey = $"DB:{dbOrder}|Text:{textOrder}|Cmp:{bound.Context.Compare}|Use:{bound.Context.Use}";
-        int cardinalityBucket = ComputeCardinalityBucket(database, CollectReferencedTables(bound));
+        string collationKey = bound.GetOrComputeCollationKey();
+        int cardinalityBucket = bound.Sources.Count == 1
+            && bound.Sources[0].Subquery is null
+            && !string.IsNullOrEmpty(bound.Sources[0].TableName)
+            && !bound.IsUnion
+            && bound.Subqueries.Count == 0
+            ? BitOperations.Log2((database.Table(bound.Sources[0].TableName)?.RowCount ?? 0UL) + 1UL) >> 1
+            : ComputeCardinalityBucket(database, CollectReferencedTables(bound));
         return new PlanCacheKey(
             normalized,
             effectiveGen,

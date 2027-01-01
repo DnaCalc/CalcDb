@@ -842,339 +842,346 @@ public sealed class AccessPathSelector
                 return LowerScanNode(scan, bound, desiredOrder, unitCosts, ref nextOpId, decisions, default);
 
             case LogicalSort sort:
-            {
-                int sortOpId = nextOpId++;
-                PhysicalPlanNode child = LowerNodeWithDesiredOrder(sort.Child, bound, sort.Contract.Order, unitCosts, ref nextOpId, decisions);
-                if (child.DeliveredOrder.Satisfies(sort.Contract.Order))
                 {
+                    int sortOpId = nextOpId++;
+                    PhysicalPlanNode child = LowerNodeWithDesiredOrder(sort.Child, bound, sort.Contract.Order, unitCosts, ref nextOpId, decisions);
+                    if (child.DeliveredOrder.Satisfies(sort.Contract.Order))
+                    {
+                        decisions.Add(new RewriteDecision(
+                            RewriteRuleId.NativeTraversalToOrderBySatisfaction,
+                            sortOpId,
+                            Admitted: true,
+                            RewriteIneligibilityReason.None,
+                            $"Eliminated Sort: child delivers {child.DeliveredOrder.Describe()} satisfying {sort.Contract.Order.Describe()}."));
+                        return child with { SortEliminated = true };
+                    }
                     decisions.Add(new RewriteDecision(
                         RewriteRuleId.NativeTraversalToOrderBySatisfaction,
                         sortOpId,
-                        Admitted: true,
-                        RewriteIneligibilityReason.None,
-                        $"Eliminated Sort: child delivers {child.DeliveredOrder.Describe()} satisfying {sort.Contract.Order.Describe()}."));
-                    return child with { SortEliminated = true };
+                        Admitted: false,
+                        RewriteIneligibilityReason.IncompatibleOrdering,
+                        $"Retained explicit Sort: child delivers {child.DeliveredOrder.Describe()}, required {sort.Contract.Order.Describe()}."));
+                    return BuildExplicitSortNode(sortOpId, sort, child, unitCosts);
                 }
-                decisions.Add(new RewriteDecision(
-                    RewriteRuleId.NativeTraversalToOrderBySatisfaction,
-                    sortOpId,
-                    Admitted: false,
-                    RewriteIneligibilityReason.IncompatibleOrdering,
-                    $"Retained explicit Sort: child delivers {child.DeliveredOrder.Describe()}, required {sort.Contract.Order.Describe()}."));
-                return BuildExplicitSortNode(sortOpId, sort, child, unitCosts);
-            }
 
             case LogicalProject proj:
-            {
-                // Push desiredOrder through pure projection so underlying scan can satisfy ORDER BY / SortElimination!
-                PhysicalPlanNode child = LowerNodeWithDesiredOrder(proj.Child, bound, desiredOrder, unitCosts, ref nextOpId, decisions);
-                int opId = nextOpId++;
-                var counts = new EstimatedOperationCounts(0, 0, child.EstimatedRows * Math.Max(1, proj.Projections.Length), 0, 0, 0, 0, 0.1);
-                return new PhysicalPlanNode(
-                    OperatorId: opId,
-                    Kind: PhysicalOperatorKind.Project,
-                    SegmentId: $"project:{opId}",
-                    SourceName: child.SourceName,
-                    Detail: $"{proj.Projections.Length} cols",
-                    Contract: proj.Contract,
-                    DeliveredOrder: child.DeliveredOrder,
-                    EstimatedRows: child.EstimatedRows,
-                    EstimatedCounts: counts,
-                    Cost: AddCosts(child.Cost, _costModel.Estimate(counts, unitCosts)),
-                    Children: [child],
-                    SortEliminated: child.SortEliminated,
-                    OutputSchema: BuildOutputSchema(bound),
-                    ProjectionPrograms: BuildProjectionPrograms(bound),
-                    SourceSlot: child.SourceSlot,
-                    OutputSlots: child.OutputSlots);
-            }
+                {
+                    // Push desiredOrder through pure projection so underlying scan can satisfy ORDER BY / SortElimination!
+                    PhysicalPlanNode child = LowerNodeWithDesiredOrder(proj.Child, bound, desiredOrder, unitCosts, ref nextOpId, decisions);
+                    int opId = nextOpId++;
+                    var counts = new EstimatedOperationCounts(0, 0, child.EstimatedRows * Math.Max(1, proj.Projections.Length), 0, 0, 0, 0, 0.1);
+                    return new PhysicalPlanNode(
+                        OperatorId: opId,
+                        Kind: PhysicalOperatorKind.Project,
+                        SegmentId: $"project:{opId}",
+                        SourceName: child.SourceName,
+                        Detail: $"{proj.Projections.Length} cols",
+                        Contract: proj.Contract,
+                        DeliveredOrder: child.DeliveredOrder,
+                        EstimatedRows: child.EstimatedRows,
+                        EstimatedCounts: counts,
+                        Cost: AddCosts(child.Cost, _costModel.Estimate(counts, unitCosts)),
+                        Children: [child],
+                        SortEliminated: child.SortEliminated,
+                        OutputSchema: BuildOutputSchema(bound),
+                        ProjectionPrograms: BuildProjectionPrograms(bound),
+                        SourceSlot: child.SourceSlot,
+                        OutputSlots: child.OutputSlots);
+                }
 
             case LogicalFilter filter:
-            {
-                PhysicalPlanNode child;
-                IReadOnlyList<LogicalPredicate> residualForSelectivity = filter.Predicates;
-                if (!filter.IsHaving && filter.Child is LogicalScan directScan && !filter.Predicates.IsDefaultOrEmpty)
                 {
-                    ImmutableArray<LogicalPredicate> leadingSargable = ExtractLeadingSargableScanPredicates(
-                        filter.Predicates, directScan.SourceSlot, directScan.Table, bound, out bool[] absorbedMask);
-                    if (leadingSargable.Length > 0)
+                    PhysicalPlanNode child;
+                    IReadOnlyList<LogicalPredicate> residualForSelectivity = filter.Predicates;
+                    if (!filter.IsHaving && filter.Child is LogicalScan directScan && !filter.Predicates.IsDefaultOrEmpty)
                     {
-                        child = LowerScanNode(directScan, bound, desiredOrder, unitCosts, ref nextOpId, decisions, leadingSargable);
-                        if (leadingSargable.Length == filter.Predicates.Length)
+                        ImmutableArray<LogicalPredicate> leadingSargable = ExtractLeadingSargableScanPredicates(
+                            filter.Predicates, directScan.SourceSlot, directScan.Table, bound, out bool[] absorbedMask);
+                        if (leadingSargable.Length > 0)
                         {
-                            residualForSelectivity = [];
+                            child = LowerScanNode(directScan, bound, desiredOrder, unitCosts, ref nextOpId, decisions, leadingSargable);
+                            if (leadingSargable.Length == filter.Predicates.Length)
+                            {
+                                residualForSelectivity = [];
+                            }
+                            else
+                            {
+                                var residual = new List<LogicalPredicate>(filter.Predicates.Length - leadingSargable.Length);
+                                for (int i = 0; i < filter.Predicates.Length; i++)
+                                {
+                                    if (!absorbedMask[i])
+                                    {
+                                        residual.Add(filter.Predicates[i]);
+                                    }
+                                }
+                                residualForSelectivity = residual;
+                            }
                         }
                         else
                         {
-                            var residual = new List<LogicalPredicate>(filter.Predicates.Length - leadingSargable.Length);
-                            for (int i = 0; i < filter.Predicates.Length; i++)
-                            {
-                                if (!absorbedMask[i])
-                                {
-                                    residual.Add(filter.Predicates[i]);
-                                }
-                            }
-                            residualForSelectivity = residual;
+                            child = LowerNodeWithDesiredOrder(filter.Child, bound, desiredOrder, unitCosts, ref nextOpId, decisions);
                         }
                     }
                     else
                     {
                         child = LowerNodeWithDesiredOrder(filter.Child, bound, desiredOrder, unitCosts, ref nextOpId, decisions);
                     }
-                }
-                else
-                {
-                    child = LowerNodeWithDesiredOrder(filter.Child, bound, desiredOrder, unitCosts, ref nextOpId, decisions);
-                }
 
-                int opId = nextOpId++;
-                double sel = residualForSelectivity.Count == 0
-                    ? 1.0
-                    : _stats.EstimatePredicatesSelectivity(residualForSelectivity, bound.Sources);
-                double outRows = child.EstimatedRows * sel;
-                var counts = new EstimatedOperationCounts(0, 0, child.EstimatedRows * Math.Max(1, filter.Predicates.Length), child.EstimatedRows, 0, 0, 0, 0.15);
-                return new PhysicalPlanNode(
-                    OperatorId: opId,
-                    Kind: PhysicalOperatorKind.Filter,
-                    SegmentId: $"filter:{opId}",
-                    SourceName: child.SourceName,
-                    Detail: filter.FormatHeader(),
-                    Contract: filter.Contract,
-                    DeliveredOrder: child.DeliveredOrder,
-                    EstimatedRows: outRows,
-                    EstimatedCounts: counts,
-                    Cost: AddCosts(child.Cost, _costModel.Estimate(counts, unitCosts)),
-                    Children: [child],
-                    PredicateProgram: filter.IsHaving ? bound.Having : bound.Where,
-                    SourceSlot: child.SourceSlot,
-                    OutputSlots: child.OutputSlots);
-            }
+                    int opId = nextOpId++;
+                    double sel = residualForSelectivity.Count == 0
+                        ? 1.0
+                        : _stats.EstimatePredicatesSelectivity(residualForSelectivity, bound.Sources);
+                    double outRows = child.EstimatedRows * sel;
+                    var counts = new EstimatedOperationCounts(0, 0, child.EstimatedRows * Math.Max(1, filter.Predicates.Length), child.EstimatedRows, 0, 0, 0, 0.15);
+                    ExpressionProgram? filterProgram = filter.IsHaving
+                        ? bound.Having
+                        : bound.Sources.Count == 1
+                            ? bound.Where
+                            : filter.OutputSlots.Count == 1
+                                ? TryCompileSingleSlotPredicates(filter.Predicates, filter.OutputSlots.First(), bound)
+                                : bound.Where;
+                    return new PhysicalPlanNode(
+                        OperatorId: opId,
+                        Kind: PhysicalOperatorKind.Filter,
+                        SegmentId: $"filter:{opId}",
+                        SourceName: child.SourceName,
+                        Detail: filter.FormatHeader(),
+                        Contract: filter.Contract,
+                        DeliveredOrder: child.DeliveredOrder,
+                        EstimatedRows: outRows,
+                        EstimatedCounts: counts,
+                        Cost: AddCosts(child.Cost, _costModel.Estimate(counts, unitCosts)),
+                        Children: [child],
+                        PredicateProgram: filterProgram,
+                        SourceSlot: child.SourceSlot,
+                        OutputSlots: child.OutputSlots);
+                }
 
             case LogicalAggregate agg:
-            {
-                // Re-check IndexOnlyExtrema if agg.Child is a Scan (in case reached via LowerNodeWithDesiredOrder)
-                int opId = nextOpId++;
-                if (agg.Child is LogicalScan aggScan)
                 {
-                    AccessPathCandidate? extrema = TrySelectIndexOnlyExtrema(agg, aggScan, bound, unitCosts, opId, decisions);
-                    if (extrema is not null)
+                    // Re-check IndexOnlyExtrema if agg.Child is a Scan (in case reached via LowerNodeWithDesiredOrder)
+                    int opId = nextOpId++;
+                    if (agg.Child is LogicalScan aggScan)
                     {
-                        return new PhysicalPlanNode(
-                            OperatorId: opId,
-                            Kind: PhysicalOperatorKind.IndexOnlyExtrema,
-                            SegmentId: $"idx-extrema:{aggScan.TableName}#{extrema.Index!.Number}",
-                            SourceName: aggScan.TableName,
-                            Detail: extrema.Detail,
-                            Contract: agg.Contract,
-                            DeliveredOrder: PhysicalOrderProperty.Unordered,
-                            EstimatedRows: 1.0,
-                            EstimatedCounts: extrema.Counts,
-                            Cost: extrema.Cost,
-                            Children: [],
-                            PhysicalIndexNumber: extrema.Index.Number,
-                            ReverseIndexTraversal: extrema.ReverseTraversal,
-                            ExtremaKind: extrema.ExtremaKind,
-                            ExtremaColumnPhysicalNumber: extrema.ExtremaColumnPhysicalNumber,
-                            OutputSchema: BuildOutputSchema(bound));
+                        AccessPathCandidate? extrema = TrySelectIndexOnlyExtrema(agg, aggScan, bound, unitCosts, opId, decisions);
+                        if (extrema is not null)
+                        {
+                            return new PhysicalPlanNode(
+                                OperatorId: opId,
+                                Kind: PhysicalOperatorKind.IndexOnlyExtrema,
+                                SegmentId: $"idx-extrema:{aggScan.TableName}#{extrema.Index!.Number}",
+                                SourceName: aggScan.TableName,
+                                Detail: extrema.Detail,
+                                Contract: agg.Contract,
+                                DeliveredOrder: PhysicalOrderProperty.Unordered,
+                                EstimatedRows: 1.0,
+                                EstimatedCounts: extrema.Counts,
+                                Cost: extrema.Cost,
+                                Children: [],
+                                PhysicalIndexNumber: extrema.Index.Number,
+                                ReverseIndexTraversal: extrema.ReverseTraversal,
+                                ExtremaKind: extrema.ExtremaKind,
+                                ExtremaColumnPhysicalNumber: extrema.ExtremaColumnPhysicalNumber,
+                                OutputSchema: BuildOutputSchema(bound));
+                        }
                     }
+                    OrderRequirement? groupDesiredOrder = TryBuildStreamingGroupOrder(agg, bound);
+                    PhysicalPlanNode child = groupDesiredOrder is not null
+                        ? LowerNodeWithDesiredOrder(agg.Child, bound, groupDesiredOrder, unitCosts, ref nextOpId, decisions)
+                        : LowerNode(agg.Child, bound, unitCosts, ref nextOpId, decisions);
+                    bool isStreamAggregate = groupDesiredOrder is not null
+                        && IsStreamAggregateChildOrderCompatible(child, groupDesiredOrder, bound);
+                    double outRows = agg.HasExplicitGroupBy
+                        ? _stats.EstimateGroupByCardinality(child.EstimatedRows, bound.Keys, bound.Sources)
+                        : 1.0;
+                    double allocBytes = isStreamAggregate ? 128.0 : outRows * 64.0;
+                    var counts = new EstimatedOperationCounts(0, 0, child.EstimatedRows, child.EstimatedRows, 0, allocBytes, 0, 0.3);
+                    return new PhysicalPlanNode(
+                        OperatorId: opId,
+                        Kind: PhysicalOperatorKind.Aggregate,
+                        SegmentId: isStreamAggregate ? $"stream-aggregate:{opId}" : $"aggregate:{opId}",
+                        SourceName: child.SourceName,
+                        Detail: isStreamAggregate ? $"Stream{agg.FormatHeader()}" : agg.FormatHeader(),
+                        Contract: agg.Contract,
+                        DeliveredOrder: isStreamAggregate
+                            ? PhysicalOrderProperty.FromKeys(groupDesiredOrder!.OrderKeys)
+                            : PhysicalOrderProperty.Unordered,
+                        EstimatedRows: outRows,
+                        EstimatedCounts: counts,
+                        Cost: AddCosts(child.Cost, _costModel.Estimate(counts, unitCosts)),
+                        Children: [child],
+                        SourceSlot: child.SourceSlot,
+                        OutputSlots: child.OutputSlots);
                 }
-                OrderRequirement? groupDesiredOrder = TryBuildStreamingGroupOrder(agg, bound);
-                PhysicalPlanNode child = groupDesiredOrder is not null
-                    ? LowerNodeWithDesiredOrder(agg.Child, bound, groupDesiredOrder, unitCosts, ref nextOpId, decisions)
-                    : LowerNode(agg.Child, bound, unitCosts, ref nextOpId, decisions);
-                bool isStreamAggregate = groupDesiredOrder is not null
-                    && IsStreamAggregateChildOrderCompatible(child, groupDesiredOrder, bound);
-                double outRows = agg.HasExplicitGroupBy
-                    ? _stats.EstimateGroupByCardinality(child.EstimatedRows, bound.Keys, bound.Sources)
-                    : 1.0;
-                double allocBytes = isStreamAggregate ? 128.0 : outRows * 64.0;
-                var counts = new EstimatedOperationCounts(0, 0, child.EstimatedRows, child.EstimatedRows, 0, allocBytes, 0, 0.3);
-                return new PhysicalPlanNode(
-                    OperatorId: opId,
-                    Kind: PhysicalOperatorKind.Aggregate,
-                    SegmentId: isStreamAggregate ? $"stream-aggregate:{opId}" : $"aggregate:{opId}",
-                    SourceName: child.SourceName,
-                    Detail: isStreamAggregate ? $"Stream{agg.FormatHeader()}" : agg.FormatHeader(),
-                    Contract: agg.Contract,
-                    DeliveredOrder: isStreamAggregate
-                        ? PhysicalOrderProperty.FromKeys(groupDesiredOrder!.OrderKeys)
-                        : PhysicalOrderProperty.Unordered,
-                    EstimatedRows: outRows,
-                    EstimatedCounts: counts,
-                    Cost: AddCosts(child.Cost, _costModel.Estimate(counts, unitCosts)),
-                    Children: [child],
-                    SourceSlot: child.SourceSlot,
-                    OutputSlots: child.OutputSlots);
-            }
 
             case LogicalDistinct dist:
-            {
-                OrderRequirement? distinctDesiredOrder = TryBuildStreamingDistinctOrder(dist, bound);
-                PhysicalPlanNode child = distinctDesiredOrder is not null
-                    ? LowerNodeWithDesiredOrder(dist.Child, bound, distinctDesiredOrder, unitCosts, ref nextOpId, decisions)
-                    : LowerNode(dist.Child, bound, unitCosts, ref nextOpId, decisions);
-                bool isStreamDistinct = distinctDesiredOrder is not null && child.DeliveredOrder.Satisfies(distinctDesiredOrder);
-                int opId = nextOpId++;
-                double outRows = Math.Max(1.0, child.EstimatedRows * 0.5);
-                double allocBytes = isStreamDistinct ? 64.0 : outRows * 48.0;
-                var counts = new EstimatedOperationCounts(0, 0, child.EstimatedRows, child.EstimatedRows, 0, allocBytes, 0, 0.25);
-                return new PhysicalPlanNode(
-                    OperatorId: opId,
-                    Kind: PhysicalOperatorKind.Distinct,
-                    SegmentId: isStreamDistinct ? $"stream-distinct:{opId}" : $"distinct:{opId}",
-                    SourceName: child.SourceName,
-                    Detail: dist.IsDistinctRow ? "DISTINCTROW" : (isStreamDistinct ? "STREAM DISTINCT" : "DISTINCT"),
-                    Contract: dist.Contract,
-                    DeliveredOrder: isStreamDistinct
-                        ? PhysicalOrderProperty.FromKeys(distinctDesiredOrder!.OrderKeys)
-                        : PhysicalOrderProperty.Unordered,
-                    EstimatedRows: outRows,
-                    EstimatedCounts: counts,
-                    Cost: AddCosts(child.Cost, _costModel.Estimate(counts, unitCosts)),
-                    Children: [child],
-                    SourceSlot: child.SourceSlot,
-                    OutputSlots: child.OutputSlots);
-            }
+                {
+                    OrderRequirement? distinctDesiredOrder = TryBuildStreamingDistinctOrder(dist, bound);
+                    PhysicalPlanNode child = distinctDesiredOrder is not null
+                        ? LowerNodeWithDesiredOrder(dist.Child, bound, distinctDesiredOrder, unitCosts, ref nextOpId, decisions)
+                        : LowerNode(dist.Child, bound, unitCosts, ref nextOpId, decisions);
+                    bool isStreamDistinct = distinctDesiredOrder is not null && child.DeliveredOrder.Satisfies(distinctDesiredOrder);
+                    int opId = nextOpId++;
+                    double outRows = Math.Max(1.0, child.EstimatedRows * 0.5);
+                    double allocBytes = isStreamDistinct ? 64.0 : outRows * 48.0;
+                    var counts = new EstimatedOperationCounts(0, 0, child.EstimatedRows, child.EstimatedRows, 0, allocBytes, 0, 0.25);
+                    return new PhysicalPlanNode(
+                        OperatorId: opId,
+                        Kind: PhysicalOperatorKind.Distinct,
+                        SegmentId: isStreamDistinct ? $"stream-distinct:{opId}" : $"distinct:{opId}",
+                        SourceName: child.SourceName,
+                        Detail: dist.IsDistinctRow ? "DISTINCTROW" : (isStreamDistinct ? "STREAM DISTINCT" : "DISTINCT"),
+                        Contract: dist.Contract,
+                        DeliveredOrder: isStreamDistinct
+                            ? PhysicalOrderProperty.FromKeys(distinctDesiredOrder!.OrderKeys)
+                            : PhysicalOrderProperty.Unordered,
+                        EstimatedRows: outRows,
+                        EstimatedCounts: counts,
+                        Cost: AddCosts(child.Cost, _costModel.Estimate(counts, unitCosts)),
+                        Children: [child],
+                        SourceSlot: child.SourceSlot,
+                        OutputSlots: child.OutputSlots);
+                }
 
             case LogicalTop top:
-            {
-                PhysicalPlanNode child = LowerNode(top.Child, bound, unitCosts, ref nextOpId, decisions);
-                int opId = nextOpId++;
-                double outRows = top.Percent ? child.EstimatedRows * (top.Count / 100.0) : Math.Min(child.EstimatedRows, top.Count);
-                var counts = new EstimatedOperationCounts(0, 0, Math.Max(1.0, outRows), 0, 0, 32, 0, 0.15);
-                return new PhysicalPlanNode(
-                    OperatorId: opId,
-                    Kind: PhysicalOperatorKind.TopNHeap,
-                    SegmentId: $"top:{opId}",
-                    SourceName: child.SourceName,
-                    Detail: top.FormatHeader(),
-                    Contract: top.Contract,
-                    DeliveredOrder: child.DeliveredOrder,
-                    EstimatedRows: outRows,
-                    EstimatedCounts: counts,
-                    Cost: AddCosts(child.Cost, _costModel.Estimate(counts, unitCosts)),
-                    Children: [child],
-                    TopCount: (int)Math.Ceiling(top.Count),
-                    TopPercent: top.Percent,
-                    TopWithTies: top.WithTies,
-                    SourceSlot: child.SourceSlot,
-                    OutputSlots: child.OutputSlots);
-            }
+                {
+                    PhysicalPlanNode child = LowerNode(top.Child, bound, unitCosts, ref nextOpId, decisions);
+                    int opId = nextOpId++;
+                    double outRows = top.Percent ? child.EstimatedRows * (top.Count / 100.0) : Math.Min(child.EstimatedRows, top.Count);
+                    var counts = new EstimatedOperationCounts(0, 0, Math.Max(1.0, outRows), 0, 0, 32, 0, 0.15);
+                    return new PhysicalPlanNode(
+                        OperatorId: opId,
+                        Kind: PhysicalOperatorKind.TopNHeap,
+                        SegmentId: $"top:{opId}",
+                        SourceName: child.SourceName,
+                        Detail: top.FormatHeader(),
+                        Contract: top.Contract,
+                        DeliveredOrder: child.DeliveredOrder,
+                        EstimatedRows: outRows,
+                        EstimatedCounts: counts,
+                        Cost: AddCosts(child.Cost, _costModel.Estimate(counts, unitCosts)),
+                        Children: [child],
+                        TopCount: (int)Math.Ceiling(top.Count),
+                        TopPercent: top.Percent,
+                        TopWithTies: top.WithTies,
+                        SourceSlot: child.SourceSlot,
+                        OutputSlots: child.OutputSlots);
+                }
 
             case LogicalJoin join:
-            {
-                var dpccp = new DpccpJoinEnumerator(this);
-                return dpccp.LowerJoin(join, bound, unitCosts, ref nextOpId, decisions);
-            }
+                {
+                    var dpccp = new DpccpJoinEnumerator(this);
+                    return dpccp.LowerJoin(join, bound, unitCosts, ref nextOpId, decisions);
+                }
 
             case LogicalValues vals:
-            {
-                int opId = nextOpId++;
-                var counts = new EstimatedOperationCounts(0, 0, vals.RowCount, 0, 0, 0, 0, 0.05);
-                return new PhysicalPlanNode(
-                    OperatorId: opId,
-                    Kind: PhysicalOperatorKind.Values,
-                    SegmentId: $"values:{opId}",
-                    SourceName: "<values>",
-                    Detail: $"rows={vals.RowCount}",
-                    Contract: vals.Contract,
-                    DeliveredOrder: PhysicalOrderProperty.Unordered,
-                    EstimatedRows: vals.RowCount,
-                    EstimatedCounts: counts,
-                    Cost: _costModel.Estimate(counts, unitCosts),
-                    Children: []);
-            }
+                {
+                    int opId = nextOpId++;
+                    var counts = new EstimatedOperationCounts(0, 0, vals.RowCount, 0, 0, 0, 0, 0.05);
+                    return new PhysicalPlanNode(
+                        OperatorId: opId,
+                        Kind: PhysicalOperatorKind.Values,
+                        SegmentId: $"values:{opId}",
+                        SourceName: "<values>",
+                        Detail: $"rows={vals.RowCount}",
+                        Contract: vals.Contract,
+                        DeliveredOrder: PhysicalOrderProperty.Unordered,
+                        EstimatedRows: vals.RowCount,
+                        EstimatedCounts: counts,
+                        Cost: _costModel.Estimate(counts, unitCosts),
+                        Children: []);
+                }
 
             case LogicalDerivedScope derived:
-            {
-                PhysicalPlanNode inner = LowerNode(derived.Child, derived.InnerBoundSelect, unitCosts, ref nextOpId, decisions);
-                int opId = nextOpId++;
-                return new PhysicalPlanNode(
-                    OperatorId: opId,
-                    Kind: PhysicalOperatorKind.DerivedScope,
-                    SegmentId: $"derived:{opId}",
-                    SourceName: derived.ScopeName,
-                    Detail: derived.FormatHeader(),
-                    Contract: derived.Contract,
-                    DeliveredOrder: RemapDerivedDeliveredOrder(inner.DeliveredOrder, derived),
-                    EstimatedRows: inner.EstimatedRows,
-                    EstimatedCounts: inner.EstimatedCounts,
-                    Cost: inner.Cost,
-                    Children: [inner],
-                    SourceSlot: derived.SourceSlot,
-                    OutputSlots: [derived.SourceSlot]);
-            }
+                {
+                    PhysicalPlanNode inner = LowerNode(derived.Child, derived.InnerBoundSelect, unitCosts, ref nextOpId, decisions);
+                    int opId = nextOpId++;
+                    return new PhysicalPlanNode(
+                        OperatorId: opId,
+                        Kind: PhysicalOperatorKind.DerivedScope,
+                        SegmentId: $"derived:{opId}",
+                        SourceName: derived.ScopeName,
+                        Detail: derived.FormatHeader(),
+                        Contract: derived.Contract,
+                        DeliveredOrder: RemapDerivedDeliveredOrder(inner.DeliveredOrder, derived),
+                        EstimatedRows: inner.EstimatedRows,
+                        EstimatedCounts: inner.EstimatedCounts,
+                        Cost: inner.Cost,
+                        Children: [inner],
+                        SourceSlot: derived.SourceSlot,
+                        OutputSlots: [derived.SourceSlot]);
+                }
 
             case LogicalSetOp setOp:
-            {
-                var arms = ImmutableArray.CreateBuilder<PhysicalPlanNode>(setOp.Arms.Length);
-                double totalRows = 0;
-                SqlCostBreakdown? accCost = null;
-                for (int i = 0; i < setOp.Arms.Length; i++)
                 {
-                    BoundSelect armBound = i < setOp.ArmBoundSelects.Length ? setOp.ArmBoundSelects[i] : bound;
-                    PhysicalPlanNode armNode = LowerNode(setOp.Arms[i], armBound, unitCosts, ref nextOpId, decisions);
-                    arms.Add(armNode);
-                    totalRows += armNode.EstimatedRows;
-                    accCost = accCost is null ? armNode.Cost : AddCosts(accCost, armNode.Cost);
+                    var arms = ImmutableArray.CreateBuilder<PhysicalPlanNode>(setOp.Arms.Length);
+                    double totalRows = 0;
+                    SqlCostBreakdown? accCost = null;
+                    for (int i = 0; i < setOp.Arms.Length; i++)
+                    {
+                        BoundSelect armBound = i < setOp.ArmBoundSelects.Length ? setOp.ArmBoundSelects[i] : bound;
+                        PhysicalPlanNode armNode = LowerNode(setOp.Arms[i], armBound, unitCosts, ref nextOpId, decisions);
+                        arms.Add(armNode);
+                        totalRows += armNode.EstimatedRows;
+                        accCost = accCost is null ? armNode.Cost : AddCosts(accCost, armNode.Cost);
+                    }
+                    int opId = nextOpId++;
+                    var counts = new EstimatedOperationCounts(0, 0, totalRows, totalRows, 0, 64, 0, 0.3);
+                    return new PhysicalPlanNode(
+                        OperatorId: opId,
+                        Kind: PhysicalOperatorKind.SetOp,
+                        SegmentId: $"setop:{opId}",
+                        SourceName: "UNION",
+                        Detail: setOp.FormatHeader(),
+                        Contract: setOp.Contract,
+                        DeliveredOrder: PhysicalOrderProperty.Unordered,
+                        EstimatedRows: totalRows,
+                        EstimatedCounts: counts,
+                        Cost: accCost is null ? _costModel.Estimate(counts, unitCosts) : AddCosts(accCost, _costModel.Estimate(counts, unitCosts)),
+                        Children: arms.ToImmutable());
                 }
-                int opId = nextOpId++;
-                var counts = new EstimatedOperationCounts(0, 0, totalRows, totalRows, 0, 64, 0, 0.3);
-                return new PhysicalPlanNode(
-                    OperatorId: opId,
-                    Kind: PhysicalOperatorKind.SetOp,
-                    SegmentId: $"setop:{opId}",
-                    SourceName: "UNION",
-                    Detail: setOp.FormatHeader(),
-                    Contract: setOp.Contract,
-                    DeliveredOrder: PhysicalOrderProperty.Unordered,
-                    EstimatedRows: totalRows,
-                    EstimatedCounts: counts,
-                    Cost: accCost is null ? _costModel.Estimate(counts, unitCosts) : AddCosts(accCost, _costModel.Estimate(counts, unitCosts)),
-                    Children: arms.ToImmutable());
-            }
 
             case LogicalCrosstab xt:
-            {
-                PhysicalPlanNode child = LowerNode(xt.Child, bound, unitCosts, ref nextOpId, decisions);
-                int opId = nextOpId++;
-                var counts = new EstimatedOperationCounts(0, 0, child.EstimatedRows, child.EstimatedRows, 0, child.EstimatedRows * 64.0, 0, 0.5);
-                return new PhysicalPlanNode(
-                    OperatorId: opId,
-                    Kind: PhysicalOperatorKind.Crosstab,
-                    SegmentId: $"crosstab:{opId}",
-                    SourceName: child.SourceName,
-                    Detail: xt.FormatHeader(),
-                    Contract: xt.Contract,
-                    DeliveredOrder: PhysicalOrderProperty.Unordered,
-                    EstimatedRows: Math.Max(1.0, Math.Sqrt(Math.Max(1.0, child.EstimatedRows))),
-                    EstimatedCounts: counts,
-                    Cost: AddCosts(child.Cost, _costModel.Estimate(counts, unitCosts)),
-                    Children: [child]);
-            }
+                {
+                    PhysicalPlanNode child = LowerNode(xt.Child, bound, unitCosts, ref nextOpId, decisions);
+                    int opId = nextOpId++;
+                    var counts = new EstimatedOperationCounts(0, 0, child.EstimatedRows, child.EstimatedRows, 0, child.EstimatedRows * 64.0, 0, 0.5);
+                    return new PhysicalPlanNode(
+                        OperatorId: opId,
+                        Kind: PhysicalOperatorKind.Crosstab,
+                        SegmentId: $"crosstab:{opId}",
+                        SourceName: child.SourceName,
+                        Detail: xt.FormatHeader(),
+                        Contract: xt.Contract,
+                        DeliveredOrder: PhysicalOrderProperty.Unordered,
+                        EstimatedRows: Math.Max(1.0, Math.Sqrt(Math.Max(1.0, child.EstimatedRows))),
+                        EstimatedCounts: counts,
+                        Cost: AddCosts(child.Cost, _costModel.Estimate(counts, unitCosts)),
+                        Children: [child]);
+                }
 
             case LogicalSubqueryApply apply:
-            {
-                PhysicalPlanNode child = LowerNode(apply.Child, bound, unitCosts, ref nextOpId, decisions);
-                PhysicalPlanNode subPlan = LowerNode(apply.SubqueryPlan, apply.SubqueryBoundSelect, unitCosts, ref nextOpId, decisions);
-                int opId = nextOpId++;
-                var counts = new EstimatedOperationCounts(0, 0, child.EstimatedRows, child.EstimatedRows * Math.Max(1.0, subPlan.EstimatedRows), 0, 64, 0, 0.4);
-                return new PhysicalPlanNode(
-                    OperatorId: opId,
-                    Kind: PhysicalOperatorKind.SubqueryApply,
-                    SegmentId: $"subquery-apply:{opId}",
-                    SourceName: child.SourceName,
-                    Detail: apply.FormatHeader(),
-                    Contract: apply.Contract,
-                    DeliveredOrder: child.DeliveredOrder,
-                    EstimatedRows: child.EstimatedRows,
-                    EstimatedCounts: counts,
-                    Cost: AddCosts(AddCosts(child.Cost, subPlan.Cost), _costModel.Estimate(counts, unitCosts)),
-                    Children: [child, subPlan],
-                    SubqueryIndex: apply.SubqueryIndex,
-                    SubqueryIsTopLevelWhereConjunct: apply.IsTopLevelWhereConjunct,
-                    SubqueryIsNegated: apply.IsNegated);
-            }
+                {
+                    PhysicalPlanNode child = LowerNode(apply.Child, bound, unitCosts, ref nextOpId, decisions);
+                    PhysicalPlanNode subPlan = LowerNode(apply.SubqueryPlan, apply.SubqueryBoundSelect, unitCosts, ref nextOpId, decisions);
+                    int opId = nextOpId++;
+                    var counts = new EstimatedOperationCounts(0, 0, child.EstimatedRows, child.EstimatedRows * Math.Max(1.0, subPlan.EstimatedRows), 0, 64, 0, 0.4);
+                    return new PhysicalPlanNode(
+                        OperatorId: opId,
+                        Kind: PhysicalOperatorKind.SubqueryApply,
+                        SegmentId: $"subquery-apply:{opId}",
+                        SourceName: child.SourceName,
+                        Detail: apply.FormatHeader(),
+                        Contract: apply.Contract,
+                        DeliveredOrder: child.DeliveredOrder,
+                        EstimatedRows: child.EstimatedRows,
+                        EstimatedCounts: counts,
+                        Cost: AddCosts(AddCosts(child.Cost, subPlan.Cost), _costModel.Estimate(counts, unitCosts)),
+                        Children: [child, subPlan],
+                        SubqueryIndex: apply.SubqueryIndex,
+                        SubqueryIsTopLevelWhereConjunct: apply.IsTopLevelWhereConjunct,
+                        SubqueryIsNegated: apply.IsNegated);
+                }
 
             default:
                 throw new InvalidOperationException($"Unsupported logical node kind: {logical.GetType().Name}");
@@ -1452,11 +1459,26 @@ public sealed class AccessPathSelector
         string segId = w.Index is not null
             ? $"{w.Kind.ToString().ToLowerInvariant()}:{scan.TableName}#{w.Index.Number}"
             : $"table-scan:{scan.TableName}";
-        ExpressionProgram? scanPredicate = !scan.PushedPredicates.IsDefaultOrEmpty
-            && bound.Sources.Count == 1
-            && bound.Where is not null
-            ? bound.Where
-            : null;
+        ExpressionProgram? scanPredicate = null;
+        if (bound.Sources.Count == 1)
+        {
+            if (!scan.PushedPredicates.IsDefaultOrEmpty && bound.Where is not null)
+            {
+                scanPredicate = bound.Where;
+            }
+        }
+        else
+        {
+            ImmutableArray<LogicalPredicate> leafPreds = extraFilterPredicates.IsDefaultOrEmpty
+                ? scan.PushedPredicates
+                : scan.PushedPredicates.IsDefaultOrEmpty
+                    ? extraFilterPredicates
+                    : scan.PushedPredicates.AddRange(extraFilterPredicates);
+            if (!leafPreds.IsDefaultOrEmpty)
+            {
+                scanPredicate = TryCompileSingleSlotPredicates(leafPreds, scan.SourceSlot, bound);
+            }
+        }
         ImmutableArray<ComplexValueExpansion> complexExpansions = bound.Sources.Count == 1 && bound.ComplexExpansionList.Count > 0
             ? [.. bound.ComplexExpansionList]
             : default;
@@ -1949,94 +1971,94 @@ public sealed class AccessPathSelector
                     break;
 
                 case SyntaxKind.Binary when node.Left is not null && node.Right is not null:
-                {
-                    if (node.Operation == ScalarOperation.Or)
                     {
-                        if (TryExtractSingleColumnOrEqualities(node, sourceSlot, bound, positionalMap, out int orColPhys, out List<SargableBoundSpec>? orBounds)
-                            && orBounds is { Count: >= 2 })
+                        if (node.Operation == ScalarOperation.Or)
                         {
-                            multiSeekCols[orColPhys] = multiSeekCols.TryGetValue(orColPhys, out int prev)
-                                ? Math.Min(prev, orBounds.Count)
-                                : orBounds.Count;
-                            if (!multiSeekBoundsByCol.ContainsKey(orColPhys) || orBounds.Count < multiSeekBoundsByCol[orColPhys].Count)
+                            if (TryExtractSingleColumnOrEqualities(node, sourceSlot, bound, positionalMap, out int orColPhys, out List<SargableBoundSpec>? orBounds)
+                                && orBounds is { Count: >= 2 })
                             {
-                                multiSeekBoundsByCol[orColPhys] = orBounds;
+                                multiSeekCols[orColPhys] = multiSeekCols.TryGetValue(orColPhys, out int prev)
+                                    ? Math.Min(prev, orBounds.Count)
+                                    : orBounds.Count;
+                                if (!multiSeekBoundsByCol.ContainsKey(orColPhys) || orBounds.Count < multiSeekBoundsByCol[orColPhys].Count)
+                                {
+                                    multiSeekBoundsByCol[orColPhys] = orBounds;
+                                }
+                            }
+                            break;
+                        }
+                        if (node.Operation is ScalarOperation.Equal or ScalarOperation.Less or ScalarOperation.LessOrEqual or ScalarOperation.Greater or ScalarOperation.GreaterOrEqual
+                            && TryMatchColumnBound(node.Left, node.Right, node.Operation, sourceSlot, bound, positionalMap, out ColumnDescriptor? col, out SargableBoundSpec? spec)
+                            && col is not null && spec is not null)
+                        {
+                            if (spec.Operator == SargableBoundOperator.Equal)
+                            {
+                                eqCols.Add(col.PhysicalNumber);
+                                AddBound(eqBoundsByCol, col.PhysicalNumber, spec);
+                            }
+                            else
+                            {
+                                rangeCols.Add(col.PhysicalNumber);
+                                AddBound(rangeBoundsByCol, col.PhysicalNumber, spec);
                             }
                         }
                         break;
                     }
-                    if (node.Operation is ScalarOperation.Equal or ScalarOperation.Less or ScalarOperation.LessOrEqual or ScalarOperation.Greater or ScalarOperation.GreaterOrEqual
-                        && TryMatchColumnBound(node.Left, node.Right, node.Operation, sourceSlot, bound, positionalMap, out ColumnDescriptor? col, out SargableBoundSpec? spec)
-                        && col is not null && spec is not null)
-                    {
-                        if (spec.Operator == SargableBoundOperator.Equal)
-                        {
-                            eqCols.Add(col.PhysicalNumber);
-                            AddBound(eqBoundsByCol, col.PhysicalNumber, spec);
-                        }
-                        else
-                        {
-                            rangeCols.Add(col.PhysicalNumber);
-                            AddBound(rangeBoundsByCol, col.PhysicalNumber, spec);
-                        }
-                    }
-                    break;
-                }
 
                 case SyntaxKind.Between when !node.Negated && node.Left is not null && node.Items.Count == 2:
-                {
-                    if (TryResolveScanColumn(node.Left, sourceSlot, bound.Sources, bound.Parameters, out ColumnDescriptor? col)
-                        && col is not null
-                        && col.TypeCode != NativeTypes.Guid
-                        && IsColumnSargableForBound(col, bound, isEquality: false)
-                        && TryBuildSargableBoundSpec(node.Items[0], SargableBoundOperator.GreaterThanOrEqual, col, bound, positionalMap, out SargableBoundSpec? loSpec)
-                        && TryBuildSargableBoundSpec(node.Items[1], SargableBoundOperator.LessThanOrEqual, col, bound, positionalMap, out SargableBoundSpec? hiSpec)
-                        && loSpec is not null && hiSpec is not null)
                     {
-                        int betweenGroup = i + 1;
-                        rangeCols.Add(col.PhysicalNumber);
-                        AddBound(rangeBoundsByCol, col.PhysicalNumber, loSpec with { BetweenGroupId = betweenGroup });
-                        AddBound(rangeBoundsByCol, col.PhysicalNumber, hiSpec with { BetweenGroupId = betweenGroup });
+                        if (TryResolveScanColumn(node.Left, sourceSlot, bound.Sources, bound.Parameters, out ColumnDescriptor? col)
+                            && col is not null
+                            && col.TypeCode != NativeTypes.Guid
+                            && IsColumnSargableForBound(col, bound, isEquality: false)
+                            && TryBuildSargableBoundSpec(node.Items[0], SargableBoundOperator.GreaterThanOrEqual, col, bound, positionalMap, out SargableBoundSpec? loSpec)
+                            && TryBuildSargableBoundSpec(node.Items[1], SargableBoundOperator.LessThanOrEqual, col, bound, positionalMap, out SargableBoundSpec? hiSpec)
+                            && loSpec is not null && hiSpec is not null)
+                        {
+                            int betweenGroup = i + 1;
+                            rangeCols.Add(col.PhysicalNumber);
+                            AddBound(rangeBoundsByCol, col.PhysicalNumber, loSpec with { BetweenGroupId = betweenGroup });
+                            AddBound(rangeBoundsByCol, col.PhysicalNumber, hiSpec with { BetweenGroupId = betweenGroup });
+                        }
+                        break;
                     }
-                    break;
-                }
 
                 case SyntaxKind.In when !node.Negated && node.Left is not null && node.Items.Count > 0:
-                {
-                    if (TryResolveScanColumn(node.Left, sourceSlot, bound.Sources, bound.Parameters, out ColumnDescriptor? col)
-                        && col is not null
-                        && IsColumnSargableForBound(col, bound, isEquality: true))
                     {
-                        var bounds = new List<SargableBoundSpec>(node.Items.Count);
-                        bool allValid = true;
-                        for (int k = 0; k < node.Items.Count; k++)
+                        if (TryResolveScanColumn(node.Left, sourceSlot, bound.Sources, bound.Parameters, out ColumnDescriptor? col)
+                            && col is not null
+                            && IsColumnSargableForBound(col, bound, isEquality: true))
                         {
-                            SyntaxNode item = node.Items[k];
-                            if (item.Kind == SyntaxKind.Literal && item.Literal == LiteralKind.Null)
+                            var bounds = new List<SargableBoundSpec>(node.Items.Count);
+                            bool allValid = true;
+                            for (int k = 0; k < node.Items.Count; k++)
                             {
-                                continue;
+                                SyntaxNode item = node.Items[k];
+                                if (item.Kind == SyntaxKind.Literal && item.Literal == LiteralKind.Null)
+                                {
+                                    continue;
+                                }
+                                if (!TryBuildSargableBoundSpec(item, SargableBoundOperator.InListElement, col, bound, positionalMap, out SargableBoundSpec? itemSpec)
+                                    || itemSpec is null)
+                                {
+                                    allValid = false;
+                                    break;
+                                }
+                                bounds.Add(itemSpec);
                             }
-                            if (!TryBuildSargableBoundSpec(item, SargableBoundOperator.InListElement, col, bound, positionalMap, out SargableBoundSpec? itemSpec)
-                                || itemSpec is null)
+                            if (allValid && bounds.Count == 1)
                             {
-                                allValid = false;
-                                break;
+                                eqCols.Add(col.PhysicalNumber);
+                                AddBound(eqBoundsByCol, col.PhysicalNumber, bounds[0] with { Operator = SargableBoundOperator.Equal });
                             }
-                            bounds.Add(itemSpec);
+                            else if (allValid && bounds.Count >= 2)
+                            {
+                                multiSeekCols[col.PhysicalNumber] = bounds.Count;
+                                multiSeekBoundsByCol[col.PhysicalNumber] = bounds;
+                            }
                         }
-                        if (allValid && bounds.Count == 1)
-                        {
-                            eqCols.Add(col.PhysicalNumber);
-                            AddBound(eqBoundsByCol, col.PhysicalNumber, bounds[0] with { Operator = SargableBoundOperator.Equal });
-                        }
-                        else if (allValid && bounds.Count >= 2)
-                        {
-                            multiSeekCols[col.PhysicalNumber] = bounds.Count;
-                            multiSeekBoundsByCol[col.PhysicalNumber] = bounds;
-                        }
+                        break;
                     }
-                    break;
-                }
             }
         }
     }
@@ -2324,6 +2346,177 @@ public sealed class AccessPathSelector
     {
         var schema = new ParameterOnlySchema(bound, positionalMap);
         return ExpressionProgram.Bind(valueNode, schema, bound.Context, out _);
+    }
+
+    private sealed class SingleSlotPredicateSchema(
+        SourceSlot slot,
+        BoundSelect bound,
+        Dictionary<SyntaxNode, int>? positionalMap) : ExpressionSchema(slot.Table)
+    {
+        public override bool IsWhereContext => true;
+
+        public override SlotBinding? Substitute(SyntaxNode node)
+        {
+            if (node.Kind != SyntaxKind.Name || string.IsNullOrEmpty(node.Text))
+            {
+                return null;
+            }
+            if (node.IsParameterMarker)
+            {
+                if (node.Text == "?"
+                    && positionalMap is not null
+                    && positionalMap.TryGetValue(node, out int posIdx)
+                    && (uint)posIdx < (uint)bound.Parameters.Count)
+                {
+                    QueryParameter qp = bound.Parameters[posIdx];
+                    return BuildParamSlotBinding(posIdx, qp);
+                }
+                return null;
+            }
+
+            string rawName = node.Text;
+            string stripped = NullSafety.StripBrackets(rawName);
+
+            // Match SourceScope precedence: declared parameters shadow columns; undeclared parameters match only when not a column of this slot.
+            for (int i = 0; i < bound.Parameters.Count; i++)
+            {
+                QueryParameter dp = bound.Parameters[i];
+                if (dp.Declared && dp.Is(stripped))
+                {
+                    return BuildParamSlotBinding(i, dp);
+                }
+            }
+
+            if (ResolveSlotColumn(rawName) is not null)
+            {
+                return null;
+            }
+
+            for (int i = 0; i < bound.Parameters.Count; i++)
+            {
+                QueryParameter up = bound.Parameters[i];
+                if (!up.Declared && up.Is(stripped))
+                {
+                    return BuildParamSlotBinding(i, up);
+                }
+            }
+
+            return null;
+        }
+
+        public override ColumnBinding? Resolve(string name, out ExpressionFailure? failure)
+        {
+            if (ResolveSlotColumn(name) is { } col)
+            {
+                failure = null;
+                return new ColumnBinding(0, col);
+            }
+            failure = ExpressionFailure.Ace(ExpressionPhase.Bind, 3070, ExpressionMessages.UnknownName(name)) with { Subject = name };
+            return null;
+        }
+
+        private ColumnDescriptor? ResolveSlotColumn(string name)
+        {
+            int sep = name.LastIndexOf('.');
+            if (sep > 0)
+            {
+                string qualifier = NullSafety.StripBrackets(name[..sep]);
+                string field = NullSafety.StripBrackets(name[(sep + 1)..]);
+                return string.Equals(slot.ScopeName, qualifier, StringComparison.OrdinalIgnoreCase)
+                    ? slot.Column(field)
+                    : null;
+            }
+            return slot.Column(NullSafety.StripBrackets(name));
+        }
+
+        private static SlotBinding BuildParamSlotBinding(int index, QueryParameter qp)
+        {
+            bool isGuid = qp.DaoType == 15;
+            return new SlotBinding(
+                Slot: BoundSelect.ParameterSlot0 + index,
+                Declared: qp.Declaring,
+                Type: qp.DaoType == 1 ? StaticType.Boolean : StaticType.Value,
+                Origin: OperandOrigin.Parameter,
+                IsExtendedDateTime: qp.DaoType is 20 or 26,
+                IsGuid: isGuid,
+                AllowBareBinary: qp.DaoType is 9 or 11,
+                IsDeclaredParameter: qp.Declared,
+                AllowBareGuid: isGuid,
+                Arena: SlotArenaKind.Param,
+                ArenaIndex: index);
+        }
+    }
+
+    /// <summary>
+    /// Compiles leading <see cref="EffectClass.PureTotal"/> single-slot pushed predicates into a cache-safe,
+    /// self-contained <see cref="ExpressionProgram"/> bound to source 0 of <paramref name="sourceSlot"/> so
+    /// multi-table join leaves execute selective filters directly below joins (Book II-11 §34 Rule 3, Wave W225).
+    /// </summary>
+    internal static ExpressionProgram? TryCompileSingleSlotPredicates(
+        ImmutableArray<LogicalPredicate> predicates,
+        int sourceSlot,
+        BoundSelect bound)
+    {
+        if (predicates.IsDefaultOrEmpty
+            || (uint)sourceSlot >= (uint)bound.Sources.Count
+            || bound.Sources[sourceSlot].Subquery is not null
+            || bound.ComplexExpansionList.Count > 0
+            || bound.HostContext is not null)
+        {
+            return null;
+        }
+
+        SyntaxNode? combined = null;
+        for (int i = 0; i < predicates.Length; i++)
+        {
+            LogicalPredicate pred = predicates[i];
+            if (!pred.IsPureTotal)
+            {
+                break;
+            }
+            if (pred.ReferencedSlots.Count != 1 || !pred.ReferencedSlots.Contains(sourceSlot))
+            {
+                continue;
+            }
+            combined = combined is null
+                ? pred.Syntax
+                : new SyntaxNode
+                {
+                    Kind = SyntaxKind.Binary,
+                    Operation = ScalarOperation.And,
+                    Left = combined,
+                    Right = pred.Syntax,
+                };
+        }
+
+        if (combined is null)
+        {
+            return null;
+        }
+
+        Dictionary<SyntaxNode, int>? positionalMap = BuildPositionalParamIndexByNode(bound);
+        var schema = new SingleSlotPredicateSchema(bound.Sources[sourceSlot], bound, positionalMap);
+        ExpressionProgram? program = ExpressionProgram.Bind(combined, schema, bound.Context, out _);
+        if (program is null
+            || program.UsesSubqueries
+            || program.UsesDomainFunctions
+            || program.HasVolatileOrHostCall
+            || program.BoundHostFunctions.Count > 0
+            || program.HostContext is not null
+            || program.UsesSlotInRange(0, BoundSelect.ParameterSlot0))
+        {
+            return null;
+        }
+
+        for (int i = 0; i < program.Fields.Count; i++)
+        {
+            if (program.Fields[i].Source != 0)
+            {
+                return null;
+            }
+        }
+
+        return program;
     }
 
     private static bool TryMatchParameterSlot(
