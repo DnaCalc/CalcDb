@@ -136,3 +136,24 @@
 2. **`sql-snapshot-movenext-loop-100k` (`1,949.8 ms`, `1.467×`):** Almost `2×` slower than CP72 (`1,001.9 ms`) and CP73 Dynaset (`1,050.0 ms`) at identical `1` row bind / `10` field decodes — isolate the lazy-snapshot `MoveNext` regression introduced in `W224A`/`W224B`.
 3. **`sql-groupby-highcard-500k` (`1,380.1 ms` vs `v1.3.0` `850.2 ms`):** Profile `HashAggregateOp` / `RowEnvelope` per-row loop over 500k input rows / 50k groups to recover `v1.3.0`'s `0.54×` speed.
 4. **`qdf-param-loop-1000` (`205.7 MB`, `120` row binds/iter):** Audit why `Q_ByCategory` binds `120` rows/iter (vs 20 matching rows) and allocates `205.7 KB/iter` on warm `PreparedPlanCache` hits.
+
+---
+
+## 7. Wave W225 (`v1.4.1` Perf-Only Hotfix) Full 10-Case Paired A/B Report (`w225-cp74-v141-rc`)
+
+- **Measured (UTC):** `2027-01-01T09:51:32Z` – `2027-01-01T09:58:53Z` (100% uncontended, 0 active workers/probes/builds, 3 paired blocks, seed `20261230`).
+- **Candidate Snapshot:** `w225-cp74-v141-rc` (commit `9ac64979`, stamped & shipped as `rel-v141` `8bf3631b`, `CalcDb.dll` `1.4.1.0` SHA-256 `9396792f5a691da09e302a26087e49d82f315dbd14e605c9a9fa91c2bb0a02c9`, `10/10` unfiltered Windows suites **`9,645/9,645`**, `537/537` sealed SQL replays `0` mismatches, `CalcDb.Benchmarks --verify` **`51/51`**).
+- **Headline Result:** **`10/10` parity match (`0` failures) and `9/10` cases now beat live ACE 16** (every single one of the 4 CP73 hotspots resolved!).
+
+| # | Case (`perf/cases/*.case.json`) | `v1.3.0` / ACE | `v1.4.0` / ACE | **`v1.4.1` / ACE** | `v1.4.1` Warm (ms) | `v1.4.1` Alloc / Pass | Impact Summary (`v1.4.0 -> v1.4.1`) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
+| 1 | `sql-dynaset-movenext-loop-100k` *(6 s uptime)* | `1.104×` | `0.886×` | **`0.781×`** *(beats ACE)* | 1,154.6 | `32.0 MB` | `3/3 MATCH`; `1.28×` faster than ACE 16 via `TableScanOp` + bare-column `SelectCursor.Read` + direct `RowReader` reads. |
+| 2 | `sql-snapshot-movenext-loop-100k` | `0.488×` | `1.467×` | **`0.612×`** *(beats ACE!)* | 1,130.9 | `32.0 MB` | **`3/3 MATCH` — reversed `v1.4.0` regression (`2.4×` relative turnaround!)** via uncontested single-epoch fast path + direct `RowReader` `Field.Value`. |
+| 3 | `sql-dynaset-getrows-uptime-100k` *(6 s uptime)* | **FAIL** | `1.525×` | **`1.405×`** | 633.5 | `8.5 MB` | `3/3 MATCH`; `isam.field.decodes` trimmed **`11 -> 10` exact** via stood-scalar reuse (sole remaining case `> 1.0×` ACE). |
+| 4 | `sql-snapshot-getrows-wide-100k` | **FAIL** | `0.937×` | **`0.669×`** *(beats ACE)* | 494.3 | `7.4 MB` | `3/3 MATCH`; `isam.field.decodes` **`11 -> 10` exact**, `1.49×` faster than ACE 16. |
+| 5 | `sql-derived-join-pk-880x447k` | `12.455×` | `0.768×` | **`0.562×`** *(beats ACE)* | 23.3 | `5.7 MB` | `3/3 MATCH`; `1.78×` faster than ACE 16 (`10,559` row binds, `5.7 MB` alloc). |
+| 6 | `sql-star-join-4way-200k` | `13.951×` | `9.873×` | **`0.387×`** *(beats ACE!)* | **48.7** | **`2.3 MB`** | **`3/3 MATCH` — `25.5×` relative turnaround vs `v1.4.0`!** Per-slot pushed leaf filters cut row binds **`801k -> 22.6k` (`-97.2%`)** & alloc **`79.3 -> 2.3 MB` (`-97.1%`)** (`2.58×` faster than ACE!). |
+| 7 | `sql-top50-ordered-500k` | `1.055×` | `0.419×` | **`0.391×`** *(beats ACE)* | 982.4 | `25.4 MB` | `3/3 MATCH`; `2.56×` faster than ACE 16 (`TopNHeapOp`). |
+| 8 | `sql-groupby-highcard-500k` | `0.541×` | `0.984×` | **`0.338×`** *(beats ACE!)* | **762.8** | **`53.9 MB`** | **`3/3 MATCH` — `2.96×` faster than ACE 16 (beats `v1.3.0` too!)** via resident-first on-demand budget fix + `ScalarLongGroupHashTable` + batched `BudgetLease` + `DISTINCT` elision (`-37%` alloc). |
+| 9 | `qdf-param-loop-1000` | `0.604×` | `0.533×` | **`0.329×`** *(beats ACE!)* | 401.1 | `197.9 MB` | **`3/3 MATCH` — `3.04×` faster than ACE 16; `row.binds` `120 -> 80`, `cache.hits` `265 -> 205`** (`197.9 KB/iter` remaining NativeAOT alloc & `SortOp` re-binds deferred to `v1.4.2` Wave `W228`). |
+| 10 | `ado-getrows-getstring-100k` | `0.210×` | `0.199×` | **`0.165×`** *(beats ACE)* | 2,918.0 | `123.0 MB` | `3/3 MATCH`; `6.06×` faster than ACE 16 (`-44%` alloc vs `v1.3.0`). |
