@@ -363,6 +363,7 @@ public sealed class PreparedPlanCache
         string collationKey = bound.GetOrComputeCollationKey();
         int cardinalityBucket = bound.Sources.Count == 1
             && bound.Sources[0].Subquery is null
+            && string.IsNullOrEmpty(bound.Sources[0].SavedQueryName)
             && !string.IsNullOrEmpty(bound.Sources[0].TableName)
             && !bound.IsUnion
             && bound.Subqueries.Count == 0

@@ -2075,6 +2075,7 @@ internal sealed class SlotFilterOp : IPhysicalOperator
     private readonly IFamily3ExecutionHost? _host;
     private readonly RowReader? _slotReader;
     private readonly ExpressionProgram? _predicateProgram;
+    private readonly bool _deferPredicateErrors;
 
     private ExpressionEvaluator? _evaluator;
     private OperatorExpressionRow? _evalRow;
@@ -2091,6 +2092,7 @@ internal sealed class SlotFilterOp : IPhysicalOperator
         _child = child;
         _sourceSlot = sourceSlot;
         _host = host;
+        _deferPredicateErrors = true;
     }
 
     public SlotFilterOp(
@@ -2098,13 +2100,15 @@ internal sealed class SlotFilterOp : IPhysicalOperator
         IPhysicalOperator child,
         int sourceSlot,
         RowReader slotReader,
-        ExpressionProgram predicateProgram)
+        ExpressionProgram predicateProgram,
+        bool deferPredicateErrors = true)
     {
         Metadata = metadata;
         _child = child;
         _sourceSlot = sourceSlot;
         _slotReader = slotReader;
         _predicateProgram = predicateProgram;
+        _deferPredicateErrors = deferPredicateErrors;
     }
 
     public PhysicalPlanNode Metadata { get; }
@@ -2154,10 +2158,11 @@ internal sealed class SlotFilterOp : IPhysicalOperator
                 return st;
             }
             RowTest wt;
+            ExpressionFailure? exprFail = null;
             if (_evaluator is not null)
             {
                 _slotReader!.Position(row.PrimaryRowId);
-                wt = FilterOp.TestPredicateRaw(_slotReader, _evaluator, _evalRow!, context, out _);
+                wt = FilterOp.TestPredicateRaw(_slotReader, _evaluator, _evalRow!, context, out exprFail);
             }
             else
             {
@@ -2169,9 +2174,27 @@ internal sealed class SlotFilterOp : IPhysicalOperator
             }
             if (wt == RowTest.Failed)
             {
-                // Defer single-slot WHERE evaluation errors until final post-join WhereRow check so non-matching
-                // join rows never spuriously fail (preserving ACE error timing).
-                return PullStatus.Row;
+                if (_deferPredicateErrors)
+                {
+                    // Defer single-slot WHERE evaluation errors until final post-join WhereRow check so non-matching
+                    // join rows never spuriously fail (preserving ACE error timing).
+                    return PullStatus.Row;
+                }
+                if (context.SkipDeletedRows && exprFail is { IsNotModelled: false, Number: 3167 })
+                {
+                    continue;
+                }
+                SqlPhase errPhase = context.IsSubquery
+                    || context.BoundSelect.IsDomainAggregate
+                    || (_evaluator?.LastFailureWasSubqueryOrDomain ?? false)
+                    ? SqlPhase.Open
+                    : SqlPhase.Fetch;
+                string src = context.BoundSelect.Source;
+                failure = exprFail is not null
+                    ? SqlFailure.Of(exprFail, errPhase, src, 0, src.Length)
+                    : SqlFailure.Open(errPhase, "NotModelled.WhereFailure", "single-slot filter evaluation failed");
+                row = default;
+                return PullStatus.Failure;
             }
         }
     }

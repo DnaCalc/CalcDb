@@ -2965,6 +2965,7 @@ internal sealed unsafe class SelectCursorPreparer(
         }
 
         Span<bool> seenKey = keyCount <= 16 ? stackalloc bool[keyCount] : new bool[keyCount];
+        bool noDatabaseOrder = plan.Context.DatabaseOrder is null;
         for (int c = 0; c < plan.ColumnList.Count; c++)
         {
             if (_reads[c] is not null)
@@ -2974,7 +2975,8 @@ internal sealed unsafe class SelectCursorPreparer(
             ResultColumn col = plan.ColumnList[c];
             if (_constants[c].Vt != (ushort)VarType.Empty)
             {
-                if (col.FieldType is 12 or 9 or 11)
+                if (col.FieldType is 12 or 9 or 11 or 26
+                    || (noDatabaseOrder && (col.FieldType == 10 || _constants[c].Vt == (ushort)VarType.Bstr)))
                 {
                     return false;
                 }
@@ -2988,10 +2990,15 @@ internal sealed unsafe class SelectCursorPreparer(
             {
                 return false;
             }
-            if (col.FieldType is 12 or 9 or 11
-                || col.SourceColumn?.Column.TypeCode is NativeTypes.Memo or NativeTypes.Binary or NativeTypes.Ole
-                || col.AggregateColumn?.TypeCode is NativeTypes.Memo or NativeTypes.Binary or NativeTypes.Ole
-                || (col.SourceColumn?.Column is { TypeCode: NativeTypes.Numeric, NumericPrecision: > 28 }))
+            if (col.FieldType is 12 or 9 or 11 or 26
+                || col.SourceColumn?.Column.TypeCode is NativeTypes.Memo or NativeTypes.Binary or NativeTypes.Ole or NativeTypes.ExtendedDateTime
+                || col.AggregateColumn?.TypeCode is NativeTypes.Memo or NativeTypes.Binary or NativeTypes.Ole or NativeTypes.ExtendedDateTime
+                || (col.SourceColumn?.Column is { TypeCode: NativeTypes.Numeric, NumericPrecision: > 28 })
+                || (col.AggregateColumn is { TypeCode: NativeTypes.Numeric, NumericPrecision: > 28 })
+                || (noDatabaseOrder
+                    && (col.FieldType == 10
+                        || col.SourceColumn?.Column.TypeCode == NativeTypes.Text
+                        || col.AggregateColumn?.TypeCode == NativeTypes.Text)))
             {
                 return false;
             }

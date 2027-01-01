@@ -194,6 +194,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
     private readonly int _slotWidth;
     private readonly List<NativeVariant> _derivedSlots;
     private SelectProjectionCoercer.ColumnEvaluatorSet? _columnEvaluators;
+    // Reusable native BSTR-layout scratch buffers per column (owned by this cursor and freed in Dispose, matching _constants/_projected).
     private nint[]? _textScratch;
     private int[]? _textScratchUnits;
     private ExpressionEvaluator? _whereEvaluator;
@@ -1638,13 +1639,13 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         }
         value = tc switch
         {
-            NativeTypes.Boolean => new NativeVariant { Vt = (ushort)VarType.Bool, Int64 = nv.Boolean ? -1 : 0 },
+            NativeTypes.Boolean => new NativeVariant { Vt = (ushort)VarType.Bool, Int64 = nv.Boolean ? 0xFFFF : 0 },
             NativeTypes.Byte => new NativeVariant { Vt = (ushort)VarType.UI1, Int64 = (byte)nv.Integer },
-            NativeTypes.Integer => new NativeVariant { Vt = (ushort)VarType.I2, Int64 = (short)nv.Integer },
-            NativeTypes.Long => new NativeVariant { Vt = (ushort)VarType.I4, Int64 = (int)nv.Integer },
+            NativeTypes.Integer => new NativeVariant { Vt = (ushort)VarType.I2, Int64 = (ushort)(short)nv.Integer },
+            NativeTypes.Long => new NativeVariant { Vt = (ushort)VarType.I4, Int64 = (uint)(int)nv.Integer },
             NativeTypes.BigInt => new NativeVariant { Vt = (ushort)VarType.I8, Int64 = nv.Integer },
             NativeTypes.Currency => new NativeVariant { Vt = (ushort)VarType.Currency, Int64 = nv.Integer },
-            NativeTypes.Single => new NativeVariant { Vt = (ushort)VarType.R4, Int64 = (long)nv.Bits },
+            NativeTypes.Single => new NativeVariant { Vt = (ushort)VarType.R4, Int64 = (uint)nv.Bits },
             NativeTypes.Double => new NativeVariant { Vt = (ushort)VarType.R8, Int64 = (long)nv.Bits },
             NativeTypes.DateTime => new NativeVariant { Vt = (ushort)VarType.Date, Int64 = (long)nv.Bits },
             _ => default,

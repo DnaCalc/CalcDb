@@ -120,20 +120,10 @@ public sealed class HashAggregateOp : IPhysicalOperator
                     key = (short)v.Int64 != 0 ? -1L : 0L;
                     return true;
                 case VarType.Date:
-                    {
-                        double d = BitConverter.Int64BitsToDouble(v.Int64);
-                        if (double.IsNaN(d))
-                        {
-                            key = 0;
-                            return false;
-                        }
-                        if (d == 0.0)
-                        {
-                            d = 0.0;
-                        }
-                        key = BitConverter.DoubleToInt64Bits(d);
-                        return true;
-                    }
+                    // Preserve exact IEEE-754 bits (including -0.0 distinct from +0.0 and NaN) so grouping and
+                    // DoubleBitsToSortableInt64 ordering match RelationalOrder.Compare bit-for-bit (BUG-CRB-015).
+                    key = v.Int64;
+                    return true;
                 default:
                     key = 0;
                     return false;
@@ -292,7 +282,7 @@ public sealed class HashAggregateOp : IPhysicalOperator
                 return true;
             }
             long needed = bytes - _prepaidBytes;
-            long chunk = Math.Max(needed, bytes * BudgetLeaseBatchGroups);
+            long chunk = Math.Max(needed, Math.Min(bytes * BudgetLeaseBatchGroups, 64L * 1024L));
             long remaining = _budget.OrdinaryRemainingBytes;
             long request = remaining >= chunk ? chunk : needed;
             if (!_budget.TryReserve(BudgetAccount.OperatorState, request, out BudgetLease lease))
@@ -498,17 +488,9 @@ public sealed class HashAggregateOp : IPhysicalOperator
                 }
             case VarType.Date:
                 {
-                    double d = BitConverter.Int64BitsToDouble((long)nv.Bits);
-                    if (double.IsNaN(d))
-                    {
-                        failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.MixedOrderTypes", "NaN DateTime key");
-                        return false;
-                    }
-                    if (d == 0.0)
-                    {
-                        d = 0.0;
-                    }
-                    long bits = BitConverter.DoubleToInt64Bits(d);
+                    // Preserve exact IEEE-754 bits (including -0.0 distinct from +0.0 and NaN) so grouping and
+                    // DoubleBitsToSortableInt64 ordering match RelationalOrder.Compare bit-for-bit (BUG-CRB-015).
+                    long bits = (long)nv.Bits;
                     key = bits;
                     variant = new NativeVariant { Vt = (ushort)VarType.Date, Int64 = bits };
                     return true;
@@ -846,6 +828,9 @@ public sealed class HashAggregateOp : IPhysicalOperator
         try
         {
             long directGroupBytes = ResidentGroupOverheadBytes + 16L + (aggregates.Count * 64L);
+            AggregateState[]? directStagedStates = useDirectBare && context.SkipDeletedRows && aggregates.Count > 0
+                ? new AggregateState[aggregates.Count]
+                : null;
             while (true)
             {
                 if ((InputRowCount & 4095) == 0 && context.CancellationToken.IsCancellationRequested)
@@ -880,6 +865,19 @@ public sealed class HashAggregateOp : IPhysicalOperator
                     int gDirect = scalarLongHash.FindGroup(isNullKey, scalarKey);
                     if (gDirect < 0)
                     {
+                        if (directStagedStates is not null)
+                        {
+                            Array.Clear(directStagedStates);
+                            if (!TryStepDirectAggregates(_activeReader, directAggSpecs!, directStagedStates, out bool deletedAggNew, out failure))
+                            {
+                                if (deletedAggNew)
+                                {
+                                    failure = null;
+                                    continue;
+                                }
+                                return false;
+                            }
+                        }
                         if (!budgetReserver.TryConsume(directGroupBytes))
                         {
                             if (context.TempStore is null)
@@ -907,8 +905,16 @@ public sealed class HashAggregateOp : IPhysicalOperator
                         }
                         gDirect = NewGroup();
                         slots[gDirect * slotWidth] = keyVar;
+                        if (directStagedStates is not null)
+                        {
+                            directStagedStates.CopyTo(CollectionsMarshal.AsSpan(states).Slice(gDirect * aggregates.Count, aggregates.Count));
+                        }
                         scalarLongHash.AddGroup(isNullKey, scalarKey, gDirect);
                         groupIds.Add(gDirect);
+                        if (directStagedStates is not null)
+                        {
+                            continue;
+                        }
                     }
                     if (!TryStepDirectAggregates(_activeReader, directAggSpecs!, CollectionsMarshal.AsSpan(states).Slice(gDirect * aggregates.Count, aggregates.Count), out bool deletedAgg, out failure))
                     {
@@ -1595,6 +1601,9 @@ public sealed class HashAggregateOp : IPhysicalOperator
         bool trackBudget = host.ExecutionOptions is { OnDemandSpillOnly: true, Budget: not null };
         var budgetReserver = new BatchedBudgetReserver(trackBudget ? host.GetSpillBudget() : null);
         long groupBytes = ResidentGroupOverheadBytes + 16L + (aggregates.Count * 64L);
+        AggregateState[]? stagedStates = skipDeletedRows && aggregates.Count > 0
+            ? new AggregateState[aggregates.Count]
+            : null;
         long scannedRows = 0;
 
         try
@@ -1621,6 +1630,19 @@ public sealed class HashAggregateOp : IPhysicalOperator
                 int g = scalarLongHash.FindGroup(isNullKey, scalarKey);
                 if (g < 0)
                 {
+                    if (stagedStates is not null)
+                    {
+                        Array.Clear(stagedStates);
+                        if (!TryStepDirectAggregates(reader, aggSpecs!, stagedStates, out bool deletedAggNew, out failure))
+                        {
+                            if (deletedAggNew)
+                            {
+                                failure = null;
+                                continue;
+                            }
+                            return true;
+                        }
+                    }
                     if (!budgetReserver.TryConsume(groupBytes))
                     {
                         if (host.ExecutionOptions?.TempStore is null)
@@ -1658,7 +1680,8 @@ public sealed class HashAggregateOp : IPhysicalOperator
                                 out failure,
                                 preloadedSlots: preloadedSlots,
                                 preloadedStates: states,
-                                preloadedGroupCount: sorted.Count);
+                                preloadedGroupCount: sorted.Count,
+                                skipDeletedRows: skipDeletedRows);
                             return true;
                         }
                         finally
@@ -1675,10 +1698,14 @@ public sealed class HashAggregateOp : IPhysicalOperator
                     }
                     for (int a = 0; a < aggregates.Count; a++)
                     {
-                        states.Add(default);
+                        states.Add(stagedStates is not null ? stagedStates[a] : default);
                     }
                     scalarLongHash.AddGroup(isNullKey, scalarKey, g);
                     sorted.Add(g);
+                    if (stagedStates is not null)
+                    {
+                        continue;
+                    }
                 }
 
                 if (!TryStepDirectAggregates(reader, aggSpecs!, CollectionsMarshal.AsSpan(states).Slice(g * aggregates.Count, aggregates.Count), out bool deletedAgg, out failure))
@@ -2155,7 +2182,8 @@ public sealed class HashAggregateOp : IPhysicalOperator
         List<NativeVariant>? preloadedSlots = null,
         List<AggregateState>? preloadedStates = null,
         int preloadedGroupCount = 0,
-        SqlFailure? preloadedUnprobedMixedBigInt = null)
+        SqlFailure? preloadedUnprobedMixedBigInt = null,
+        bool skipDeletedRows = false)
     {
         failure = null;
         BoundSelect plan = host.Plan;
@@ -2311,6 +2339,11 @@ public sealed class HashAggregateOp : IPhysicalOperator
                 if (!EvaluateGroupKeys(plan, host, keys, keyEvaluators, probe, allowGroupByAllLengths, allowDerivedBaseMemoGroupBy, isDerivedOrSubquery, mapFail, out failure))
                 {
                     Family2ExecutionHelpers.ClearProbe(probe, keys);
+                    if (skipDeletedRows && failure is { IsNotModelled: false, Number: 3167 })
+                    {
+                        failure = null;
+                        continue;
+                    }
                     return null;
                 }
 

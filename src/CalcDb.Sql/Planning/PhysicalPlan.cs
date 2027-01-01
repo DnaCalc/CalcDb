@@ -195,7 +195,9 @@ public sealed record PhysicalPlanNode(
     bool HasResidualJoinPredicates = false,
     int SubqueryIndex = -1,
     bool SubqueryIsTopLevelWhereConjunct = false,
-    bool SubqueryIsNegated = false)
+    bool SubqueryIsNegated = false,
+    bool HasSingleSlotLeafPredicate = false,
+    bool PredicateCoversAllNodePredicates = false)
 {
     public string FormatPlan()
     {
@@ -473,6 +475,8 @@ public sealed class PhysicalPlan
                 SeekBounds = seekBounds,
                 Children = children,
                 PredicateProgram = predHostBound ? null : node.PredicateProgram,
+                HasSingleSlotLeafPredicate = !predHostBound && node.HasSingleSlotLeafPredicate,
+                PredicateCoversAllNodePredicates = !predHostBound && node.PredicateCoversAllNodePredicates,
                 ProjectionPrograms = projHostBound ? default : node.ProjectionPrograms,
                 ComplexExpansions = complexChanged ? default : node.ComplexExpansions,
             }

@@ -43,6 +43,7 @@ public sealed class IndexedNestedLoopJoinOp : IPhysicalOperator
     private readonly SqlKeyComparer _recheckComparer;
     private readonly JoinTuplePredicate? _residualPredicate;
     private readonly ExpressionProgram? _innerPredicateProgram;
+    private readonly bool _deferInnerPredicateErrors;
 
     private IndexNavigator? _nav;
     private ExpressionEvaluator? _innerPredicateEvaluator;
@@ -84,7 +85,8 @@ public sealed class IndexedNestedLoopJoinOp : IPhysicalOperator
         List<NativeVariant[]>?[]? joinedDerived = null,
         int outerSingleSlot = -1,
         JoinTuplePredicate? residualPredicate = null,
-        ExpressionProgram? innerPredicateProgram = null)
+        ExpressionProgram? innerPredicateProgram = null,
+        bool deferInnerPredicateErrors = true)
     {
         ArgumentNullException.ThrowIfNull(metadata);
         ArgumentNullException.ThrowIfNull(outerInput);
@@ -117,6 +119,7 @@ public sealed class IndexedNestedLoopJoinOp : IPhysicalOperator
         _joinedDerived = joinedDerived;
         _residualPredicate = residualPredicate;
         _innerPredicateProgram = innerPredicateProgram;
+        _deferInnerPredicateErrors = deferInnerPredicateErrors;
         _outerTupleScratch = new RowId?[_totalSources];
         _probeTuple = new RowId?[_totalSources];
 
@@ -296,12 +299,29 @@ public sealed class IndexedNestedLoopJoinOp : IPhysicalOperator
                     {
                         RowReader innerRdr = _readers[_innerSlot]!;
                         innerRdr.Position(candidateRow);
-                        RowTest innerVerdict = FilterOp.TestPredicateRaw(innerRdr, _innerPredicateEvaluator, _innerEvalRow!, context, out _);
+                        RowTest innerVerdict = FilterOp.TestPredicateRaw(innerRdr, _innerPredicateEvaluator, _innerEvalRow!, context, out ExpressionFailure? innerExprFail);
                         if (innerVerdict == RowTest.NoMatch)
                         {
                             continue;
                         }
-                        // Defer RowTest.Failed to post-join WhereRow so non-surviving rows never spuriously fail.
+                        if (innerVerdict == RowTest.Failed && !_deferInnerPredicateErrors)
+                        {
+                            if (context.SkipDeletedRows && innerExprFail is { IsNotModelled: false, Number: 3167 })
+                            {
+                                continue;
+                            }
+                            SqlPhase errPhase = context.IsSubquery
+                                || context.BoundSelect.IsDomainAggregate
+                                || _innerPredicateEvaluator.LastFailureWasSubqueryOrDomain
+                                ? SqlPhase.Open
+                                : SqlPhase.Fetch;
+                            string src = context.BoundSelect.Source;
+                            failure = innerExprFail is not null
+                                ? SqlFailure.Of(innerExprFail, errPhase, src, 0, src.Length)
+                                : SqlFailure.Open(errPhase, "NotModelled.WhereFailure", "INLJ inner predicate evaluation failed");
+                            row = default;
+                            return PullStatus.Failure;
+                        }
                     }
 
                     if (_residualPredicate is not null)

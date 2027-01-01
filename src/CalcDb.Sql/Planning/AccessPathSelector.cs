@@ -933,13 +933,26 @@ public sealed class AccessPathSelector
                         : _stats.EstimatePredicatesSelectivity(residualForSelectivity, bound.Sources);
                     double outRows = child.EstimatedRows * sel;
                     var counts = new EstimatedOperationCounts(0, 0, child.EstimatedRows * Math.Max(1, filter.Predicates.Length), child.EstimatedRows, 0, 0, 0, 0.15);
-                    ExpressionProgram? filterProgram = filter.IsHaving
-                        ? bound.Having
-                        : bound.Sources.Count == 1
-                            ? bound.Where
-                            : filter.OutputSlots.Count == 1
-                                ? TryCompileSingleSlotPredicates(filter.Predicates, filter.OutputSlots.First(), bound)
-                                : bound.Where;
+                    bool filterIsSingleSlotLeaf = false;
+                    bool filterCoversAll = false;
+                    ExpressionProgram? filterProgram;
+                    if (filter.IsHaving)
+                    {
+                        filterProgram = bound.Having;
+                    }
+                    else if (bound.Sources.Count == 1)
+                    {
+                        filterProgram = bound.Where;
+                    }
+                    else if (filter.OutputSlots.Count == 1)
+                    {
+                        filterProgram = TryCompileSingleSlotPredicates(filter.Predicates, filter.OutputSlots.First(), bound, out filterCoversAll);
+                        filterIsSingleSlotLeaf = filterProgram is not null;
+                    }
+                    else
+                    {
+                        filterProgram = bound.Where;
+                    }
                     return new PhysicalPlanNode(
                         OperatorId: opId,
                         Kind: PhysicalOperatorKind.Filter,
@@ -953,6 +966,8 @@ public sealed class AccessPathSelector
                         Cost: AddCosts(child.Cost, _costModel.Estimate(counts, unitCosts)),
                         Children: [child],
                         PredicateProgram: filterProgram,
+                        HasSingleSlotLeafPredicate: filterIsSingleSlotLeaf,
+                        PredicateCoversAllNodePredicates: filterCoversAll,
                         SourceSlot: child.SourceSlot,
                         OutputSlots: child.OutputSlots);
                 }
@@ -1460,6 +1475,8 @@ public sealed class AccessPathSelector
             ? $"{w.Kind.ToString().ToLowerInvariant()}:{scan.TableName}#{w.Index.Number}"
             : $"table-scan:{scan.TableName}";
         ExpressionProgram? scanPredicate = null;
+        bool scanIsSingleSlotLeaf = false;
+        bool scanCoversAll = false;
         if (bound.Sources.Count == 1)
         {
             if (!scan.PushedPredicates.IsDefaultOrEmpty && bound.Where is not null)
@@ -1476,7 +1493,8 @@ public sealed class AccessPathSelector
                     : scan.PushedPredicates.AddRange(extraFilterPredicates);
             if (!leafPreds.IsDefaultOrEmpty)
             {
-                scanPredicate = TryCompileSingleSlotPredicates(leafPreds, scan.SourceSlot, bound);
+                scanPredicate = TryCompileSingleSlotPredicates(leafPreds, scan.SourceSlot, bound, out scanCoversAll);
+                scanIsSingleSlotLeaf = scanPredicate is not null;
             }
         }
         ImmutableArray<ComplexValueExpansion> complexExpansions = bound.Sources.Count == 1 && bound.ComplexExpansionList.Count > 0
@@ -1498,6 +1516,8 @@ public sealed class AccessPathSelector
             ReverseIndexTraversal: w.ReverseTraversal,
             SeekBounds: w.SeekBounds,
             PredicateProgram: scanPredicate,
+            HasSingleSlotLeafPredicate: scanIsSingleSlotLeaf,
+            PredicateCoversAllNodePredicates: scanCoversAll,
             ComplexExpansions: complexExpansions,
             SourceSlot: scan.SourceSlot,
             OutputSlots: [scan.SourceSlot]);
@@ -2455,8 +2475,10 @@ public sealed class AccessPathSelector
     internal static ExpressionProgram? TryCompileSingleSlotPredicates(
         ImmutableArray<LogicalPredicate> predicates,
         int sourceSlot,
-        BoundSelect bound)
+        BoundSelect bound,
+        out bool coversAllPredicates)
     {
+        coversAllPredicates = false;
         if (predicates.IsDefaultOrEmpty
             || (uint)sourceSlot >= (uint)bound.Sources.Count
             || bound.Sources[sourceSlot].Subquery is not null
@@ -2467,6 +2489,7 @@ public sealed class AccessPathSelector
         }
 
         SyntaxNode? combined = null;
+        int compiledCount = 0;
         for (int i = 0; i < predicates.Length; i++)
         {
             LogicalPredicate pred = predicates[i];
@@ -2478,6 +2501,7 @@ public sealed class AccessPathSelector
             {
                 continue;
             }
+            compiledCount++;
             combined = combined is null
                 ? pred.Syntax
                 : new SyntaxNode
@@ -2516,6 +2540,7 @@ public sealed class AccessPathSelector
             }
         }
 
+        coversAllPredicates = compiledCount == predicates.Length;
         return program;
     }
 

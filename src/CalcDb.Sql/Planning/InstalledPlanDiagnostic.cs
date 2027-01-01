@@ -813,7 +813,7 @@ public sealed class PlanExecutionTracker
             if ((uint)operatorId < (uint)_denseCounters.Length && _template.DensePresent![operatorId])
             {
                 _denseExecutedMask |= 1UL << operatorId;
-                _denseCounters[operatorId]?.MarkExecuted();
+                Volatile.Read(ref _denseCounters[operatorId])?.MarkExecuted();
             }
         }
         else if (_sparseExecuted!.ContainsKey(operatorId))

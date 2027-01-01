@@ -570,11 +570,11 @@ public static class PhysicalPlanBuilder
         return true;
     }
 
-    private static bool IsCompiledSingleSlotLeafPredicate(ExpressionProgram? program, BoundSelect bound) =>
-        program is { UsesSubqueries: false, UsesDomainFunctions: false, HasVolatileOrHostCall: false }
-        && !ReferenceEquals(program, bound.Where)
-        && program.BoundHostFunctions.Count == 0
-        && program.HostContext is null;
+    private static bool IsCompiledSingleSlotLeafPredicate(PhysicalPlanNode node) =>
+        node.HasSingleSlotLeafPredicate
+        && node.PredicateProgram is { UsesSubqueries: false, UsesDomainFunctions: false, HasVolatileOrHostCall: false } prog
+        && prog.BoundHostFunctions.Count == 0
+        && prog.HostContext is null;
 
     private static IPhysicalOperator? BuildJoinTreeNode(
         PhysicalPlanNode node,
@@ -603,13 +603,17 @@ public static class PhysicalPlanBuilder
                         return null;
                     }
                     singleOutputSlot = slot;
-                    ExpressionProgram? leafPred = IsCompiledSingleSlotLeafPredicate(node.PredicateProgram, bound)
+                    ExpressionProgram? leafPred = IsCompiledSingleSlotLeafPredicate(node)
                         ? node.PredicateProgram
                         : null;
+                    if (host is null && node.PredicateProgram is not null && (leafPred is null || !node.PredicateCoversAllNodePredicates))
+                    {
+                        return null;
+                    }
                     PhysicalPlanNode scanMeta = leafPred is null && node.PredicateProgram is not null
                         ? node with { PredicateProgram = null }
                         : node;
-                    return new TableScanOp(scanMeta, bound.Sources[slot].Table, predicateProgram: leafPred, sharedReader: readers[slot], deferPredicateErrors: true);
+                    return new TableScanOp(scanMeta, bound.Sources[slot].Table, predicateProgram: leafPred, sharedReader: readers[slot], deferPredicateErrors: host is not null);
                 }
 
             case PhysicalOperatorKind.IndexSeek:
@@ -627,9 +631,13 @@ public static class PhysicalPlanBuilder
                     TableDefinition tbl = bound.Sources[slot].Table;
                     PhysicalIndex pi = tbl.PhysicalIndexes[idxNum];
                     singleOutputSlot = slot;
-                    ExpressionProgram? leafPred = IsCompiledSingleSlotLeafPredicate(node.PredicateProgram, bound)
+                    ExpressionProgram? leafPred = IsCompiledSingleSlotLeafPredicate(node)
                         ? node.PredicateProgram
                         : null;
+                    if (host is null && node.PredicateProgram is not null && (leafPred is null || !node.PredicateCoversAllNodePredicates))
+                    {
+                        return null;
+                    }
                     PhysicalPlanNode seekMeta = leafPred is null && node.PredicateProgram is not null
                         ? node with { PredicateProgram = null }
                         : node;
@@ -642,7 +650,7 @@ public static class PhysicalPlanBuilder
                         residualPredicateProgram: leafPred,
                         sortByRowId: node.DeliveredOrder.Kind == PhysicalOrderKind.StorageOrder,
                         sharedReader: readers[slot],
-                        deferPredicateErrors: true);
+                        deferPredicateErrors: host is not null);
                 }
 
             case PhysicalOperatorKind.MultiIndexSeek:
@@ -661,9 +669,13 @@ public static class PhysicalPlanBuilder
                     TableDefinition tbl = bound.Sources[slot].Table;
                     PhysicalIndex pi = tbl.PhysicalIndexes[idxNum];
                     singleOutputSlot = slot;
-                    ExpressionProgram? leafPred = IsCompiledSingleSlotLeafPredicate(node.PredicateProgram, bound)
+                    ExpressionProgram? leafPred = IsCompiledSingleSlotLeafPredicate(node)
                         ? node.PredicateProgram
                         : null;
+                    if (host is null && node.PredicateProgram is not null && (leafPred is null || !node.PredicateCoversAllNodePredicates))
+                    {
+                        return null;
+                    }
                     PhysicalPlanNode multiMeta = leafPred is null && node.PredicateProgram is not null
                         ? node with { PredicateProgram = null }
                         : node;
@@ -674,7 +686,7 @@ public static class PhysicalPlanBuilder
                         node.SeekBounds,
                         residualPredicateProgram: leafPred,
                         sharedReader: readers[slot],
-                        deferPredicateErrors: true);
+                        deferPredicateErrors: host is not null);
                 }
 
             case PhysicalOperatorKind.DerivedScope:
@@ -702,10 +714,11 @@ public static class PhysicalPlanBuilder
 
             case PhysicalOperatorKind.Filter:
                 {
-                    bool hasCompiledLeafPred = IsCompiledSingleSlotLeafPredicate(node.PredicateProgram, bound);
-                    // Gate 4 M-4: standalone execution (host == null) has no SelectCursor post-join WHERE verification
-                    // and cannot materialize host-backed SlotFilterOp, so refuse unless the node carries a self-contained single-slot predicate.
-                    if (host is null && !hasCompiledLeafPred)
+                    bool hasCompiledLeafPred = IsCompiledSingleSlotLeafPredicate(node);
+                    // Gate 4 B-2 / B-3: standalone execution (host == null) has no SelectCursor post-join WHERE
+                    // verification and cannot materialize host-backed SlotFilterOp, so refuse unless the node carries
+                    // a complete, self-contained single-slot leaf predicate.
+                    if (host is null && (!hasCompiledLeafPred || !node.PredicateCoversAllNodePredicates))
                     {
                         return null;
                     }
@@ -722,7 +735,7 @@ public static class PhysicalPlanBuilder
                     {
                         if (hasCompiledLeafPred && readers[singleOutputSlot] is { } slotReader)
                         {
-                            return new SlotFilterOp(node, child, singleOutputSlot, slotReader, node.PredicateProgram!);
+                            return new SlotFilterOp(node, child, singleOutputSlot, slotReader, node.PredicateProgram!, deferPredicateErrors: host is not null);
                         }
                         if (host is not null
                             && singleOutputSlot == singleWhereSlot
@@ -731,6 +744,11 @@ public static class PhysicalPlanBuilder
                             pushedSingleWhereSlot = true;
                             return new SlotFilterOp(node, child, singleOutputSlot, host);
                         }
+                    }
+                    if (host is null)
+                    {
+                        child.Dispose();
+                        return null;
                     }
                     return child;
                 }
@@ -747,10 +765,15 @@ public static class PhysicalPlanBuilder
                     }
                     PhysicalPlanNode leftNode = node.Children[0];
                     PhysicalPlanNode rightNode = node.Children[1];
-                    // Gate 4 M-4: standalone execution (host == null) cannot rely on SelectCursor post-join WHERE
-                    // re-verification if the inner leaf carried a pushed Filter or SeekBounds predicate.
+                    // Gate 4 B-3 / M-4: standalone execution (host == null) cannot rely on SelectCursor post-join WHERE
+                    // re-verification if the inner leaf carried a pushed Filter, SeekBounds, or partial/uncompiled predicate.
                     if (host is null
-                        && (rightNode.Kind == PhysicalOperatorKind.Filter || !rightNode.SeekBounds.IsDefaultOrEmpty))
+                        && (rightNode.Kind == PhysicalOperatorKind.Filter
+                            || !rightNode.SeekBounds.IsDefaultOrEmpty
+                            || (rightNode.PredicateProgram is not null
+                                && (jKind != LogicalJoinKind.Inner
+                                    || !IsCompiledSingleSlotLeafPredicate(rightNode)
+                                    || !rightNode.PredicateCoversAllNodePredicates))))
                     {
                         return null;
                     }
@@ -793,13 +816,13 @@ public static class PhysicalPlanBuilder
                     ExpressionProgram? innerLeafPred = null;
                     if (jKind == LogicalJoinKind.Inner)
                     {
-                        if (IsCompiledSingleSlotLeafPredicate(rightNode.PredicateProgram, bound))
+                        if (IsCompiledSingleSlotLeafPredicate(rightNode))
                         {
                             innerLeafPred = rightNode.PredicateProgram;
                         }
                         else if (rightNode.Kind == PhysicalOperatorKind.Filter
                             && !rightNode.Children.IsDefaultOrEmpty
-                            && IsCompiledSingleSlotLeafPredicate(rightNode.Children[0].PredicateProgram, bound))
+                            && IsCompiledSingleSlotLeafPredicate(rightNode.Children[0]))
                         {
                             innerLeafPred = rightNode.Children[0].PredicateProgram;
                         }
@@ -822,7 +845,8 @@ public static class PhysicalPlanBuilder
                         readers,
                         joinedDerived,
                         outerSingleSlot: outerSingleSlot,
-                        innerPredicateProgram: innerLeafPred);
+                        innerPredicateProgram: innerLeafPred,
+                        deferInnerPredicateErrors: host is not null);
                     liveJoinOps.Add(inljOp);
                     return inljOp;
                 }
