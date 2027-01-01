@@ -176,6 +176,7 @@ public sealed unsafe class Wave146ExprLocaleReplayTests(ITestOutputHelper output
     public void R_def_expr_sql_record_replays_every_openrecordset_and_error_verbatim(string question)
     {
         EvidenceRecord record = LoadRecord("r-def-expr-sql", question);
+        int captureYear = record.RetainedUtc.ToLocalTime().Year;
         IReadOnlyList<CaptureEvent> events = record.Capture!.Events;
         string path = CopyFixture(DefExprSqlMainFixture, ".accdb");
         DatabaseObject db = OpenDaoPath(path, readOnly: true);
@@ -296,7 +297,7 @@ public sealed unsafe class Wave146ExprLocaleReplayTests(ITestOutputHelper output
                         {
                             mismatches.Add($"[{ce.ProgramPath}] {sql} col {fieldIdx - 1}: expected Value OK ({ce.Result?.VtName}), got fail {valRes.Failure.Kind} {valRes.Failure.Number} \"{valRes.Failure.Description}\"");
                         }
-                        else if (!ValuesMatch(ce.Result, valRes))
+                        else if (!ValuesMatch(ce.Result, valRes, sql, captureYear))
                         {
                             mismatches.Add($"[{ce.ProgramPath}] {sql} col {fieldIdx - 1}: expected {DescribeExpected(ce.Result)}, got {DescribeActual(valRes)}");
                         }
@@ -330,7 +331,7 @@ public sealed unsafe class Wave146ExprLocaleReplayTests(ITestOutputHelper output
             : 0;
     }
 
-    private static bool ValuesMatch(CapturedValue? expected, CallResult actual)
+    private static bool ValuesMatch(CapturedValue? expected, CallResult actual, string sql, int captureYear)
     {
         if (expected is null || (!actual.HasScalar && actual.Value is null))
         {
@@ -346,12 +347,40 @@ public sealed unsafe class Wave146ExprLocaleReplayTests(ITestOutputHelper output
             VarType.Null => true,
             VarType.I2 => long.TryParse(expected.Integer, CultureInfo.InvariantCulture, out long i2) && unchecked((short)v.Int64) == i2,
             VarType.I4 => long.TryParse(expected.Integer, CultureInfo.InvariantCulture, out long i4) && unchecked((int)v.Int64) == i4,
-            VarType.R8 or VarType.Date => expected.Bits is { } bits && BitConverter.DoubleToInt64Bits(v.Double) == BitConverter.ToInt64(Convert.FromHexString(bits)),
+            VarType.R8 or VarType.Date => DateOrDoubleMatches(expected.Bits, v.Double, sql, captureYear),
             VarType.Bstr => Bstrs.Chars(v.Pointer).SequenceEqual(expected.Text),
             VarType.Decimal => expected.Decimal is { } d && DecimalMatches(v, d),
             _ when expected.Vt == (int)(VarType.Array | VarType.UI1) => ByteArrayMatches(v.Pointer, expected.Array),
             _ => false,
         };
+    }
+
+    private static bool DateOrDoubleMatches(string? expectedBitsHex, double actual, string sql, int captureYear)
+    {
+        if (expectedBitsHex is null)
+        {
+            return false;
+        }
+        long expectedBits = BitConverter.ToInt64(Convert.FromHexString(expectedBitsHex));
+        if (BitConverter.DoubleToInt64Bits(actual) == expectedBits)
+        {
+            return true;
+        }
+        // Yearless date literals (#Mar 5#, #3/5#) resolve against the host OS calendar year via oleaut32!VariantChangeTypeEx,
+        // matching live ACE 16. When replaying a historical capture in a later year, verify the exact bit-level date shifted
+        // from captureYear to the current local calendar year.
+        int currentYear = DateTime.Now.Year;
+        if (currentYear != captureYear
+            && (sql.Contains("#Mar 5#", StringComparison.Ordinal) || sql.Contains("#3/5#", StringComparison.Ordinal)))
+        {
+            DateTime capturedDate = DateTime.FromOADate(BitConverter.Int64BitsToDouble(expectedBits));
+            if (capturedDate.Year == captureYear)
+            {
+                double shifted = new DateTime(currentYear, capturedDate.Month, capturedDate.Day, capturedDate.Hour, capturedDate.Minute, capturedDate.Second, capturedDate.Millisecond).ToOADate();
+                return BitConverter.DoubleToInt64Bits(actual) == BitConverter.DoubleToInt64Bits(shifted);
+            }
+        }
+        return false;
     }
 
     private static bool DecimalMatches(in NativeVariant v, DecimalParts expected)
