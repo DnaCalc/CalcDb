@@ -856,9 +856,7 @@ public sealed partial class BoundSelect
         private StaticTypeResult StaticConditional(SyntaxNode root, GroupScope? group, ConditionalKind kind)
         {
             int step = kind == ConditionalKind.Switch ? 2 : 1;
-            OperandKind? firstKind = null;
-            OperandKind? secondKind = null;
-            List<OperandKind>? extraKinds = null;
+            var armKinds = new List<OperandKind>(4);
             bool hasNullValueArm = false;
             bool innerMatches = true;
             for (int i = 1; i < root.Items.Count; i += step)
@@ -876,24 +874,12 @@ public sealed partial class BoundSelect
                     return StaticTypeResult.Unknown;
                 }
                 innerMatches &= armType.InnerMatchesDao;
-                if (firstKind is null || firstKind == k)
+                if (!armKinds.Contains(k))
                 {
-                    firstKind = k;
-                }
-                else if (secondKind is null || secondKind == k)
-                {
-                    secondKind = k;
-                }
-                else
-                {
-                    extraKinds ??= [];
-                    if (!extraKinds.Contains(k))
-                    {
-                        extraKinds.Add(k);
-                    }
+                    armKinds.Add(k);
                 }
             }
-            if (firstKind is null)
+            if (armKinds.Count == 0)
             {
                 // r-expr-1b/cond-switch-choose-forms (#109/#115 Switch(True, Null), #292/#298 Choose(1, Null)),
                 // r-expr-1b/null-propagation-functions (#595/#601, #609/#615): all-Null Switch/Choose is 0; all-Null IIf is unrecorded.
@@ -903,24 +889,27 @@ public sealed partial class BoundSelect
             }
             if (kind == ConditionalKind.Switch && hasNullValueArm)
             {
-                // evidence/r-q100-ready-gate/sql-mixed-order-subquery-and-distinct-memo-accdb (d1cd977115.a1 calls 80-106):
-                // Switch with a Null value arm alongside mixed Text + Long/Date arms (mo3) projects Field.Type = 10
+                // evidence/r-q100-ready-gate/sql-mixed-order-subquery-and-distinct-memo-accdb (d1cd977115.a1 calls 80-106)
+                // and evidence/r-q126-order-agg-union/mixed-order-group-distinct-{accdb,mdb} (m01, m10, m25):
+                // Switch with a Null value arm alongside mixed Text + compatible scalar arms projects Field.Type = 10
                 // (dbText, coerced to VT_BSTR); Switch with a Null value arm alongside non-Text arms in
                 // {Long, Date, DecimalLiteral, BooleanLiteral} (mo4, mo4b) projects Field.Type = 9 (dbBinary, raw VARIANT payload bytes).
-                bool hasText = firstKind == OperandKind.Text
-                    || secondKind == OperandKind.Text
-                    || (extraKinds is not null && extraKinds.Contains(OperandKind.Text));
+                bool hasText = armKinds.Contains(OperandKind.Text) || armKinds.Contains(OperandKind.Memo);
                 if (hasText)
                 {
-                    if (secondKind is null && extraKinds is null)
+                    if (armKinds.Count == 1 && armKinds[0] == OperandKind.Text)
                     {
                         return new(OperandKind.Text, 10, true);
                     }
                     static bool IsSwitchNullTextCompatible(OperandKind ok) =>
-                        ok is OperandKind.Text or OperandKind.Long or OperandKind.Date;
-                    if (IsSwitchNullTextCompatible(firstKind.Value)
-                        && (secondKind is null || IsSwitchNullTextCompatible(secondKind.Value))
-                        && (extraKinds is null || extraKinds.All(IsSwitchNullTextCompatible)))
+                        ok is OperandKind.Text or OperandKind.Memo
+                            or OperandKind.YesNo or OperandKind.BooleanLiteral
+                            or OperandKind.Byte or OperandKind.CByte or OperandKind.Integer or OperandKind.Long or OperandKind.BigInt
+                            or OperandKind.Single or OperandKind.Double or OperandKind.Currency
+                            or OperandKind.StoredDecimal or OperandKind.DecimalLiteral
+                            or OperandKind.Date or OperandKind.DateTime2
+                            or OperandKind.Binary or OperandKind.LongBinary or OperandKind.Guid;
+                    if (armKinds.TrueForAll(IsSwitchNullTextCompatible))
                     {
                         return new(OperandKind.Text, 10, false);
                     }
@@ -928,26 +917,32 @@ public sealed partial class BoundSelect
                 }
                 static bool IsSwitchNullBinaryCompatible(OperandKind ok) =>
                     ok is OperandKind.Long or OperandKind.Date or OperandKind.DecimalLiteral or OperandKind.BooleanLiteral;
-                if (IsSwitchNullBinaryCompatible(firstKind.Value)
-                    && (secondKind is null || IsSwitchNullBinaryCompatible(secondKind.Value))
-                    && (extraKinds is null || extraKinds.All(IsSwitchNullBinaryCompatible)))
+                if (armKinds.TrueForAll(IsSwitchNullBinaryCompatible))
                 {
                     return new(OperandKind.Unknown, 9, false);
                 }
                 return StaticTypeResult.Unknown;
             }
-            if (extraKinds is not null)
+            if (armKinds.Count >= 2)
             {
-                // No retained record decides >2 distinct non-Null arm kinds outside Null-bearing Switch above.
-                return StaticTypeResult.Unknown;
+                // evidence/r-q126-order-agg-union/mixed-order-group-distinct-{accdb,mdb} (m01..m48):
+                // fold all distinct non-Null arm kinds pairwise under ACE's conditional unification lattice.
+                OperandKind accKind = armKinds[0];
+                int accFieldType = 0;
+                bool accPreserves = innerMatches;
+                for (int i = 1; i < armKinds.Count; i++)
+                {
+                    if (!TryCombineConditionalKinds(accKind, armKinds[i], kind, out OperandKind nextKind, out int nextFt, out bool preservesInner))
+                    {
+                        return StaticTypeResult.Unknown;
+                    }
+                    accKind = nextKind;
+                    accFieldType = nextFt;
+                    accPreserves &= preservesInner;
+                }
+                return new(accKind, accFieldType, accPreserves);
             }
-            if (secondKind is { } second)
-            {
-                return TryCombineConditionalKinds(firstKind.Value, second, kind, out OperandKind combined, out int ft, out bool preservesInner)
-                    ? new(combined, ft, innerMatches && preservesInner)
-                    : StaticTypeResult.Unknown;
-            }
-            return firstKind.Value switch
+            return armKinds[0] switch
             {
                 // r-expr-1b/meta-conversion-field-types (#379/#384), cond-iif-forms (#128/#134, #152/#158),
                 // cond-switch-choose-forms (#8/#14, #85/#91), r-fix-expr-sql/stored-null-iif (#780/#799): Long arms are 4.
@@ -976,95 +971,155 @@ public sealed partial class BoundSelect
             };
         }
 
-        /// <summary>Order-independent value-arm combination for IIf/Switch/Choose, restricted to recorded pairs.</summary>
+        /// <summary>Order-independent value-arm combination for IIf/Switch/Choose across all recorded pairs.</summary>
         private static bool TryCombineConditionalKinds(OperandKind a, OperandKind b, ConditionalKind kind, out OperandKind combined, out int fieldType, out bool preservesInner)
         {
             (OperandKind first, OperandKind second) = a <= b ? (a, b) : (b, a);
             switch ((first, second))
             {
-                // evidence/r-q104-ready-gate/dao-recordcount-fetchfailure-and-fieldtype-edges-accdb-mdb (db321fee93.a1 calls 256-297):
-                // IIf(IsNull(Dec18), 0, Dec18) -> Double (7, 8); IIf(IsNull(B), 0, B) -> BigInt (16, 8);
-                // IIf(IsNull(D2), '2000-01-01 00:00:00.0000000', D2) -> Text (10, 0).
-                case (OperandKind.Long, OperandKind.StoredDecimal) when kind == ConditionalKind.IIf:
-                    combined = OperandKind.Double;
-                    fieldType = 7;
-                    preservesInner = false;
+                // evidence/r-q126-order-agg-union/mixed-order-group-distinct-{accdb,mdb} (m28, m29, m31, m33, m45, m48, m07..m10, m16)
+                // and r-expr-1/e-conditional-selection, r-expr-1b/cond-*:
+                // Text (or Memo) with any scalar, Binary, GUID, Decimal, BigInt, or DateTime2 arm unifies to Text (10);
+                // Binary + GUID (m29) also unifies to Text (10).
+                case (OperandKind.Text, OperandKind.Memo):
+                    combined = OperandKind.Text;
+                    fieldType = 10;
+                    preservesInner = true;
                     return true;
-                case (OperandKind.Long, OperandKind.BigInt) when kind == ConditionalKind.IIf:
-                    combined = OperandKind.BigInt;
-                    fieldType = 16;
-                    preservesInner = false;
-                    return true;
-                case (OperandKind.Text, OperandKind.DateTime2) when kind == ConditionalKind.IIf:
+                case (OperandKind.BooleanLiteral, OperandKind.Text):
+                case (OperandKind.YesNo, OperandKind.Text):
+                case (OperandKind.Byte, OperandKind.Text):
+                case (OperandKind.CByte, OperandKind.Text):
+                case (OperandKind.Integer, OperandKind.Text):
+                case (OperandKind.Long, OperandKind.Text):
+                case (OperandKind.BigInt, OperandKind.Text):
+                case (OperandKind.Currency, OperandKind.Text):
+                case (OperandKind.Single, OperandKind.Text):
+                case (OperandKind.Double, OperandKind.Text):
+                case (OperandKind.Date, OperandKind.Text):
+                case (OperandKind.Text, OperandKind.DecimalLiteral):
+                case (OperandKind.Text, OperandKind.StoredDecimal):
+                case (OperandKind.Text, OperandKind.Guid):
+                case (OperandKind.Text, OperandKind.Binary):
+                case (OperandKind.Text, OperandKind.LongBinary):
+                case (OperandKind.Text, OperandKind.DateTime2):
+                case (OperandKind.Guid, OperandKind.Binary):
+                case (OperandKind.Guid, OperandKind.LongBinary):
                     combined = OperandKind.Text;
                     fieldType = 10;
                     preservesInner = false;
                     return true;
-                // r-expr-1b/cond-iif-forms (#56/#62): IIf(True, CByte(1), CInt(1)) is 3 (Integer); both arms emit VT_I2.
-                case (OperandKind.CByte, OperandKind.Integer):
-                    combined = OperandKind.Integer;
-                    fieldType = 3;
-                    preservesInner = true;
-                    return true;
-                // r-expr-1b/cond-iif-forms (#80/#86 IIf(True, CInt(1), CLng(1))),
-                // r-expr-1b/cond-switch-choose-forms (#205/#211 Switch(True, CByte(1), False, 2)),
-                // r-fix-expr-sql/stored-null-iif (#1932/#1951 IIf(IsNull(Y), 0, Y)): narrow integer/YesNo with Long is 4 (Long).
-                case (OperandKind.YesNo, OperandKind.Long):
-                case (OperandKind.CByte, OperandKind.Long):
-                case (OperandKind.Integer, OperandKind.Long):
-                    combined = OperandKind.Long;
-                    fieldType = 4;
+                // evidence/r-q104-ready-gate/dao-recordcount-fetchfailure-and-fieldtype-edges-accdb-mdb (db321fee93.a1)
+                // and evidence/r-q126-order-agg-union/mixed-order-group-distinct-accdb (m41..m44, m46):
+                // BigInt with any numeric, Boolean, Decimal, or Date arm unifies to BigInt (16).
+                case (OperandKind.BooleanLiteral, OperandKind.BigInt):
+                case (OperandKind.YesNo, OperandKind.BigInt):
+                case (OperandKind.Byte, OperandKind.BigInt):
+                case (OperandKind.CByte, OperandKind.BigInt):
+                case (OperandKind.Integer, OperandKind.BigInt):
+                case (OperandKind.Long, OperandKind.BigInt):
+                case (OperandKind.BigInt, OperandKind.Currency):
+                case (OperandKind.BigInt, OperandKind.Single):
+                case (OperandKind.BigInt, OperandKind.Double):
+                case (OperandKind.BigInt, OperandKind.Date):
+                case (OperandKind.BigInt, OperandKind.DecimalLiteral):
+                case (OperandKind.BigInt, OperandKind.StoredDecimal):
+                    combined = OperandKind.BigInt;
+                    fieldType = 16;
                     preservesInner = false;
                     return true;
-                // r-expr-1b/cond-iif-forms (#104/#110): IIf(True, 1, CCur(1)) is 5 (Currency).
+                // evidence/r-q104-ready-gate (IIf(IsNull(Dec18), 0, Dec18) -> Double) and
+                // evidence/r-q126-order-agg-union/mixed-order-group-distinct-{accdb,mdb} (m11..m15, m17, m18, m26):
+                // StoredDecimal with any non-BigInt numeric, Boolean, or Date arm unifies to Double (7).
+                case (OperandKind.BooleanLiteral, OperandKind.StoredDecimal):
+                case (OperandKind.YesNo, OperandKind.StoredDecimal):
+                case (OperandKind.Byte, OperandKind.StoredDecimal):
+                case (OperandKind.CByte, OperandKind.StoredDecimal):
+                case (OperandKind.Integer, OperandKind.StoredDecimal):
+                case (OperandKind.Long, OperandKind.StoredDecimal):
+                case (OperandKind.Currency, OperandKind.StoredDecimal):
+                case (OperandKind.Single, OperandKind.StoredDecimal):
+                case (OperandKind.Double, OperandKind.StoredDecimal):
+                case (OperandKind.Date, OperandKind.StoredDecimal):
+                case (OperandKind.DecimalLiteral, OperandKind.StoredDecimal):
+                    combined = OperandKind.Double;
+                    fieldType = 7;
+                    preservesInner = false;
+                    return true;
+                // r-fix-expr-sql/stored-null-iif (#1836/#1855) and
+                // evidence/r-q126-order-agg-union/mixed-order-group-distinct-{accdb,mdb} (m19..m22):
+                // Date with any non-Decimal/non-BigInt numeric or Boolean arm unifies to Date (8).
+                case (OperandKind.BooleanLiteral, OperandKind.Date):
+                case (OperandKind.YesNo, OperandKind.Date):
+                case (OperandKind.Byte, OperandKind.Date):
+                case (OperandKind.CByte, OperandKind.Date):
+                case (OperandKind.Integer, OperandKind.Date):
+                case (OperandKind.Long, OperandKind.Date):
+                case (OperandKind.Currency, OperandKind.Date):
+                case (OperandKind.Single, OperandKind.Date):
+                case (OperandKind.Double, OperandKind.Date):
+                    combined = OperandKind.Date;
+                    fieldType = 8;
+                    preservesInner = false;
+                    return true;
+                // r-expr-1b/cond-iif-forms (#104/#110) and r-q108 (a02, a03):
+                // Currency with Boolean/Byte/Int/Long/Single/Double unifies to Currency (5) in IIf (and Double when later combined with Decimal in Switch m26).
+                case (OperandKind.BooleanLiteral, OperandKind.Currency):
+                case (OperandKind.YesNo, OperandKind.Currency):
+                case (OperandKind.Byte, OperandKind.Currency):
+                case (OperandKind.CByte, OperandKind.Currency):
+                case (OperandKind.Integer, OperandKind.Currency):
                 case (OperandKind.Long, OperandKind.Currency):
-                    combined = OperandKind.Currency;
-                    fieldType = 5;
-                    preservesInner = false;
-                    return true;
-                // evidence/r-q108-ready-gate/sql-aggregates-mixed-order-and-subquery-types-accdb-mdb (3ea204a5af.a1
-                // calls 1319..1331 ACCDB & 2408..2420 MDB): IIf(ID<=2, C, D) is 5 (Currency, VT_CY).
-                case (OperandKind.Currency, OperandKind.Double) when kind == ConditionalKind.IIf:
+                case (OperandKind.Currency, OperandKind.Single):
+                case (OperandKind.Currency, OperandKind.Double):
                     combined = OperandKind.Currency;
                     fieldType = 5;
                     preservesInner = false;
                     return true;
                 // r-expr-1b/cond-iif-forms (#8/#14, #508/#514), meta-conversion-field-types (#392/#397),
                 // cond-switch-choose-forms (#489/#495), r-fix-expr-sql/stored-null-iif (#1740/#1759),
-                // r-q-expr-sql/e-row-arms (#8/#27, #74/#93, #338/#357, #404/#423, #470/#489, #602/#621):
-                // Integer/Long with Double/DecimalLiteral is 7 (Double).
+                // r-q-expr-sql/e-row-arms, r-q126 (m26, a01):
+                // Numeric/Boolean with Single/Double/DecimalLiteral unifies to Double (7).
+                case (OperandKind.BooleanLiteral, OperandKind.Single):
+                case (OperandKind.YesNo, OperandKind.Single):
+                case (OperandKind.Byte, OperandKind.Single):
+                case (OperandKind.CByte, OperandKind.Single):
+                case (OperandKind.Integer, OperandKind.Single):
+                case (OperandKind.Long, OperandKind.Single):
+                case (OperandKind.BooleanLiteral, OperandKind.Double):
+                case (OperandKind.YesNo, OperandKind.Double):
+                case (OperandKind.Byte, OperandKind.Double):
+                case (OperandKind.CByte, OperandKind.Double):
                 case (OperandKind.Integer, OperandKind.Double):
                 case (OperandKind.Long, OperandKind.Double):
+                case (OperandKind.Single, OperandKind.Double):
+                case (OperandKind.Integer, OperandKind.DecimalLiteral):
                 case (OperandKind.Long, OperandKind.DecimalLiteral):
+                case (OperandKind.Double, OperandKind.DecimalLiteral):
                     combined = OperandKind.Double;
                     fieldType = 7;
                     preservesInner = false;
                     return true;
-                // r-fix-expr-sql/stored-null-iif (#1836/#1855): IIf(IsNull(DT), 0, DT) is 8 (Date).
-                case (OperandKind.Long, OperandKind.Date):
-                    combined = OperandKind.Date;
-                    fieldType = 8;
+                // r-expr-1b/cond-iif-forms (#80/#86), cond-switch-choose-forms (#205/#211),
+                // r-fix-expr-sql/stored-null-iif (#1932/#1951), r-q126 (m23, m24, a10):
+                // narrow integer/Byte/YesNo/BooleanLiteral with Long unifies to Long (4).
+                case (OperandKind.BooleanLiteral, OperandKind.Long):
+                case (OperandKind.YesNo, OperandKind.Long):
+                case (OperandKind.Byte, OperandKind.Long):
+                case (OperandKind.CByte, OperandKind.Long):
+                case (OperandKind.Integer, OperandKind.Long):
+                    combined = OperandKind.Long;
+                    fieldType = 4;
                     preservesInner = false;
                     return true;
-                // r-expr-1b/meta-memo-functions (#229/#234, #242/#247),
-                // r-def-expr-sql/str-memo-versus-text-expressions (#424/#429): Text with Memo is 10 (Text, VT_BSTR).
-                case (OperandKind.Text, OperandKind.Memo):
-                    combined = OperandKind.Text;
-                    fieldType = 10;
-                    preservesInner = true;
-                    return true;
-                // r-expr-1/e-conditional-selection (#10/#16, #24/#30, #80/#86, #254/#265),
-                // r-expr-1b/cond-iif-forms (#215/#221 Date+Text, #407/#413, #455/#461),
-                // r-expr-1b/cond-switch-choose-forms (#133/#139, #441/#447, #513/#519 Decimal+Text),
-                // r-fix-expr-sql/stored-null-iif (#2028/#2047 Double+Text),
-                // r-q-expr-sql/e-row-arms (#206/#225, #272/#291 Double+Text): Text with Long/Double/Date/DecimalLiteral is 10 (Text).
-                case (OperandKind.Long, OperandKind.Text):
-                case (OperandKind.Double, OperandKind.Text):
-                case (OperandKind.Date, OperandKind.Text):
-                case (OperandKind.Text, OperandKind.DecimalLiteral):
-                    combined = OperandKind.Text;
-                    fieldType = 10;
-                    preservesInner = false;
+                // r-expr-1b/cond-iif-forms (#56/#62), r-q126 (m26 Byte + Int): narrow integers unify to Integer (3).
+                case (OperandKind.BooleanLiteral, OperandKind.Integer):
+                case (OperandKind.YesNo, OperandKind.Integer):
+                case (OperandKind.Byte, OperandKind.Integer):
+                case (OperandKind.CByte, OperandKind.Integer):
+                    combined = OperandKind.Integer;
+                    fieldType = 3;
+                    preservesInner = first == OperandKind.CByte;
                     return true;
                 default:
                     combined = default;
@@ -1732,18 +1787,107 @@ public sealed partial class BoundSelect
 
         private static bool FitsInt32(long value) => value is >= int.MinValue and <= int.MaxValue;
 
+        private bool IsIncompatibleBinaryGuidConditional(SyntaxNode root)
+        {
+            if (root is not { Kind: SyntaxKind.Call, Text: { } fn })
+            {
+                return false;
+            }
+            bool isIif = fn.Equals("IIf", StringComparison.OrdinalIgnoreCase) && root.Items.Count == 3;
+            bool isSwitch = fn.Equals("Switch", StringComparison.OrdinalIgnoreCase) && root.Items.Count >= 2 && (root.Items.Count & 1) == 0;
+            if (!isIif && !isSwitch)
+            {
+                return false;
+            }
+            bool hasBinOrGuid = false;
+            bool hasNumericOrDate = false;
+            int step = isSwitch ? 2 : 1;
+            for (int i = 1; i < root.Items.Count; i += step)
+            {
+                SyntaxNode arm = root.Items[i];
+                if (IsNullLiteral(arm))
+                {
+                    continue;
+                }
+                OperandKind k = OperandOf(arm, null).Kind;
+                if (k is OperandKind.Binary or OperandKind.LongBinary or OperandKind.Guid)
+                {
+                    hasBinOrGuid = true;
+                }
+                else if (k is OperandKind.BooleanLiteral or OperandKind.YesNo
+                    or OperandKind.Byte or OperandKind.CByte or OperandKind.Integer
+                    or OperandKind.LongLiteral or OperandKind.Long or OperandKind.BigInt
+                    or OperandKind.Currency or OperandKind.Single or OperandKind.Double
+                    or OperandKind.Date or OperandKind.DecimalLiteral or OperandKind.StoredDecimal)
+                {
+                    hasNumericOrDate = true;
+                }
+            }
+            // evidence/r-q126-order-agg-union/mixed-order-group-distinct-{accdb,mdb} (m27, m30, m32) and
+            // evidence/r-q126-order-agg-union/agg-mixed-and-edge-types-{accdb,mdb} (a21..a24):
+            // mixing Binary or GUID with numeric/Boolean/Date arms in IIf/Switch fails ACE 3464.
+            return hasBinOrGuid && hasNumericOrDate;
+        }
+
+        private bool IsMixedBigIntStoredDecimalConditional(SyntaxNode root)
+        {
+            bool hasBigInt = false;
+            bool hasStoredDecimal = false;
+            WalkArms(root, ref hasBigInt, ref hasStoredDecimal);
+            return hasBigInt && hasStoredDecimal;
+
+            void WalkArms(SyntaxNode node, ref bool big, ref bool dec)
+            {
+                if (node is not { Kind: SyntaxKind.Call, Text: { } fn })
+                {
+                    return;
+                }
+                bool isIif = fn.Equals("IIf", StringComparison.OrdinalIgnoreCase) && node.Items.Count == 3;
+                bool isSwitch = fn.Equals("Switch", StringComparison.OrdinalIgnoreCase) && node.Items.Count >= 2 && (node.Items.Count & 1) == 0;
+                if (!isIif && !isSwitch)
+                {
+                    return;
+                }
+                int step = isSwitch ? 2 : 1;
+                for (int i = 1; i < node.Items.Count; i += step)
+                {
+                    SyntaxNode arm = node.Items[i];
+                    if (IsNullLiteral(arm))
+                    {
+                        continue;
+                    }
+                    if (arm is { Kind: SyntaxKind.Call, Text: { } armFn }
+                        && (armFn.Equals("IIf", StringComparison.OrdinalIgnoreCase) || armFn.Equals("Switch", StringComparison.OrdinalIgnoreCase)))
+                    {
+                        WalkArms(arm, ref big, ref dec);
+                        continue;
+                    }
+                    OperandKind k = OperandOf(arm, null).Kind;
+                    if (k == OperandKind.BigInt)
+                    {
+                        big = true;
+                    }
+                    else if (k == OperandKind.StoredDecimal)
+                    {
+                        dec = true;
+                    }
+                }
+            }
+        }
+
         private bool TryBindRecordedIIfProjection(
             SyntaxNode root,
             Fragment fragment,
             out ExpressionProgram? dummyProgram,
             out IIfProjectionPlan? plan,
-            out SqlFailure? failure)
+            out SqlFailure? failure,
+            bool allowGroupBy = false)
         {
             dummyProgram = null;
             plan = null;
             failure = null;
             if (syntax.Predicate != SelectPredicate.All
-                || syntax.GroupBy.Count > 0
+                || (!allowGroupBy && syntax.GroupBy.Count > 0)
                 || bound.SourceList.Count != 1
                 || bound.SourceList[0].Subquery is not null)
             {
@@ -1754,8 +1898,9 @@ public sealed partial class BoundSelect
             {
                 return false;
             }
-            // evidence/r-q104-ready-gate/dao-recordcount-fetchfailure-and-fieldtype-edges-accdb-mdb (db321fee93.a1 calls 201-280, 554-588):
-            // Only admit recorded shapes: IIf(cond, Bin/Ole/Guid col, Null) (either branch order) or IIf(IsNull(G)/cond, {guid}, G) (either branch order).
+            // evidence/r-q104-ready-gate/dao-recordcount-fetchfailure-and-fieldtype-edges-accdb-mdb (db321fee93.a1 calls 201-280, 554-588)
+            // and evidence/r-q126-order-agg-union/mixed-order-group-distinct-{accdb,mdb} (m28, m29, m31, m33):
+            // Admit recorded Binary/GUID IIf shapes: Bin/Ole/Guid + Null, Guid + {guid}, Bin/Guid + Text, and Bin + Guid.
             ColumnDescriptor? trueCol = Field(root.Items[1]);
             ColumnDescriptor? falseCol = Field(root.Items[2]);
             bool trueIsBinOrGuid = trueCol is { TypeCode: NativeTypes.Binary or NativeTypes.Ole or NativeTypes.Guid };
@@ -1766,10 +1911,15 @@ public sealed partial class BoundSelect
             bool falseIsNull = IsNullLiteral(root.Items[2]);
             bool trueIsGuidLit = root.Items[1] is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Guid };
             bool falseIsGuidLit = root.Items[2] is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Guid };
+            bool trueIsText = OperandOf(root.Items[1], null).Kind is OperandKind.Text or OperandKind.Memo;
+            bool falseIsText = OperandOf(root.Items[2], null).Kind is OperandKind.Text or OperandKind.Memo;
             bool isRecordedPair = (trueIsBinOrGuid && falseIsNull)
                 || (falseIsBinOrGuid && trueIsNull)
                 || (trueIsGuid && falseIsGuidLit)
-                || (falseIsGuid && trueIsGuidLit);
+                || (falseIsGuid && trueIsGuidLit)
+                || (trueIsBinOrGuid && falseIsText)
+                || (falseIsBinOrGuid && trueIsText)
+                || (trueIsBinOrGuid && falseIsBinOrGuid);
             if (!isRecordedPair)
             {
                 return false;

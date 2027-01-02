@@ -38,10 +38,10 @@ public sealed partial class BoundSelect
             }
             foreach (ResultColumn c in bound.ColumnList)
             {
-                if (c.Root is not null && IsThreeWayMixedIIf(c.Root))
+                if (c.Root is not null && (IsThreeWayMixedIIf(c.Root) || IsIncompatibleBinaryGuidConditional(c.Root)))
                 {
-                    // evidence/r-q108-ready-gate/sql-aggregates-mixed-order-and-subquery-types-accdb-mdb (3ea204a5af.a1
-                    // calls 1349 ACCDB & 2438 MDB): SELECT DISTINCT over 3-way nested IIf (Long + Text + Date) fails 3464.
+                    // evidence/r-q108-ready-gate (3-way nested IIf) & evidence/r-q126-order-agg-union (Binary/GUID + Numeric):
+                    // fails ACE 3464 at bind/open.
                     return SqlFailure.Ace(SqlPhase.Bind, 3464, SqlMessages.DataTypeMismatch);
                 }
                 if (c.Program.BareField is { } g)
@@ -188,6 +188,13 @@ public sealed partial class BoundSelect
             if (target.ConditionalPlan is not null)
             {
                 keyRoot = target.Root ?? o.Expression.Syntax.Root!;
+                if (target.FieldType == 10)
+                {
+                    // evidence/r-q126-order-agg-union/mixed-order-group-distinct-{accdb,mdb} (m28, m29, m31):
+                    // positional ORDER BY referencing a mixed Binary/GUID -> Text (Field.Type 10) IIf projection.
+                    key = target.Program;
+                    return null;
+                }
                 return Open("NotModelled.OrderByNumber", "ORDER BY position referencing a Binary/LongBinary/GUID IIf projection is not recorded");
             }
             if (target.Program.BareField is { } bf)
@@ -361,16 +368,35 @@ public sealed partial class BoundSelect
                     // r-sql-13b/group-aggregate-placement call 105: SELECT g, Sum(v) AS s FROM GA GROUP BY g, Sum(v) -> 3098.
                     return SqlFailure.Ace(SqlPhase.Bind, 3098, $"Cannot have aggregate function in GROUP BY clause ({CompactExpressionQuote(k.Text(syntax.Source).Trim())}).");
                 }
-                bool allowBareBinaryKey = Field(k.Syntax.Root!) is { TypeCode: NativeTypes.Binary };
-                bool allowBareGuidKey = Field(k.Syntax.Root!) is { TypeCode: NativeTypes.Guid };
-                _scope.TreatAliasesAsParameters = true;
-                SqlFailure? kf = Program(k, _scope, out ExpressionProgram? key, allowBareBinary: allowBareBinaryKey, allowBareGuid: allowBareGuidKey);
-                _scope.TreatAliasesAsParameters = false;
-                if (kf is not null)
+                if (IsIncompatibleBinaryGuidConditional(k.Syntax.Root!))
                 {
-                    return kf;
+                    return SqlFailure.Ace(SqlPhase.Bind, 3464, SqlMessages.DataTypeMismatch);
                 }
-                if (key!.BareField is { } field)
+                ExpressionProgram? key = null;
+                IIfProjectionPlan? keyConditional = null;
+                SqlFailure? kf;
+                if (TryBindRecordedIIfProjection(k.Syntax.Root!, k, out key, out keyConditional, out kf, allowGroupBy: true))
+                {
+                    if (kf is not null)
+                    {
+                        keyConditional?.Dispose();
+                        _ = key?.ReleaseHostFunctions();
+                        return kf;
+                    }
+                }
+                else
+                {
+                    bool allowBareBinaryKey = Field(k.Syntax.Root!) is { TypeCode: NativeTypes.Binary };
+                    bool allowBareGuidKey = Field(k.Syntax.Root!) is { TypeCode: NativeTypes.Guid };
+                    _scope.TreatAliasesAsParameters = true;
+                    kf = Program(k, _scope, out key, allowBareBinary: allowBareBinaryKey, allowBareGuid: allowBareGuidKey);
+                    _scope.TreatAliasesAsParameters = false;
+                    if (kf is not null)
+                    {
+                        return kf;
+                    }
+                }
+                if (keyConditional is null && key!.BareField is { } field)
                 {
                     if (EffectiveType(field.Column) == NativeTypes.Ole)
                     {
@@ -382,23 +408,25 @@ public sealed partial class BoundSelect
                     bound.Keys.Add(key);
                     bound.KeyMemoPrefix.Add(EffectiveType(field.Column) == NativeTypes.Memo);
                     bound.KeyCoerceToText.Add(false);
+                    bound.KeyConditionalPlans.Add(null);
                     bound.KeyReferenced.Add(false);
                     keys.Add(k.Syntax.Root!);
                     keyTypes.Add((Declared(field.Column), EffectiveType(field.Column) == NativeTypes.Boolean ? StaticType.Boolean : StaticType.Value));
                     keyFieldTypes.Add(field);
                     keyStaticTypes.Add(default);
                 }
-                else if (!key.UsesSubqueries)
+                else if (keyConditional is not null || !key!.UsesSubqueries)
                 {
                     if (IsThreeWayMixedIIf(k.Syntax.Root!))
                     {
                         // evidence/r-q108-ready-gate/sql-aggregates-mixed-order-and-subquery-types-accdb-mdb (3ea204a5af.a1
                         // calls 1340 ACCDB & 2429 MDB): GROUP BY over 3-way nested IIf (Long + Text + Date) fails 3464.
-                        _ = key.ReleaseHostFunctions();
+                        keyConditional?.Dispose();
+                        _ = key!.ReleaseHostFunctions();
                         return SqlFailure.Ace(SqlPhase.Bind, 3464, SqlMessages.DataTypeMismatch);
                     }
                     // r-q53-conv-abspos-subq-loc/groupby-expr-decagg-dao-*, subq-grp-decagg-ado-*,
-                    // r-sql-13b/group-expression-forms (v Mod 2, UCase(h), g & '', IIf(...), v > 5, 'k', 1 + 1, Null, r, 1, g + 0):
+                    // r-sql-13b/group-expression-forms, r-q126-order-agg-union/mixed-order-group-distinct-{accdb,mdb} (m04, m17, m24, m33):
                     // admit non-subquery GROUP BY expressions; projected static-type check runs only if the key is projected in SELECT.
                     StaticTypeResult st = StaticTypeOf(k.Syntax.Root!, null);
                     // evidence/r-q77-lab-ready-gate/compactor-complex-self-fk-insert-select-and-group-expr (354891b4ce.a1 calls 199-205):
@@ -406,15 +434,21 @@ public sealed partial class BoundSelect
                     bool isDatePart = k.Syntax.Root is { Kind: SyntaxKind.Call, Text: { } fn }
                         && fn.Equals("DatePart", StringComparison.OrdinalIgnoreCase)
                         && st.FieldType == 4;
-                    // evidence/r-q108-ready-gate/sql-aggregates-mixed-order-and-subquery-types-accdb-mdb (3ea204a5af.a1
-                    // calls 1358 ACCDB & 2447 MDB): GROUP BY IIf(ID<=2, 10, 'abc') coerces group keys to Text (FieldType 10).
-                    bool isMixedTextGroupKey = IsMixedTextIIf(k.Syntax.Root!) && st.FieldType == 10;
-                    bool knownProjected = st.FieldType is int ft and (3 or 4 or 10)
-                        && (st.InnerMatchesDao || isDatePart || isMixedTextGroupKey)
-                        && !key.UsesSlots;
+                    // evidence/r-q108-ready-gate & evidence/r-q126-order-agg-union/mixed-order-group-distinct-{accdb,mdb} (m04, m33):
+                    // GROUP BY mixed Text conditional coerces group keys to Text (FieldType 10).
+                    bool isMixedTextGroupKey = IsMixedTextOrderConditional(k.Syntax.Root!) && st.FieldType == 10;
+                    bool isMixedConditional = k.Syntax.Root is { Kind: SyntaxKind.Call, Text: { } cfn }
+                        && (cfn.Equals("IIf", StringComparison.OrdinalIgnoreCase)
+                            || cfn.Equals("Switch", StringComparison.OrdinalIgnoreCase)
+                            || cfn.Equals("Choose", StringComparison.OrdinalIgnoreCase))
+                        && st.FieldType is 3 or 4 or 5 or 7 or 8 or 10 or 16;
+                    bool knownProjected = st.FieldType is int ft and (3 or 4 or 5 or 7 or 8 or 10 or 16)
+                        && (st.InnerMatchesDao || isDatePart || isMixedTextGroupKey || isMixedConditional)
+                        && (keyConditional is not null || !key!.UsesSlots);
                     bool derivedMemoPrefix = false;
                     if (!knownProjected
-                        && key.BareSlot is int derivedSlot
+                        && keyConditional is null
+                        && key!.BareSlot is int derivedSlot
                         && derivedSlot >= DerivedSlot0
                         && derivedSlot < ComplexSlot0
                         && DecodeDerivedSlot(derivedSlot) is (int kSrc, int kCol)
@@ -447,18 +481,19 @@ public sealed partial class BoundSelect
                             derivedMemoPrefix = true;
                         }
                     }
-                    bound.Keys.Add(key);
+                    bound.Keys.Add(key!);
                     bound.KeyMemoPrefix.Add(derivedMemoPrefix);
                     bound.KeyCoerceToText.Add(isMixedTextGroupKey);
+                    bound.KeyConditionalPlans.Add(keyConditional);
                     bound.KeyReferenced.Add(false);
                     keys.Add(k.Syntax.Root!);
-                    keyTypes.Add((knownProjected ? (st.FieldType switch { 3 => VarType.I2, 4 => VarType.I4, 7 => VarType.R8, _ => VarType.Bstr }) : VarType.Empty, StaticType.Value));
+                    keyTypes.Add((knownProjected ? (st.FieldType switch { 3 => VarType.I2, 4 => VarType.I4, 5 => VarType.Currency, 7 => VarType.R8, 8 => VarType.Date, 16 => VarType.I8, _ => VarType.Bstr }) : VarType.Empty, StaticType.Value));
                     keyFieldTypes.Add(null);
                     keyStaticTypes.Add(knownProjected ? st : default);
                 }
                 else
                 {
-                    _ = key.ReleaseHostFunctions();
+                    _ = key!.ReleaseHostFunctions();
                     return Open("NotModelled.GroupByExpression", "a GROUP BY key containing a subquery");
                 }
             }
@@ -582,7 +617,7 @@ public sealed partial class BoundSelect
                         column.TypeRule = ColumnTypeRule.Bound;
                         column.FieldType = ft;
                         column.TypeOpen = null;
-                        column.Size = ft switch { 3 => 2, 4 => 4, 7 => 8, 10 => 0, _ => null };
+                        column.Size = ft switch { 3 => 2, 4 => 4, 5 or 7 or 8 or 16 => 8, 10 => 0, _ => null };
                         column.SourceTable = "";
                         column.SourceField = "";
                     }
@@ -741,7 +776,7 @@ public sealed partial class BoundSelect
                     _ = key.ReleaseHostFunctions();
                     return Open("NotModelled.LongValueOrder", "ORDER BY over a Memo expression or aggregate in a grouped SELECT");
                 }
-                bound.Order.Add(new OrderKey(key!, o.Descending, memoPrefix, IsMixedTextIIf(orderRoot), isGuidOrder));
+                bound.Order.Add(new OrderKey(key!, o.Descending, memoPrefix, IsMixedTextOrderConditional(orderRoot), isGuidOrder));
             }
             return null;
         }
@@ -1043,28 +1078,46 @@ public sealed partial class BoundSelect
                 // r-sql-13b/agg-expression-composition calls 115, 125: Sum(Sum(v)) and Max(Count(*)) fail 3095.
                 return SqlFailure.Ace(SqlPhase.Bind, 3095, $"Cannot have aggregate function in expression ({CallText(node, fragment)}).");
             }
+            if (IsIncompatibleBinaryGuidConditional(node.Items[0]))
+            {
+                return SqlFailure.Ace(SqlPhase.Bind, 3464, SqlMessages.DataTypeMismatch);
+            }
             // evidence/r-q104-ready-gate/dao-recordcount-fetchfailure-and-fieldtype-edges-accdb-mdb (db321fee93.a1 calls 413-462, 591-592):
             // COUNT(col) admits Binary/VarBinary and LongBinary/Ole columns on ACCDB and Jet 4 MDB;
             // Sum/Avg/Min/Max on Ole still fail 3115 and on Binary still fail 3464 below.
-            bool allowBareBinaryArg = Field(node.Items[0]) is { TypeCode: NativeTypes.Binary }
-                || (kind == AggregateKind.Count && Field(node.Items[0]) is { TypeCode: NativeTypes.Ole });
-            if (Program(node.Items[0], fragment, _scope, out ExpressionProgram? argument, allowBareBinary: allowBareBinaryArg, allowBareGuid: node.Items[0].Kind == SyntaxKind.Name) is { } f)
+            ExpressionProgram? argument;
+            IIfProjectionPlan? aggConditional = null;
+            if (kind is AggregateKind.Count or AggregateKind.Min or AggregateKind.Max or AggregateKind.First or AggregateKind.Last
+                && TryBindRecordedIIfProjection(node.Items[0], fragment, out argument, out aggConditional, out SqlFailure? aggCondFail, allowGroupBy: true))
             {
-                return f;
+                if (aggCondFail is not null)
+                {
+                    return aggCondFail;
+                }
+            }
+            else
+            {
+                bool allowBareBinaryArg = Field(node.Items[0]) is { TypeCode: NativeTypes.Binary }
+                    || (kind == AggregateKind.Count && Field(node.Items[0]) is { TypeCode: NativeTypes.Ole });
+                if (Program(node.Items[0], fragment, _scope, out argument, allowBareBinary: allowBareBinaryArg, allowBareGuid: node.Items[0].Kind == SyntaxKind.Name) is { } f)
+                {
+                    return f;
+                }
             }
             if (kind == AggregateKind.Count)
             {
-                bound.Aggregates.Add(new AggregateSpec(kind, node, argument, VarType.I4, 4, argument!.BareField?.Column));
+                bound.Aggregates.Add(new AggregateSpec(kind, node, argument, VarType.I4, 4, argument!.BareField?.Column, conditionalPlan: aggConditional));
                 return null;
             }
             if (argument!.BareField is not { } field)
             {
-                if (ExpressionAggregateRule(kind, node.Items[0], argument) is not { } er)
+                if (ExpressionAggregateRule(kind, node.Items[0], argument, out SqlFailure? exprAggFail) is not { } er)
                 {
                     _ = argument.ReleaseHostFunctions();
-                    return Open("NotModelled.AggregateArgumentType", $"{node.Text} of an expression: no recorded rule for its kind and static type");
+                    aggConditional?.Dispose();
+                    return exprAggFail ?? Open("NotModelled.AggregateArgumentType", $"{node.Text} of an expression: no recorded rule for its kind and static type");
                 }
-                bound.Aggregates.Add(new AggregateSpec(kind, node, argument, er.Result, er.Type, floatingInput: er.Floating, decimalSumToDouble: er.DecimalSumToDouble));
+                bound.Aggregates.Add(new AggregateSpec(kind, node, argument, er.Result, er.Type, floatingInput: er.Floating, decimalSumToDouble: er.DecimalSumToDouble, conditionalPlan: aggConditional));
                 return null;
             }
             byte t = field.Column.CalculatedResultType ?? field.Column.TypeCode;
@@ -1144,10 +1197,9 @@ public sealed partial class BoundSelect
                 // SUM, AVG, MIN, MAX, FIRST, LAST over explicit-precision DECIMAL(p <= 28, s) are Decimal (Type 20, Size 16).
                 AggregateKind.Sum or AggregateKind.Avg or AggregateKind.Min or AggregateKind.Max or AggregateKind.First or AggregateKind.Last
                     when t == NativeTypes.Numeric && field.Column.CalculatedResultType is null && field.Column.NumericPrecision <= 28 => (VarType.Decimal, 20),
-                // r-dec-read/{accdb,mdb}-daofield-{dao-put,sql-literal} (calls 186/97: non-empty table fails 3464 at open) and
-                // r-dec-read/{accdb,mdb}-daofield-ado-put (call 181: empty table returns Null): DAO CreateField(20) Precision-38 Scale-0
-                // DECIMAL admits SUM/MIN/MAX to execution where SelectCursor.Step applies the exact empty-vs-non-null rule.
-                AggregateKind.Sum or AggregateKind.Min or AggregateKind.Max
+                // r-dec-read/{accdb,mdb}-daofield-{dao-put,sql-literal,ado-put} & r-q126/agg-mixed-and-edge-types (a42..a46):
+                // Precision-38 Scale-0 DECIMAL admits SUM/MIN/MAX/FIRST/LAST to execution (Field.Type 20, Size 16).
+                AggregateKind.Sum or AggregateKind.Min or AggregateKind.Max or AggregateKind.First or AggregateKind.Last
                     when t == NativeTypes.Numeric && field.Column.CalculatedResultType is null && field.Column.NumericPrecision == 38 && field.Column.NumericScale == 0 => (VarType.Decimal, 20),
                 AggregateKind.Min or AggregateKind.Max when t is NativeTypes.Byte => (VarType.I4, 4),
                 // evidence/r-q100-ready-gate/expr-agg-types-and-indexed-like-accdb (c4f1f292cf.a1 calls 86-88):
@@ -1220,8 +1272,13 @@ public sealed partial class BoundSelect
         /// whose static type is not identified and every other kind/type pair (First and Last of any expression among
         /// them) stay named.
         /// </summary>
-        private (VarType Result, int Type, bool Floating, bool DecimalSumToDouble)? ExpressionAggregateRule(AggregateKind kind, SyntaxNode root, ExpressionProgram argument)
+        private (VarType Result, int Type, bool Floating, bool DecimalSumToDouble)? ExpressionAggregateRule(
+            AggregateKind kind,
+            SyntaxNode root,
+            ExpressionProgram argument,
+            out SqlFailure? aceFailure)
         {
+            aceFailure = null;
             if (argument.BareSlot is int slot && slot >= DerivedSlot0 && slot < ComplexSlot0)
             {
                 (int aggSrc, int aggCol) = DecodeDerivedSlot(slot);
@@ -1230,37 +1287,50 @@ public sealed partial class BoundSelect
                 {
                     return null;
                 }
-                return (kind, inner.FieldType) switch
+                int? dft = inner.FieldType;
+                if (dft is 11 or 12 && kind is AggregateKind.Sum or AggregateKind.Avg or AggregateKind.Min or AggregateKind.Max or AggregateKind.StDev or AggregateKind.StDevP or AggregateKind.Var or AggregateKind.VarP)
                 {
-                    // r-par-1/err-aggregate-and-groups, r-fix-expr-sql/fold-double-routes-materialized call 331 (QFoDesc):
-                    // Sum and Avg over a Double derived-table column return Double (Type 7, Size 8).
-                    (AggregateKind.Sum or AggregateKind.Avg, 7) => (VarType.R8, 7, true, false),
-                    // evidence/r-q79-ready-gate/derived-table-aggregates-truth-table (64115f5026.a1 calls 13, 17, 25, 29):
-                    // Sum, Avg, Min, Max over a Currency base column from a derived subquery or saved query return Currency (Type 5, Size 8).
-                    (AggregateKind.Sum or AggregateKind.Avg or AggregateKind.Min or AggregateKind.Max, 5) when inner.Origin == ColumnOrigin.BaseColumn => (VarType.Currency, 5, false, false),
-                    // r-sql-13b/pivot-clause-forms call 155; evidence/r-q79-ready-gate/derived-table-aggregates-truth-table (64115f5026.a1 calls 13, 17):
-                    // Sum over Long/Short/Byte and Avg over Long base columns from a derived subquery or saved query return Double (Type 7, Size 8).
-                    (AggregateKind.Sum, 2 or 3 or 4) when inner.Origin == ColumnOrigin.BaseColumn => (VarType.R8, 7, false, false),
-                    (AggregateKind.Avg, 4) when inner.Origin == ColumnOrigin.BaseColumn => (VarType.R8, 7, false, false),
-                    // evidence/r-q79-ready-gate/derived-table-aggregates-truth-table (64115f5026.a1 calls 13, 17):
-                    // Sum over a Single base column from a derived subquery or saved query returns Double (Type 7, Size 8, floating input).
-                    (AggregateKind.Sum, 6) when inner.Origin == ColumnOrigin.BaseColumn => (VarType.R8, 7, true, false),
-                    // r-par-1/fold-double-large-var, fold-double-routes-var-minmax: Var/VarP/StDev/StDevP over a Double derived column
-                    // (floatingInput: true so FeedOrderOpen refuses derived ORDER BY whose ACE feed order is unrecorded).
-                    (AggregateKind.Var or AggregateKind.VarP or AggregateKind.StDev or AggregateKind.StDevP, 7) => (VarType.R8, 7, true, false),
-                    // r-q2-expr-sql/fold-many-FG calls 19, 23[0].1[2..3]; evidence/r-q79-ready-gate/derived-table-aggregates-truth-table (64115f5026.a1 calls 13, 17):
-                    // Min/Max over a Long base, aggregate, or GroupKey column from a derived subquery returns Long (Type 4, Size 4).
-                    (AggregateKind.Min or AggregateKind.Max, 4) when inner.Origin is ColumnOrigin.BaseColumn or ColumnOrigin.Aggregate or ColumnOrigin.GroupKey => (VarType.I4, 4, false, false),
-                    // r-par-1/fold-double-routes-var-minmax (928e360f9b.a1 calls 35..85):
-                    // Min/Max over a Double base column from a derived subquery return Double (Type 7, Size 8).
-                    (AggregateKind.Min or AggregateKind.Max, 7) when inner.Origin == ColumnOrigin.BaseColumn => (VarType.R8, 7, false, false),
-                    // evidence/r-q79-ready-gate/derived-table-aggregates-truth-table (64115f5026.a1 calls 13, 17):
-                    // Min/Max over DateTime (Type 8, Size 8) and Text (Type 10, Size 0) base columns from a derived subquery or saved query.
-                    (AggregateKind.Min or AggregateKind.Max, 8) when inner.Origin == ColumnOrigin.BaseColumn => (VarType.Date, 8, false, false),
-                    (AggregateKind.Min or AggregateKind.Max, 10) when inner.Origin == ColumnOrigin.BaseColumn => (VarType.Bstr, 10, false, false),
-                    // r-sql-1/agg-first-last call 26: First/Last over a Double base column from a derived subquery returns Double (Type 7, Size 8;
-                    // floatingInput: true so FeedOrderOpen refuses non-elided derived ORDER BY shapes).
-                    (AggregateKind.First or AggregateKind.Last, 7) when inner.Origin == ColumnOrigin.BaseColumn => (VarType.R8, 7, true, false),
+                    aceFailure = SqlFailure.Ace(SqlPhase.Bind, 3115, $"Cannot have Memo, OLE, or Hyperlink Object fields in aggregate argument ({root.Text}).");
+                    return null;
+                }
+                if (dft is 9 or 26 && kind is AggregateKind.Sum or AggregateKind.Avg or AggregateKind.StDev or AggregateKind.StDevP or AggregateKind.Var or AggregateKind.VarP)
+                {
+                    aceFailure = SqlFailure.Ace(SqlPhase.Bind, 3464, SqlMessages.DataTypeMismatch);
+                    return null;
+                }
+                if (dft == 15 && kind is AggregateKind.Sum or AggregateKind.Avg or AggregateKind.StDev or AggregateKind.StDevP or AggregateKind.Var or AggregateKind.VarP)
+                {
+                    aceFailure = SqlFailure.Ace(SqlPhase.Bind, 3600, "Aggregation expressions cannot use GUIDs.");
+                    return null;
+                }
+                // evidence/r-q126-order-agg-union/agg-mixed-and-edge-types-{accdb,mdb} (a50, a51, a67),
+                // evidence/r-q79-ready-gate/derived-table-aggregates-truth-table, r-par-1/fold-double-*:
+                // Derived-table columns obey ACE's uniform aggregate output-type table across all scalar/Decimal/BigInt/DT2/Binary/GUID columns.
+                return (kind, dft) switch
+                {
+                    (AggregateKind.Sum or AggregateKind.Avg, 5) => (VarType.Currency, 5, false, false),
+                    (AggregateKind.Avg, 20) when inner.DecimalPrecision == 28 && inner.DecimalScale == 20 => (VarType.R8, 7, false, true),
+                    (AggregateKind.Sum or AggregateKind.Avg, 20) => (VarType.Decimal, 20, false, false),
+                    (AggregateKind.Sum or AggregateKind.Avg, 6 or 7) => (VarType.R8, 7, true, false),
+                    (AggregateKind.Sum or AggregateKind.Avg, 1 or 2 or 3 or 4 or 8 or 10 or 16) => (VarType.R8, 7, false, false),
+                    (AggregateKind.Var or AggregateKind.VarP or AggregateKind.StDev or AggregateKind.StDevP, 6 or 7) => (VarType.R8, 7, true, false),
+                    (AggregateKind.Var or AggregateKind.VarP or AggregateKind.StDev or AggregateKind.StDevP, 1 or 2 or 3 or 4 or 5 or 8 or 10 or 16 or 20) => (VarType.R8, 7, false, false),
+                    (AggregateKind.Min or AggregateKind.Max or AggregateKind.First or AggregateKind.Last, 1) => (VarType.I2, 3, false, false),
+                    (AggregateKind.Min or AggregateKind.Max or AggregateKind.First or AggregateKind.Last, 2) => (VarType.I4, 4, false, false),
+                    (AggregateKind.Min or AggregateKind.Max or AggregateKind.First or AggregateKind.Last, 3) => (VarType.I2, 3, false, false),
+                    (AggregateKind.Min or AggregateKind.Max or AggregateKind.First or AggregateKind.Last, 4) => (VarType.I4, 4, false, false),
+                    (AggregateKind.Min or AggregateKind.Max or AggregateKind.First or AggregateKind.Last, 5) => (VarType.Currency, 5, false, false),
+                    (AggregateKind.Min or AggregateKind.Max or AggregateKind.First or AggregateKind.Last, 6) => (VarType.R4, 6, false, false),
+                    (AggregateKind.Min or AggregateKind.Max, 7) => (VarType.R8, 7, false, false),
+                    (AggregateKind.First or AggregateKind.Last, 7) => (VarType.R8, 7, true, false),
+                    (AggregateKind.Min or AggregateKind.Max or AggregateKind.First or AggregateKind.Last, 8) => (VarType.Date, 8, false, false),
+                    (AggregateKind.Min or AggregateKind.Max or AggregateKind.First or AggregateKind.Last, 9) => (VarType.Array | VarType.UI1, 9, false, false),
+                    (AggregateKind.Min or AggregateKind.Max or AggregateKind.First or AggregateKind.Last, 10) => (VarType.Bstr, 10, false, false),
+                    (AggregateKind.First or AggregateKind.Last, 12) => (VarType.Bstr, 12, false, false),
+                    (AggregateKind.Min or AggregateKind.Max or AggregateKind.First or AggregateKind.Last, 15) => (VarType.Bstr, 15, false, false),
+                    (AggregateKind.Min or AggregateKind.Max or AggregateKind.First or AggregateKind.Last, 16) => (VarType.I8, 16, false, false),
+                    (AggregateKind.Min or AggregateKind.Max or AggregateKind.First or AggregateKind.Last, 20) => (VarType.Decimal, 20, false, false),
+                    (AggregateKind.Min or AggregateKind.Max or AggregateKind.First or AggregateKind.Last, 26) => (VarType.Array | VarType.UI1, 26, false, false),
                     _ => null,
                 };
             }
@@ -1303,43 +1373,105 @@ public sealed partial class BoundSelect
                 }
                 return null;
             }
+            // evidence/r-q126-order-agg-union/agg-mixed-and-edge-types-{accdb,mdb} (a06..a08):
+            // Avg(IIf(cond, Decimal, Long|Double|Currency)) projects Decimal (Field.Type 20, Size 16), while Sum projects Double (7).
+            if (kind == AggregateKind.Avg && IsMixedDecimalNumericConditional(root))
+            {
+                return (VarType.Decimal, 20, false, false);
+            }
+            // evidence/r-q126-order-agg-union/agg-mixed-and-edge-types-{accdb,mdb} (a19, a20):
+            // Sum/Avg/StDev/StDevP/Var/VarP over a Null-bearing Switch mixing numeric/Date/Bool/Text arms returns Double (7).
+            if (kind is AggregateKind.Sum or AggregateKind.Avg or AggregateKind.StDev or AggregateKind.StDevP or AggregateKind.Var or AggregateKind.VarP
+                && IsNumericOrTextSwitchWithNull(root))
+            {
+                return (VarType.R8, 7, true, false);
+            }
             StaticTypeResult s = StaticTypeOf(root, null);
             return (kind, s.FieldType) switch
             {
                 // evidence/r-q108-ready-gate/sql-aggregates-mixed-order-and-subquery-types-accdb-mdb (3ea204a5af.a1
                 // calls 1249 ACCDB & 2338 MDB): Sum(Null) returns Double (Type 7, Size 8, VT_NULL).
                 (AggregateKind.Sum, null) when root is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Null } => (VarType.R8, 7, false, false),
-                // r-sql-1/agg-arg-kinds call 6: Sum(True) -> Double (7), Sum(2.5) -> Decimal (20), Sum('3') -> Double (7).
-                (AggregateKind.Sum, 3) when s.InnerMatchesDao && s.Kind == OperandKind.BooleanLiteral => (VarType.R8, 7, false, false),
-                // r-sql-1/agg-arg-kinds call 6 (Sum(2.5) -> Decimal 20):
-                (AggregateKind.Sum, 20) when s.InnerMatchesDao && s.Kind == OperandKind.DecimalLiteral => (VarType.Decimal, 20, false, false),
-                // r-par-1/fold-decimal-avg-var-forms (FD scale 4: Sum(x * 1) -> Decimal 20),
-                // r-fix-expr-sql/fold-decimal-avg-var-forms (FD0 scale 0: Sum(x * 1) -> Decimal 20, 3761 on >28 digits):
-                (AggregateKind.Sum, 20) when s.InnerMatchesDao
-                    && s.Kind == OperandKind.StoredDecimal
-                    && s.DecimalPrecision <= 28
-                    && s.DecimalScale is 0 or 4
-                    && root is { Kind: SyntaxKind.Binary, Operation: ScalarOperation.Multiply, Left: { } ml0, Right: { } mr0 }
-                    && OperandOf(ml0, null) is { Kind: OperandKind.StoredDecimal, DecimalPrecision: <= 28, DecimalScale: 0 or 4 }
-                    && OperandOf(mr0, null) is { Kind: OperandKind.LongLiteral } => (VarType.Decimal, 20, false, false),
-                (AggregateKind.Sum, 10) when root is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Text } => (VarType.R8, 7, false, false),
-                (AggregateKind.Sum or AggregateKind.Avg, 4) when s.InnerMatchesDao => (VarType.R8, 7, false, false),
                 // r-fix-expr-sql/fold-decimal-avg-var-forms (FD20 DECIMAL(28,20): calls 331, 421, 511):
-                // Sum(x * 1) over DECIMAL(28, 20) accumulates in exact Decimal and publishes as Double (7, VT_R8 0.6 on g=2),
-                // leaving bare projection M28_20 * 1 unrecorded.
+                // Sum(x * 1) over DECIMAL(28, 20) accumulates in exact Decimal and publishes as Double (7, VT_R8 0.6 on g=2).
                 (AggregateKind.Sum, null) when root is { Kind: SyntaxKind.Binary, Operation: ScalarOperation.Multiply, Left: { } ml, Right: { } mr }
                     && OperandOf(ml, null) is { Kind: OperandKind.StoredDecimal, DecimalPrecision: 28, DecimalScale: 20 }
                     && OperandOf(mr, null) is { Kind: OperandKind.LongLiteral } => (VarType.R8, 7, false, true),
-                // evidence/r-q75-lab-ready-gate/maketable-computed-join-aggs-and-derived-join-accdb (f3a72f48de.a1 call 53):
-                // SUM(C.Val * 1.5) over a join (Double * DecimalLiteral, InnerMatchesDao == false) binds as Double (7) with Floating = true.
-                (AggregateKind.Sum, 7) when s.InnerMatchesDao || (s.Kind == OperandKind.Double && root is { Kind: SyntaxKind.Binary, Operation: ScalarOperation.Multiply } && argument.Fields.Count > 0) => (VarType.R8, 7, true, false),
-                (AggregateKind.Sum or AggregateKind.Avg, 7) when s.InnerMatchesDao => (VarType.R8, 7, true, false),
-                (AggregateKind.Sum or AggregateKind.Avg or AggregateKind.Min or AggregateKind.Max, 5) when s.InnerMatchesDao => (VarType.Currency, 5, false, false),
-                (AggregateKind.Min or AggregateKind.Max, 4) when s.InnerMatchesDao => (VarType.I4, 4, false, false),
-                (AggregateKind.Min or AggregateKind.Max, 7) when s.InnerMatchesDao => (VarType.R8, 7, false, false),
-                (AggregateKind.Min or AggregateKind.Max, 10) when s.InnerMatchesDao => (VarType.Bstr, 10, false, false),
+                // evidence/r-q126-order-agg-union/agg-mixed-and-edge-types-{accdb,mdb} (a01..a20, a47..a49):
+                // Unified expression aggregate typing by static DAO FieldType.
+                (AggregateKind.Sum or AggregateKind.Avg, 5) => (VarType.Currency, 5, false, false),
+                (AggregateKind.Sum or AggregateKind.Avg, 20) when s.DecimalPrecision == 28 && s.DecimalScale == 20 => (VarType.R8, 7, false, true),
+                (AggregateKind.Sum or AggregateKind.Avg, 20) => (VarType.Decimal, 20, false, false),
+                (AggregateKind.Sum or AggregateKind.Avg, 6 or 7) => (VarType.R8, 7, true, false),
+                (AggregateKind.Sum or AggregateKind.Avg, 1 or 2 or 3 or 4 or 8 or 10 or 16) => (VarType.R8, 7, false, false),
+                (AggregateKind.Var or AggregateKind.VarP or AggregateKind.StDev or AggregateKind.StDevP, 6 or 7) => (VarType.R8, 7, true, false),
+                (AggregateKind.Var or AggregateKind.VarP or AggregateKind.StDev or AggregateKind.StDevP, 1 or 2 or 3 or 4 or 5 or 8 or 10 or 16 or 20) => (VarType.R8, 7, false, false),
+                (AggregateKind.Min or AggregateKind.Max or AggregateKind.First or AggregateKind.Last, 1 or 3) => (VarType.I2, 3, false, false),
+                (AggregateKind.Min or AggregateKind.Max or AggregateKind.First or AggregateKind.Last, 2 or 4) => (VarType.I4, 4, false, false),
+                (AggregateKind.Min or AggregateKind.Max or AggregateKind.First or AggregateKind.Last, 5) => (VarType.Currency, 5, false, false),
+                (AggregateKind.Min or AggregateKind.Max or AggregateKind.First or AggregateKind.Last, 6) => (VarType.R4, 6, false, false),
+                (AggregateKind.Min or AggregateKind.Max or AggregateKind.First or AggregateKind.Last, 7) => (VarType.R8, 7, false, false),
+                (AggregateKind.Min or AggregateKind.Max or AggregateKind.First or AggregateKind.Last, 8) => (VarType.Date, 8, false, false),
+                (AggregateKind.Min or AggregateKind.Max or AggregateKind.First or AggregateKind.Last, 10) => (VarType.Bstr, 10, false, false),
+                (AggregateKind.Min or AggregateKind.Max or AggregateKind.First or AggregateKind.Last, 15) => (VarType.Bstr, 15, false, false),
+                (AggregateKind.Min or AggregateKind.Max or AggregateKind.First or AggregateKind.Last, 16) => (VarType.I8, 16, false, false),
+                (AggregateKind.Min or AggregateKind.Max or AggregateKind.First or AggregateKind.Last, 20) => (VarType.Decimal, 20, false, false),
                 _ => null,
             };
+        }
+
+        private bool IsMixedDecimalNumericConditional(SyntaxNode root)
+        {
+            if (root is not { Kind: SyntaxKind.Call, Text: { } fn, Items.Count: 3 }
+                || !fn.Equals("IIf", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+            OperandKind k1 = IsNullLiteral(root.Items[1]) ? OperandKind.Unknown : OperandOf(root.Items[1], null).Kind;
+            OperandKind k2 = IsNullLiteral(root.Items[2]) ? OperandKind.Unknown : OperandOf(root.Items[2], null).Kind;
+            static bool IsNonDecNumeric(OperandKind k) => k is OperandKind.BooleanLiteral or OperandKind.YesNo
+                or OperandKind.Byte or OperandKind.CByte or OperandKind.Integer
+                or OperandKind.LongLiteral or OperandKind.Long
+                or OperandKind.Currency or OperandKind.Single or OperandKind.Double or OperandKind.Date;
+            return (k1 == OperandKind.StoredDecimal && IsNonDecNumeric(k2))
+                || (k2 == OperandKind.StoredDecimal && IsNonDecNumeric(k1));
+        }
+
+        private bool IsNumericOrTextSwitchWithNull(SyntaxNode root)
+        {
+            if (root is not { Kind: SyntaxKind.Call, Text: { } fn }
+                || !fn.Equals("Switch", StringComparison.OrdinalIgnoreCase)
+                || root.Items.Count < 2
+                || (root.Items.Count & 1) != 0)
+            {
+                return false;
+            }
+            bool hasNull = false;
+            bool hasCompatible = false;
+            for (int i = 1; i < root.Items.Count; i += 2)
+            {
+                SyntaxNode arm = root.Items[i];
+                if (IsNullLiteral(arm))
+                {
+                    hasNull = true;
+                    continue;
+                }
+                OperandKind k = OperandOf(arm, null).Kind;
+                if (k is OperandKind.BooleanLiteral or OperandKind.YesNo
+                    or OperandKind.Byte or OperandKind.CByte or OperandKind.Integer
+                    or OperandKind.LongLiteral or OperandKind.Long or OperandKind.BigInt
+                    or OperandKind.Currency or OperandKind.Single or OperandKind.Double
+                    or OperandKind.Date or OperandKind.DecimalLiteral or OperandKind.StoredDecimal
+                    or OperandKind.Text)
+                {
+                    hasCompatible = true;
+                }
+                else
+                {
+                    return false;
+                }
+            }
+            return hasNull && hasCompatible;
         }
         private bool IsLongColumnAndDeclaredLongParameter(SyntaxNode left, SyntaxNode right) =>
             (IsLongBaseColumn(left) && IsDeclaredLongParameter(right))

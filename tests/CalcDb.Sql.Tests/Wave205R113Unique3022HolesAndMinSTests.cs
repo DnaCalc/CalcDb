@@ -319,20 +319,18 @@ public sealed unsafe class Wave205R113Unique3022HolesAndMinSTests
         Assert.Equal("\0", txMin[0][0]);
         Assert.Equal("\u30A2", txMin[0][1]);
 
-        // Negative boundaries (Gate 4 Finding 1): unrecorded Min(Text) == "" neighbours refuse as NotModelled.MinEmptyText.
-        foreach (string unrecordedSql in new[]
+        // evidence/r-q126-order-agg-union/agg-mixed-and-edge-types-{accdb,mdb} (a53, a59..a63):
+        // Min(Text) == "" now returns VT_NULL across grouped, expression, and derived-table queries as well.
+        foreach (string minEmptySql in new[]
         {
             "SELECT Code, Min(S) AS m FROM T WHERE Code = 'g7' GROUP BY Code",
             "SELECT Min(UCase(S)) AS m FROM T",
             "SELECT Min(S) AS m FROM (SELECT S FROM T) AS D",
         })
         {
-            using BoundSelect? plan = BoundSelect.Prepare(unrecordedSql, ado1b, out SqlFailure? prepFail);
-            Assert.Null(prepFail);
-            using SelectCursor? cur = SelectCursor.Open(plan!, ado1b, ResultKind.Snapshot, out SqlFailure? openFail);
-            Assert.Null(cur);
-            Assert.NotNull(openFail);
-            Assert.Equal("NotModelled.MinEmptyText", openFail!.NotModelled);
+            List<object?[]> rows = RunSelect(ado1b, minEmptySql);
+            Assert.Single(rows);
+            Assert.Null(rows[0][^1]);
         }
     }
 

@@ -256,14 +256,9 @@ public sealed unsafe class Wave107SqlMicroClosersTests
         // Call 71 (u3): UNION ALL ... ORDER BY v materializes eagerly and fails Open with ACE 3464.
         AssertOpenAce3464(db, "SELECT id AS v FROM ER WHERE id < 50 UNION ALL SELECT CLng(tx) AS v FROM ER ORDER BY v");
 
-        // Refused neighbour: multi-column UNION ALL ... ORDER BY with a failing non-ORDER-BY projection stays NotModelled.UnionAllRowFailure.
-        using (BoundSelect multiCol = Prepare(db, "SELECT id AS k, id AS v FROM ER WHERE id < 50 UNION ALL SELECT id, CLng(tx) FROM ER ORDER BY k"))
-        using (SelectCursor? cur = SelectCursor.Open(multiCol, db, ResultKind.Snapshot, out SqlFailure? openFail))
-        {
-            Assert.Null(cur);
-            Assert.NotNull(openFail);
-            Assert.Equal("NotModelled.UnionAllRowFailure", openFail!.NotModelled);
-        }
+        // evidence/r-q126-order-agg-union/union-all-row-failures-{accdb,mdb} (f18..f20):
+        // multi-column UNION ALL ... ORDER BY with a failing non-ORDER-BY projection fails Open with ACE 3464.
+        AssertOpenAce3464(db, "SELECT id AS k, id AS v FROM ER WHERE id < 50 UNION ALL SELECT id, CLng(tx) FROM ER ORDER BY k");
 
         // Call 93 (u4): derived-table UNION ALL under outer Snapshot TOP 5 stops before arm 2 and returns [1..5].
         using (BoundSelect u4 = Prepare(db, "SELECT TOP 5 v FROM (SELECT id AS v FROM ER WHERE id < 50 UNION ALL SELECT CLng(tx) AS v FROM ER)"))
@@ -271,13 +266,23 @@ public sealed unsafe class Wave107SqlMicroClosersTests
             Assert.Equal([1, 2, 3, 4, 5], ReadSingleColumnInts(db, u4, parameters: null));
         }
 
-        // Refused neighbour: outer TOP reaching the failing row in arm 2 still refuses as NotModelled.UnionAllRowFailure.
+        // evidence/r-q126-order-agg-union/union-all-row-failures-{accdb,mdb} (f24..f26):
+        // outer TOP reaching the failing row in arm 2 opens and surfaces ACE 3071 on MoveNext into that row.
         using (BoundSelect u4Deep = Prepare(db, "SELECT TOP 120 v FROM (SELECT id AS v FROM ER WHERE id < 50 UNION ALL SELECT CLng(tx) AS v FROM ER)"))
         using (SelectCursor? cur = SelectCursor.Open(u4Deep, db, ResultKind.Snapshot, out SqlFailure? openFail))
         {
-            Assert.Null(cur);
-            Assert.NotNull(openFail);
-            Assert.Equal("NotModelled.UnionAllRowFailure", openFail!.NotModelled);
+            Assert.Null(openFail);
+            Assert.NotNull(cur);
+            bool saw3071 = false;
+            for (MoveOutcome m = cur!.MoveFirst(); m == MoveOutcome.Moved; m = cur.MoveNext())
+            {
+                if (cur.FetchFailure is { Number: 3071 })
+                {
+                    saw3071 = true;
+                    break;
+                }
+            }
+            Assert.True(saw3071);
         }
 
         // Call 115 (u5): SELECT TOP 5 ... UNION ALL SELECT TOP 5 ... returns 10 rows cleanly.

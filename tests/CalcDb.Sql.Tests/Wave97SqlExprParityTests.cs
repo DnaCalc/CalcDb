@@ -119,16 +119,17 @@ public sealed unsafe class Wave97SqlExprParityTests
         Assert.Equal("æ", wdb.ReadSelect("SELECT Min(t) AS lo FROM Eq2")[0][0].Text);
         Assert.Equal("æ", wdb.ReadSelect("SELECT Max(t) AS hi FROM Eq2")[0][0].Text);
 
-        // Refused MinMaxSpelling neighbours: Max on "" / " ", " " before "", non-empty trailing space.
+        // evidence/r-q126-order-agg-union/agg-mixed-and-edge-types-{accdb,mdb} (a52, a57, a58):
+        // "" tied with " " returns " "; non-empty trailing-space ties keep first-seen spelling ("abc").
         Assert.True(DdlExecutor.Execute("CREATE TABLE MEdge (id LONG, t TEXT(20))", wdb).Succeeded);
         Assert.True(ActionExecutor.Execute("INSERT INTO MEdge VALUES (1, '')", wdb, options: 128).Succeeded);
         Assert.True(ActionExecutor.Execute("INSERT INTO MEdge VALUES (2, ' ')", wdb, options: 128).Succeeded);
-        AssertOpenNotModelled(wdb, "SELECT Max(t) AS hi FROM MEdge", "NotModelled.MinMaxSpelling");
+        Assert.Equal(" ", wdb.ReadSelect("SELECT Max(t) AS hi FROM MEdge")[0][0].Text);
 
         Assert.True(DdlExecutor.Execute("CREATE TABLE MEdge2 (id LONG, t TEXT(20))", wdb).Succeeded);
         Assert.True(ActionExecutor.Execute("INSERT INTO MEdge2 VALUES (1, 'abc')", wdb, options: 128).Succeeded);
         Assert.True(ActionExecutor.Execute("INSERT INTO MEdge2 VALUES (2, 'abc ')", wdb, options: 128).Succeeded);
-        AssertOpenNotModelled(wdb, "SELECT Min(t) AS lo FROM MEdge2", "NotModelled.MinMaxSpelling");
+        Assert.Equal("abc", wdb.ReadSelect("SELECT Min(t) AS lo FROM MEdge2")[0][0].Text);
 
         // evidence/r-q78-dao-inproc-ready-gate/distinct-ae-spelling-threshold (b4887e5bdd.a1):
         // <= 15 input rows DISTINCT and UNION preserve first-seen spelling ("ae" on 4-row Eq4 and 7-row Eq4 UNION Eq1).

@@ -293,7 +293,8 @@ public sealed unsafe class Wave122SqlPositionKeyLinkedSubqueryTests
         Assert.True(ActionExecutor.Execute("INSERT INTO L (ID) VALUES (1)", db, options: 128).Succeeded);
         Assert.True(ActionExecutor.Execute("INSERT INTO TX (T) VALUES ('bad')", db, options: 128).Succeeded);
 
-        // Neither evidence/r-sql-1/union-error-order nor evidence/r-par-1/err-union-bad-late-arm records mixed UNION / UNION ALL failing arms.
+        // evidence/r-q126-order-agg-union/union-all-row-failures-{accdb,mdb} (f23):
+        // mixed UNION / UNION ALL where the failing arm is in the distinct UNION prefix fails Open eagerly with ACE 3464.
         string[] mixedSqls =
         [
             "SELECT CLng(T) AS V FROM TX UNION ALL SELECT ID FROM L UNION SELECT ID FROM L",
@@ -306,7 +307,8 @@ public sealed unsafe class Wave122SqlPositionKeyLinkedSubqueryTests
             using SelectCursor? cur = SelectCursor.Open(plan!, db, ResultKind.Snapshot, out SqlFailure? openFail);
             Assert.Null(cur);
             Assert.NotNull(openFail);
-            Assert.Equal("NotModelled.UnionAllRowFailure", openFail!.NotModelled);
+            Assert.False(openFail!.IsNotModelled);
+            Assert.Equal(3464, openFail.Number);
         }
     }
 

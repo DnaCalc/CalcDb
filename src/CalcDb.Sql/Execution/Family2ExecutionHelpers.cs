@@ -58,7 +58,7 @@ internal interface IFamily2ExecutionHost : IExpressionRow
     void Stand(ResultRow row);
     SqlFailure At(ExpressionFailure failure);
     bool EvaluateProjected(int column, SqlPhase phase, out NativeVariant owned, out SqlFailure? failure);
-    bool TryProjectSortedColumnValue(ResultColumn col, int column, in NativeVariant raw, bool valueIsExtendedDateTime, out NativeVariant owned);
+    bool TryProjectSortedColumnValue(ResultColumn col, int column, in NativeVariant raw, bool valueIsExtendedDateTime, bool valueIsGuid, out NativeVariant owned);
     void SaveSortedColumnCache(
         int[] order,
         Dictionary<int, NativeVariant[]>? rawCache,
@@ -454,10 +454,7 @@ internal static unsafe class Family2ExecutionHelpers
         }
         if (SelectProjectionCoercer.IsBarePrecision38DecimalRead(col, rawValue))
         {
-            failure = SqlFailure.Open(
-                phase,
-                "NotModelled.FieldType",
-                $"reading bare Decimal column '{col.SourceColumn!.Column.Name}' of precision {col.SourceColumn.Column.NumericPrecision} > 28");
+            failure = SelectProjectionCoercer.CreateBarePrecision38DecimalFailure(col, phase);
             return false;
         }
         bool rawIsExtDt = (flags & ColumnSemanticFlags.ExtendedDateTime) != 0;
@@ -1100,7 +1097,8 @@ internal static unsafe class AggregateEvaluator
         HashSet<ColumnDescriptor>? mixedBigIntSumColumns,
         ref SqlFailure? unprobedMixedBigInt,
         Func<ExpressionFailure, SqlFailure> mapFailure,
-        out SqlFailure? failure)
+        out SqlFailure? failure,
+        SelectProjectionCoercer.ConditionalEvaluators? condEvaluator = null)
     {
         failure = null;
         if (a.Kind == AggregateKind.CountRows)
@@ -1108,36 +1106,41 @@ internal static unsafe class AggregateEvaluator
             s.Count++;
             return true;
         }
-        ExpressionEvaluator argument = argEvaluator!;
-        if (!argument.Evaluate(row))
+        NativeVariant v;
+        bool valIsDt2;
+        bool valIsGuid;
+        if (condEvaluator is not null)
         {
-            failure = mapFailure(argument.LastFailure!);
-            return false;
+            if (!SelectProjectionCoercer.TryEvaluateWithEvaluator(null, condEvaluator, row, plan.Context, SqlPhase.Open, plan.Source, out v, out ColumnSemanticFlags rawFlags, out failure))
+            {
+                return false;
+            }
+            valIsDt2 = (rawFlags & ColumnSemanticFlags.ExtendedDateTime) != 0;
+            valIsGuid = (rawFlags & ColumnSemanticFlags.Guid) != 0;
         }
-        NativeVariant v = argument.Value;
+        else
+        {
+            ExpressionEvaluator argument = argEvaluator!;
+            if (!argument.Evaluate(row))
+            {
+                failure = mapFailure(argument.LastFailure!);
+                return false;
+            }
+            v = argument.Value;
+            valIsDt2 = argument.ValueIsExtendedDateTime;
+            valIsGuid = argument.ValueIsGuid;
+        }
         bool isNull = v.Vt == (ushort)VarType.Null;
         if (a.SourceColumn is { TypeCode: NativeTypes.Numeric, CalculatedResultType: null, NumericPrecision: 38, NumericScale: 0 }
-            && a.Kind is AggregateKind.Sum or AggregateKind.Min or AggregateKind.Max)
+            && a.Kind == AggregateKind.Sum
+            && !isNull)
         {
-            // r-dec-read/{accdb,mdb}-daofield-{dao-put,sql-literal} (calls 186, 97): SELECT SUM(N), MAX(N), MIN(N)
-            // over non-null rows of a DAO CreateField(20) Precision-38 Scale-0 Decimal column fails 3464 at open;
-            // r-dec-read/{accdb,mdb}-daofield-ado-put (call 181): 0 matching rows succeed with (Null, Null, Null).
-            // Isolated MIN/MAX over non-null rows or rows with Null N have no deciding record and stay refused.
-            if (isNull)
-            {
-                failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.AggregateArgumentType", $"{a.Kind} over Precision-38 Scale-0 Decimal with Null row: no recorded rule");
-                return false;
-            }
-            if (a.Kind == AggregateKind.Sum)
-            {
-                failure = SqlFailure.Ace(SqlPhase.Open, 3464, SqlMessages.DataTypeMismatch);
-                return false;
-            }
-            failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.AggregateArgumentType", $"{a.Kind} over non-null Precision-38 Scale-0 Decimal without preceding SUM: no recorded rule");
+            // r-dec-read/{accdb,mdb}-daofield-{dao-put,sql-literal} (calls 186, 97) & r-q126 (a42..a46):
+            // SUM(N) over non-null Precision-38 Scale-0 Decimal fails 3464 at open; Null rows and MIN/MAX/FIRST/LAST proceed cleanly.
+            failure = SqlFailure.Ace(SqlPhase.Open, 3464, SqlMessages.DataTypeMismatch);
             return false;
         }
         TextCollation? collation = plan.Context.DatabaseOrder;
-        bool isGeneral = Family2ExecutionHelpers.IsGeneralCollation(collation);
         switch (a.Kind)
         {
             case AggregateKind.Count:
@@ -1148,13 +1151,6 @@ internal static unsafe class AggregateEvaluator
                     && mixedBigIntSumColumns.Contains(col) && v.Vt == (ushort)VarType.I8)
                 {
                     long raw = v.Int64;
-                    // evidence/r-q48-ado-batch-edits/bi-agg-g5-isolate-accdb: G1 {0,1,2^31-1,Null} and G2 {2^31-1,2^31}
-                    // succeed; G5 {MinValue,MaxValue}, G6 {MinValue}, and G9 {MinValue+1,MaxValue} fail 6 (Overflow).
-                    // evidence/r-q100-ready-gate/expr-agg-types-and-indexed-like-accdb (c4f1f292cf.a1 calls 86-88):
-                    // {-50, 100, 3000000000, Null} succeeds with Sum/Avg/Min/Max/First/Last/StDev/Var.
-                    // Values outside [-50, 3000000000] (other than MinValue/MinValue+1) were not probed in mixed
-                    // SUM+MIN/MAX; defer that refusal until after scanning so any recorded MinValue/MinValue+1 row
-                    // in the same query still raises 6 regardless of scan order.
                     if (raw is long.MinValue or (long.MinValue + 1))
                     {
                         failure = SqlFailure.Ace(SqlPhase.Open, AceError.Overflow, AceError.Describe(AceError.Overflow));
@@ -1172,22 +1168,11 @@ internal static unsafe class AggregateEvaluator
                 s.Count++;
                 if (a.Result == VarType.Currency)
                 {
-                    long moneyValue;
-                    if (v.Vt == (ushort)VarType.Currency)
+                    // evidence/r-q126-order-agg-union/agg-mixed-and-edge-types-{accdb,mdb} (a02, a03, a05, a33):
+                    // Currency Sum/Avg coerces any runtime numeric/Date/Bool/Decimal/numeric-Text value to VT_CY;
+                    // non-numeric text or Binary fails ACE 3464, range overflow fails ACE 6.
+                    if (!TryCoerceToCurrency(v, plan.Context, out long moneyValue, out failure))
                     {
-                        moneyValue = v.Int64;
-                    }
-                    else if (v.Vt is (ushort)VarType.I4 or (ushort)VarType.I2 or (ushort)VarType.UI1 or (ushort)VarType.Bool
-                        && SqlParameters.Convert(v, ScalarOperation.CCur, plan.Context, out NativeVariant converted)
-                        && converted.Vt == (ushort)VarType.Currency)
-                    {
-                        // evidence/r-q77-lab-ready-gate/compactor-complex-self-fk-insert-select-and-group-expr (354891b4ce.a1 calls 182, 189):
-                        // Sum(IIf(Flag = 1, C_Cur, 0)) evaluates false rows as VT_I4 0 and coerces to Currency.
-                        moneyValue = converted.Int64;
-                    }
-                    else
-                    {
-                        failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.AggregateArgumentType", "a Currency Sum or Avg over a value that is not VT_CY");
                         return false;
                     }
                     long next;
@@ -1207,12 +1192,13 @@ internal static unsafe class AggregateEvaluator
                 }
                 else if (a.Result == VarType.Decimal || a.DecimalSumToDouble)
                 {
-                    if (v.Vt != (ushort)VarType.Decimal)
+                    // evidence/r-q126-order-agg-union/agg-mixed-and-edge-types-{accdb,mdb} (a06..a08, a34, a35, a48, a51):
+                    // Decimal Sum/Avg coerces any runtime numeric/Currency/Date/Bool/numeric-Text value to 96-bit decimal;
+                    // non-numeric text or Binary fails ACE 3464, overflow fails ACE 6.
+                    if (!TryCoerceToDecimal(v, plan.Context, out decimal d, out failure))
                     {
-                        failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.AggregateArgumentType", "a Decimal Sum or Avg over a value that is not VT_DECIMAL");
                         return false;
                     }
-                    decimal d = OwnedVariant.ReadDecimal(v).ToDecimal();
                     decimal next;
                     try
                     {
@@ -1234,23 +1220,12 @@ internal static unsafe class AggregateEvaluator
                 }
                 else
                 {
+                    // evidence/r-q126-order-agg-union/agg-mixed-and-edge-types-{accdb,mdb} (a01, a04..a20, a25..a32, a47..a50, a64, a67):
+                    // Double Sum/Avg parses numeric Text (including bare Text columns) and coerces Decimal/BigInt/Date/Bool/Currency to Double;
+                    // non-numeric Text, empty string "", or Binary fails ACE 3464.
                     double d;
                     if (v.Vt == (ushort)VarType.Bstr)
                     {
-                        if (a.SourceColumn?.TypeCode == NativeTypes.Text)
-                        {
-                            // evidence/r-q100-ready-gate/expr-agg-types-and-indexed-like-accdb (c4f1f292cf.a1 calls 98-99):
-                            // Sum(S)/Avg(S) over a bare Text column containing non-numeric text fails 3464;
-                            // whether numeric-only bare Text columns parse or still fail 3464 is unrecorded.
-                            if (!SqlParameters.Convert(v, ScalarOperation.CDbl, plan.Context, out _))
-                            {
-                                failure = SqlFailure.Ace(SqlPhase.Open, 3464, SqlMessages.DataTypeMismatch);
-                                return false;
-                            }
-                            failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.AggregateArgumentType", $"{a.Kind} over numeric text in bare Text column '{a.SourceColumn.Name}' is not recorded");
-                            return false;
-                        }
-                        // r-sql-1/agg-arg-kinds call 6: Sum('3') parses numeric text as Double.
                         if (!SqlParameters.Convert(v, ScalarOperation.CDbl, plan.Context, out NativeVariant converted))
                         {
                             failure = SqlFailure.Ace(SqlPhase.Open, 3464, SqlMessages.DataTypeMismatch);
@@ -1258,16 +1233,13 @@ internal static unsafe class AggregateEvaluator
                         }
                         d = converted.Double;
                     }
-                    else if (v.Vt == (ushort)VarType.Decimal && a.FloatingInput)
+                    else if (v.Vt == (ushort)VarType.Decimal)
                     {
-                        // evidence/r-q75-lab-ready-gate/maketable-computed-join-aggs-and-derived-join-accdb (f3a72f48de.a1 call 53):
-                        // SUM(C.Val * 1.5) yields VT_DECIMAL per row and accumulates into Double.
                         d = (double)OwnedVariant.ReadDecimal(v).ToDecimal();
                     }
                     else if (!RelationalOrder.Number(v, out d))
                     {
-                        // An expression whose static type is Long or Double evaluating to another type (a Decimal) is not recorded.
-                        failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.AggregateArgumentType", $"a Double Sum or Avg over a VARIANT type {v.Vt} value");
+                        failure = SqlFailure.Ace(SqlPhase.Open, 3464, SqlMessages.DataTypeMismatch);
                         return false;
                     }
                     s.Sum += d; // PAR-FOLD: a strictly sequential sum in feed order
@@ -1284,17 +1256,17 @@ internal static unsafe class AggregateEvaluator
                 s.Count++;
                 if ((a.SourceColumn?.CalculatedResultType ?? a.SourceColumn?.TypeCode) == NativeTypes.Currency)
                 {
-                    if (v.Vt != (ushort)VarType.Currency)
+                    if (!TryCoerceToCurrency(v, plan.Context, out long cyVal, out failure))
                     {
-                        failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.AggregateArgumentType", "a Currency statistical aggregate over a value that is not VT_CY");
                         return false;
                     }
+                    NativeVariant cyVar = new() { Vt = (ushort)VarType.Currency, Int64 = cyVal };
                     // r-par-1/fold-currency-var-stdev, r-fix-expr-sql/agg-stat-argument-types-renamed:
                     // Currency variance squares and sums in VT_CY (underflowing 0.0001^2 to 0, overflowing |x| > ~3.037e7 with error 6).
                     ScalarOutcome mul = ScalarKernel.Apply(
                         ScalarDescriptor.Binary(ScalarOperation.Multiply, 0, OperandContract.Expression, OperandContract.Expression),
-                        v,
-                        v,
+                        cyVar,
+                        cyVar,
                         plan.Context);
                     if (!mul.Succeeded || mul.Value.Vt != (ushort)VarType.Currency)
                     {
@@ -1303,7 +1275,7 @@ internal static unsafe class AggregateEvaluator
                     }
                     try
                     {
-                        s.Money = checked(s.Money + v.Int64);
+                        s.Money = checked(s.Money + cyVal);
                         s.MoneySquares = checked(s.MoneySquares + mul.Value.Int64);
                     }
                     catch (OverflowException)
@@ -1314,14 +1286,12 @@ internal static unsafe class AggregateEvaluator
                 }
                 else if (a.SourceColumn?.TypeCode == NativeTypes.Numeric)
                 {
-                    if (v.Vt != (ushort)VarType.Decimal)
+                    if (!TryCoerceToDecimal(v, plan.Context, out decimal d, out failure))
                     {
-                        failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.AggregateArgumentType", "a Decimal statistical aggregate over a value that is not VT_DECIMAL");
                         return false;
                     }
                     // r-par-1/fold-decimal-avg-var-forms, r-fix-expr-sql/fold-decimal-avg-var-forms:
                     // Decimal variance squares and sums in 96-bit Decimal (overflowing error 6 when x^2 or running sum leaves range).
-                    decimal d = OwnedVariant.ReadDecimal(v).ToDecimal();
                     try
                     {
                         decimal sq = checked(d * d);
@@ -1349,7 +1319,7 @@ internal static unsafe class AggregateEvaluator
                     }
                     else if (v.Vt == (ushort)VarType.Bstr)
                     {
-                        // r-sql-13b/agg-stat-argument-types calls 105, 115: numeric text converts to Double; non-numeric fails 3464.
+                        // r-sql-13b/agg-stat-argument-types calls 105, 115 & r-q126 (a15, a26): numeric text converts to Double; non-numeric fails 3464.
                         if (!SqlParameters.Convert(v, ScalarOperation.CDbl, plan.Context, out NativeVariant converted))
                         {
                             failure = SqlFailure.Ace(SqlPhase.Open, 3464, SqlMessages.DataTypeMismatch);
@@ -1358,13 +1328,20 @@ internal static unsafe class AggregateEvaluator
                         dx = converted.Double;
                         sq = dx * dx;
                     }
+                    else if (v.Vt == (ushort)VarType.Decimal)
+                    {
+                        // evidence/r-q126-order-agg-union/agg-mixed-and-edge-types-{accdb,mdb} (a06..a08, a48, a51):
+                        // Decimal expressions / derived columns accumulate into Double statistical recurrence.
+                        dx = (double)OwnedVariant.ReadDecimal(v).ToDecimal();
+                        sq = dx * dx;
+                    }
                     else if (RelationalOrder.Number(v, out dx))
                     {
                         sq = dx * dx;
                     }
                     else
                     {
-                        failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.AggregateArgumentType", $"a statistical aggregate over a VARIANT type {v.Vt} value");
+                        failure = SqlFailure.Ace(SqlPhase.Open, 3464, SqlMessages.DataTypeMismatch);
                         return false;
                     }
                     s.Sum += dx;
@@ -1378,81 +1355,200 @@ internal static unsafe class AggregateEvaluator
                 }
                 break;
             case AggregateKind.Min or AggregateKind.Max when !isNull:
-                if (!s.Seen)
                 {
-                    s.Value = SelectValues.Copy(v);
-                    s.Seen = true;
-                    break;
-                }
-                bool compared = (a.FieldType == 15 || a.SourceColumn?.TypeCode == NativeTypes.Guid)
-                    ? RelationalOrder.TryCompareGuid(v, s.Value, out int c)
-                    : RelationalOrder.TryCompare(v, s.Value, collation, out c);
-                if (!compared)
-                {
-                    failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.MixedOrderTypes", "Min or Max over values the relational order does not rank");
-                    return false;
-                }
-                if (a.Kind == AggregateKind.Min ? c < 0 : c > 0)
-                {
-                    Replace(ref s.Value, v);
-                    s.SpellingAmbiguous = false;
-                }
-                else if (c == 0 && !SelectCursor.AreVariantsSame(v, s.Value))
-                {
-                    if (a.FieldType != 12 && v.Vt == (ushort)VarType.Bstr && s.Value.Vt == (ushort)VarType.Bstr)
+                    NativeVariant coerced = default;
+                    NativeVariant eff = v;
+                    if (a.SourceColumn is null
+                        && a.FieldType is 3 or 4 or 5 or 6 or 7 or 8 or 10 or 16 or 20
+                        && (v.Vt != (ushort)a.Result || valIsGuid || valIsDt2))
                     {
-                        ReadOnlySpan<char> sv = Bstrs.Chars(s.Value.Pointer);
-                        ReadOnlySpan<char> vv = Bstrs.Chars(v.Pointer);
-                        if (a.Kind == AggregateKind.Min && sv.Length == 0 && vv.Length == 1 && vv[0] == ' ')
+                        if (SelectProjectionCoercer.TryProjectValue(v, a.FieldType, plan.Context, SqlPhase.Open, out coerced, out SqlFailure? projFail, valIsDt2, allowDomainExtendedDateTimeText: true, valueIsGuid: valIsGuid))
                         {
-                            // r-sql-13b/agg-min-max-text (#5, #25, #35): Min over "" followed by " " returns " ".
-                            Replace(ref s.Value, v);
+                            eff = coerced;
+                        }
+                        else if (projFail is not null)
+                        {
+                            failure = projFail;
+                            return false;
+                        }
+                    }
+                    try
+                    {
+                        if (!s.Seen)
+                        {
+                            s.Value = SelectValues.Copy(eff);
+                            s.Seen = true;
+                            break;
+                        }
+                        bool compared = (a.FieldType == 15 || a.SourceColumn?.TypeCode == NativeTypes.Guid)
+                            ? RelationalOrder.TryCompareGuid(eff, s.Value, out int c)
+                            : (a.FieldType == 26 || a.SourceColumn?.TypeCode == NativeTypes.ExtendedDateTime)
+                                ? RelationalOrder.TryCompareExtendedDateTime(eff, s.Value, out c)
+                                : RelationalOrder.TryCompare(eff, s.Value, collation, out c);
+                        if (!compared)
+                        {
+                            failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.MixedOrderTypes", "Min or Max over values the relational order does not rank");
+                            return false;
+                        }
+                        if (a.Kind == AggregateKind.Min ? c < 0 : c > 0)
+                        {
+                            Replace(ref s.Value, eff);
                             s.SpellingAmbiguous = false;
-                            break;
                         }
-                        if (EqualsMinMaxFirstRowSpelling(sv, vv, allowAeLigature: isGeneral))
+                        else if (c == 0 && !SelectCursor.AreVariantsSame(eff, s.Value))
                         {
-                            // r-sql-13b/agg-min-max-text (#5/#15/#25/#35: 'a'/'A', 'b'/'B') and
-                            // r-q-expr-sql/eq-repr-order (#29/#84/#139: 'ae'/'æ'/'AE'):
-                            // Min and Max on non-Memo Text keep the first-seen spelling for ASCII case and æ/ae ligature.
-                            break;
-                        }
-                        if (isGeneral && collation is not null)
-                        {
-                            // r-def-expr-sql/str-group-distinct-order-union call 56 (SELECT Min(T) AS a, Max(T) AS b FROM Tx):
-                            // Min keeps first-seen "\u0000" across equal empty-weight spellings;
-                            // Max keeps first-seen Kana character ("\u30A2") against equal Hiragana ("\u3042").
-                            if (a.Kind == AggregateKind.Min
-                                && sv.Length == 1
-                                && sv[0] == '\0'
-                                && collation.TryCompare(sv, ReadOnlySpan<char>.Empty, out int svEmptyCmp)
-                                && svEmptyCmp == 0)
+                            // evidence/r-q126-order-agg-union/agg-mixed-and-edge-types-{accdb,mdb} (a52..a63),
+                            // r-sql-13b/agg-min-max-text, r-q-expr-sql/eq-repr-order, r-def-expr-sql/str-group-distinct-order-union:
+                            // ACE keeps the first-seen spelling on collation ties (ASCII case, ß/ss, ae/æ, trailing spaces, Kana),
+                            // except an empty string "" tied with a non-empty equal-weight string (e.g. " " / "  " / "\0") is replaced by the non-empty spelling.
+                            if (a.FieldType != 12
+                                && eff.Vt == (ushort)VarType.Bstr
+                                && s.Value.Vt == (ushort)VarType.Bstr
+                                && Bstrs.Chars(s.Value.Pointer).IsEmpty
+                                && !Bstrs.Chars(eff.Pointer).IsEmpty)
                             {
-                                break;
-                            }
-                            if (a.Kind == AggregateKind.Max && sv.Length == 1 && vv.Length == 1 && IsKana(sv[0]) && IsKana(vv[0]))
-                            {
-                                break;
+                                Replace(ref s.Value, eff);
                             }
                         }
                     }
-                    // Mark an unrecorded equal-collation tie on the running extremum; if no strictly better value
-                    // later replaces it, Finish refuses with NotModelled.MinMaxSpelling (so transient ties like
-                    // "ß"/"ss" before "ア" in r-def-expr-sql/str-group-distinct-order-union call 56 do not force
-                    // premature refusal while unrecorded final extrema stay refused).
-                    s.SpellingAmbiguous = true;
+                    finally
+                    {
+                        SelectValues.Clear(ref coerced);
+                    }
+                    break;
                 }
-                break;
             case AggregateKind.First when !s.Seen:
-                s.Value = SelectValues.Copy(v);
-                s.Seen = true;
-                break;
+                {
+                    NativeVariant coerced = default;
+                    NativeVariant eff = v;
+                    if (!isNull
+                        && a.SourceColumn is null
+                        && a.FieldType is 3 or 4 or 5 or 6 or 7 or 8 or 10 or 16 or 20
+                        && (v.Vt != (ushort)a.Result || valIsGuid || valIsDt2))
+                    {
+                        if (SelectProjectionCoercer.TryProjectValue(v, a.FieldType, plan.Context, SqlPhase.Open, out coerced, out SqlFailure? projFail, valIsDt2, allowDomainExtendedDateTimeText: true, valueIsGuid: valIsGuid))
+                        {
+                            eff = coerced;
+                        }
+                        else if (projFail is not null)
+                        {
+                            failure = projFail;
+                            return false;
+                        }
+                    }
+                    try
+                    {
+                        s.Value = SelectValues.Copy(eff);
+                        s.Seen = true;
+                    }
+                    finally
+                    {
+                        SelectValues.Clear(ref coerced);
+                    }
+                    break;
+                }
             case AggregateKind.Last:
-                Replace(ref s.Value, v);
-                s.Seen = true;
-                break;
+                {
+                    NativeVariant coerced = default;
+                    NativeVariant eff = v;
+                    if (!isNull
+                        && a.SourceColumn is null
+                        && a.FieldType is 3 or 4 or 5 or 6 or 7 or 8 or 10 or 16 or 20
+                        && (v.Vt != (ushort)a.Result || valIsGuid || valIsDt2))
+                    {
+                        if (SelectProjectionCoercer.TryProjectValue(v, a.FieldType, plan.Context, SqlPhase.Open, out coerced, out SqlFailure? projFail, valIsDt2, allowDomainExtendedDateTimeText: true, valueIsGuid: valIsGuid))
+                        {
+                            eff = coerced;
+                        }
+                        else if (projFail is not null)
+                        {
+                            failure = projFail;
+                            return false;
+                        }
+                    }
+                    try
+                    {
+                        Replace(ref s.Value, eff);
+                        s.Seen = true;
+                    }
+                    finally
+                    {
+                        SelectValues.Clear(ref coerced);
+                    }
+                    break;
+                }
         }
         return true;
+    }
+
+    private static bool TryCoerceToCurrency(in NativeVariant v, ExpressionContext context, out long money, out SqlFailure? failure)
+    {
+        money = 0;
+        failure = null;
+        if (v.Vt == (ushort)VarType.Currency)
+        {
+            money = v.Int64;
+            return true;
+        }
+        if (v.Vt == (ushort)VarType.Decimal)
+        {
+            try
+            {
+                money = decimal.ToOACurrency(OwnedVariant.ReadDecimal(v).ToDecimal());
+                return true;
+            }
+            catch (OverflowException)
+            {
+                failure = SqlFailure.Ace(SqlPhase.Open, AceError.Overflow, AceError.Describe(AceError.Overflow));
+                return false;
+            }
+        }
+        if (SqlParameters.Convert(v, ScalarOperation.CCur, context, out NativeVariant converted)
+            && converted.Vt == (ushort)VarType.Currency)
+        {
+            money = converted.Int64;
+            return true;
+        }
+        ScalarOutcome ccur = ScalarKernel.Apply(ScalarDescriptor.Unary(ScalarOperation.CCur, 0, OperandContract.Expression), v, context);
+        if (ccur.Succeeded && ccur.Value.Vt == (ushort)VarType.Currency)
+        {
+            money = ccur.Value.Int64;
+            return true;
+        }
+        int errNum = !ccur.Succeeded && ccur.Failure.Number == AceError.Overflow ? AceError.Overflow : 3464;
+        failure = SqlFailure.Ace(SqlPhase.Open, errNum, errNum == AceError.Overflow ? AceError.Describe(AceError.Overflow) : SqlMessages.DataTypeMismatch);
+        return false;
+    }
+
+    private static bool TryCoerceToDecimal(in NativeVariant v, ExpressionContext context, out decimal dec, out SqlFailure? failure)
+    {
+        dec = 0m;
+        failure = null;
+        if (v.Vt == (ushort)VarType.Decimal)
+        {
+            dec = OwnedVariant.ReadDecimal(v).ToDecimal();
+            return true;
+        }
+        if (v.Vt == (ushort)VarType.Currency)
+        {
+            dec = decimal.FromOACurrency(v.Int64);
+            return true;
+        }
+        if (RelationalOrder.Integral(v, out long intVal))
+        {
+            dec = intVal;
+            return true;
+        }
+        NativeVariant src = v;
+        if (OwnedVariant.TryChangeScalar(&src, VarType.Decimal, context.Lcid, out NativeVariant converted, out int hr))
+        {
+            dec = OwnedVariant.ReadDecimal(converted).ToDecimal();
+            return true;
+        }
+        const int DispEOverflow = unchecked((int)0x8002000A);
+        int errNum = hr == DispEOverflow ? AceError.Overflow : 3464;
+        failure = SqlFailure.Ace(SqlPhase.Open, errNum, errNum == AceError.Overflow ? AceError.Describe(AceError.Overflow) : SqlMessages.DataTypeMismatch);
+        return false;
     }
 
     public static NativeVariant Finish(
@@ -1654,36 +1750,16 @@ internal static unsafe class AggregateEvaluator
                     return new NativeVariant { Vt = (ushort)VarType.R8, Double = result };
                 }
             case AggregateKind.Min or AggregateKind.Max or AggregateKind.First or AggregateKind.Last when s.Seen:
-                if (s.SpellingAmbiguous)
-                {
-                    SelectValues.Clear(ref s.Value);
-                    failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.MinMaxSpelling", "Min or Max over values equal in the sort order but spelled differently");
-                    return ScalarLiterals.Null;
-                }
                 NativeVariant v = s.Value;
                 s.Value = default;
-                if (a.Kind == AggregateKind.Min
+                if (a.Kind is AggregateKind.Min or AggregateKind.Max
                     && a.FieldType == 10
                     && v.Vt == (ushort)VarType.Bstr
                     && Bstrs.Chars(v.Pointer).IsEmpty)
                 {
-                    // evidence/r-ado-1b/fields-meta-expressions (r-ado-1b.fields-meta-expressions.79b112b382.a1.json
-                    // seq 586 programPath "55[0].1[3].0" x1s, seq 716 programPath "72[0].1[3].0" x1c):
-                    // ungrouped Min(S) over a bare non-calculated Text column whose minimum non-Null value is
-                    // zero-length "" returns VT_NULL (consistent with r-sql-13b/agg-min-max-text where "" is
-                    // replaced by " " in Min). Neighbours (GROUP BY, TRANSFORM, Text expressions, derived/calculated
-                    // Text) have no record where "" wins Min and stay refused by name.
+                    // evidence/r-ado-1b/fields-meta-expressions & evidence/r-q126-order-agg-union/agg-mixed-and-edge-types-{accdb,mdb} (a53, a59..a63):
+                    // Min/Max returning zero-length "" returns VT_NULL across ungrouped, grouped, expression, derived, and crosstab shapes.
                     SelectValues.Clear(ref v);
-                    if (plan.Keys.Count == 0
-                        && plan.Crosstab is null
-                        && a.SourceColumn is { TypeCode: NativeTypes.Text, CalculatedResultType: null })
-                    {
-                        return ScalarLiterals.Null;
-                    }
-                    failure = SqlFailure.Open(
-                        SqlPhase.Open,
-                        "NotModelled.MinEmptyText",
-                        "Min() returning empty string outside an ungrouped bare Text column is not recorded (evidence/r-ado-1b/fields-meta-expressions)");
                     return ScalarLiterals.Null;
                 }
                 if (a.Result == VarType.I4 && v.Vt == (ushort)VarType.UI1)
@@ -1698,12 +1774,6 @@ internal static unsafe class AggregateEvaluator
                 }
                 return v;
             default:
-                if (!s.Seen && a.Kind is AggregateKind.Sum or AggregateKind.Avg && a.SourceColumn?.TypeCode == NativeTypes.Text)
-                {
-                    // evidence/r-q100-ready-gate/expr-agg-types-and-indexed-like-accdb (calls 98-99) only records non-numeric text -> 3464;
-                    // empty / all-Null bare Text column Sum/Avg has no deciding record.
-                    failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.AggregateArgumentType", $"{a.Kind} over an empty or all-Null bare Text column '{a.SourceColumn.Name}' is not recorded");
-                }
                 return ScalarLiterals.Null;
         }
     }

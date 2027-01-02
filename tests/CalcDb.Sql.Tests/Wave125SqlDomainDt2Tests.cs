@@ -235,8 +235,11 @@ public sealed unsafe class Wave125SqlDomainDt2Tests
             Assert.Equal("x", Bstrs.Chars(v1.Pointer).ToString());
 
             Assert.Equal(MoveOutcome.Moved, cur.MoveNext());
-            Assert.False(cur.Read(0, out _, out SqlFailure? rf2));
-            Assert.Equal("NotModelled.ExtendedDateTimeProjection", rf2?.NotModelled);
+            // evidence/r-q126-order-agg-union/mixed-order-group-distinct-accdb (m48):
+            // IIf(cond, Text, DateTime2) projects DATETIME2 as Text formatted "MM/dd/yyyy HH:mm:ss.fffffff".
+            Assert.True(cur.Read(0, out NativeVariant v2, out SqlFailure? rf2), rf2?.ToString());
+            Assert.Equal((ushort)VarType.Bstr, v2.Vt);
+            Assert.Matches(@"^\d{2}/\d{2}/\d{4} \d{2}:\d{2}:\d{2}\.\d{7}$", Bstrs.Chars(v2.Pointer).ToString());
         }
 
         using (BoundSelect? plan = BoundSelect.Prepare("SELECT ID FROM T WHERE ID = 5 ORDER BY IIf(ID = 1, 'x', D)", db, out SqlFailure? bf))

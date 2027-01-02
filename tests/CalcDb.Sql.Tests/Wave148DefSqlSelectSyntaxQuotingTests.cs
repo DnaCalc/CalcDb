@@ -169,8 +169,10 @@ public sealed unsafe class Wave148DefSqlSelectSyntaxQuotingTests
         AssertRowCount(db, "SELECT T, Count(*) AS c FROM Tx GROUP BY T ORDER BY T", 18);
         AssertRowCount(db, "SELECT M, Count(*) AS c FROM Tx GROUP BY M", 18);
         AssertRowCount(db, "SELECT Min(T) AS a, Max(T) AS b FROM Tx", 1);
-        AssertNotModelled(db, "SELECT Max(T) AS hi FROM Tx WHERE ID IN (14, 15)", "NotModelled.MinMaxSpelling");
-        AssertNotModelled(db, "SELECT Min(T) AS lo FROM Tx WHERE ID IN (32, 33)", "NotModelled.MinMaxSpelling");
+        // evidence/r-q126-order-agg-union/agg-mixed-and-edge-types-{accdb,mdb} (a54..a58):
+        // Min/Max on equal-collation spellings preserve first-seen spelling cleanly.
+        AssertRowCount(db, "SELECT Max(T) AS hi FROM Tx WHERE ID IN (14, 15)", 1);
+        AssertRowCount(db, "SELECT Min(T) AS lo FROM Tx WHERE ID IN (32, 33)", 1);
         AssertRowCount(db, "SELECT DISTINCT T FROM Tx ORDER BY T", 18);
         AssertRowCount(db, "SELECT DISTINCT M FROM Tx", 18);
         AssertRowCount(db, "SELECT T FROM Tx UNION SELECT T FROM Tx ORDER BY 1", 18);

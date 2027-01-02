@@ -45,7 +45,10 @@ public sealed class StreamAggregateOp : IPhysicalOperator
     private bool _allowGroupByAllLengths;
     private SqlFailure? _unprobedMixedBigInt;
     private ExpressionEvaluator[]? _keyEvaluators;
+    private SelectProjectionCoercer.ConditionalEvaluators?[]? _keyCondEvaluators;
     private ExpressionEvaluator?[]? _aggArgEvaluators;
+    private SelectProjectionCoercer.ConditionalEvaluators?[]? _aggCondEvaluators;
+    private bool _condEvaluatorsInitialized;
     private ExpressionEvaluator? _havingEvaluator;
     private bool _opened;
     private bool _disposed;
@@ -222,11 +225,18 @@ public sealed class StreamAggregateOp : IPhysicalOperator
 
             if (keys > 0)
             {
+                if (!_condEvaluatorsInitialized)
+                {
+                    _keyCondEvaluators = HashAggregateOp.CreateKeyConditionalEvaluators(_bound);
+                    _aggCondEvaluators = HashAggregateOp.CreateAggConditionalEvaluators(_bound);
+                    _condEvaluatorsInitialized = true;
+                }
                 if (!HashAggregateOp.EvaluateGroupKeys(
                         _bound,
                         _evalRow!,
                         keys,
                         _keyEvaluators ??= HashAggregateOp.CreateKeyEvaluators(_bound),
+                        _keyCondEvaluators,
                         _probeKeys!,
                         _allowGroupByAllLengths,
                         allowDerivedBaseMemo: false,
@@ -271,9 +281,15 @@ public sealed class StreamAggregateOp : IPhysicalOperator
                         _hasActiveGroup = true;
                         BindRow(inputRow);
                         _aggArgEvaluators ??= HashAggregateOp.CreateAggArgEvaluators(_bound);
+                        if (!_condEvaluatorsInitialized)
+                        {
+                            _keyCondEvaluators = HashAggregateOp.CreateKeyConditionalEvaluators(_bound);
+                            _aggCondEvaluators = HashAggregateOp.CreateAggConditionalEvaluators(_bound);
+                            _condEvaluatorsInitialized = true;
+                        }
                         for (int a = 0; a < aggregates.Count; a++)
                         {
-                            if (!AggregateEvaluator.Step(_bound, _evalRow!, aggregates[a], _aggArgEvaluators[a], ref _currentStates![a], _mixedBigIntSumColumns, ref _unprobedMixedBigInt, mapFail, out failure))
+                            if (!AggregateEvaluator.Step(_bound, _evalRow!, aggregates[a], _aggArgEvaluators[a], ref _currentStates![a], _mixedBigIntSumColumns, ref _unprobedMixedBigInt, mapFail, out failure, _aggCondEvaluators?[a]))
                             {
                                 if (completedRow is not null)
                                 {
@@ -305,9 +321,15 @@ public sealed class StreamAggregateOp : IPhysicalOperator
 
             // Step current input row into active group's accumulators.
             _aggArgEvaluators ??= HashAggregateOp.CreateAggArgEvaluators(_bound);
+            if (!_condEvaluatorsInitialized)
+            {
+                _keyCondEvaluators = HashAggregateOp.CreateKeyConditionalEvaluators(_bound);
+                _aggCondEvaluators = HashAggregateOp.CreateAggConditionalEvaluators(_bound);
+                _condEvaluatorsInitialized = true;
+            }
             for (int a = 0; a < aggregates.Count; a++)
             {
-                if (!AggregateEvaluator.Step(_bound, _evalRow!, aggregates[a], _aggArgEvaluators[a], ref _currentStates![a], _mixedBigIntSumColumns, ref _unprobedMixedBigInt, mapFail, out failure))
+                if (!AggregateEvaluator.Step(_bound, _evalRow!, aggregates[a], _aggArgEvaluators[a], ref _currentStates![a], _mixedBigIntSumColumns, ref _unprobedMixedBigInt, mapFail, out failure, _aggCondEvaluators?[a]))
                 {
                     ReleasePhysicalRowValues(ref inputRow);
                     ClearCurrentGroup();
@@ -441,8 +463,13 @@ public sealed class StreamAggregateOp : IPhysicalOperator
     {
         SelectProjectionCoercer.DisposeEvaluators(_keyEvaluators);
         _keyEvaluators = null;
+        HashAggregateOp.DisposeConditionalEvaluators(_keyCondEvaluators);
+        _keyCondEvaluators = null;
         SelectProjectionCoercer.DisposeEvaluators(_aggArgEvaluators);
         _aggArgEvaluators = null;
+        HashAggregateOp.DisposeConditionalEvaluators(_aggCondEvaluators);
+        _aggCondEvaluators = null;
+        _condEvaluatorsInitialized = false;
         _havingEvaluator?.Dispose();
         _havingEvaluator = null;
         ClearCurrentGroup();

@@ -3,6 +3,7 @@ using CalcDb.Format;
 using CalcDb.Isam;
 using CalcDb.Sql.Planning;
 using CalcDb.Values;
+using CalcDb.Values.Scalar;
 
 namespace CalcDb.Sql.Execution;
 
@@ -31,6 +32,7 @@ public sealed class DerivedScopeOp : IPhysicalOperator, IKnownRowCountOperator
     private readonly IReadOnlyList<NativeVariant?>? _explicitParameters;
     private readonly bool _emitTupleRowIds;
     private readonly int _totalSources;
+    private readonly bool _propagateUnionRowFailures;
 
     private SelectCursor? _childCursor;
     private List<NativeVariant[]>? _materializedRows;
@@ -41,6 +43,8 @@ public sealed class DerivedScopeOp : IPhysicalOperator, IKnownRowCountOperator
     private long _streamIndex;
     private bool _childUnordered;
     private bool _lastRowUnordered;
+    private SqlFailure? _lastRowUnionMoveFailure;
+    private UnionRowFailureDetail? _lastRowUnionFailureDetail;
     private bool _eof;
     private bool _disposed;
 
@@ -56,7 +60,8 @@ public sealed class DerivedScopeOp : IPhysicalOperator, IKnownRowCountOperator
         bool materializeAllAtOpen = true,
         IReadOnlyList<NativeVariant?>? explicitParameters = null,
         bool emitTupleRowIds = false,
-        int totalSources = 1)
+        int totalSources = 1,
+        bool propagateUnionRowFailures = false)
     {
         ArgumentNullException.ThrowIfNull(metadata);
         ArgumentNullException.ThrowIfNull(innerSelect);
@@ -72,7 +77,12 @@ public sealed class DerivedScopeOp : IPhysicalOperator, IKnownRowCountOperator
         _explicitParameters = explicitParameters;
         _emitTupleRowIds = emitTupleRowIds;
         _totalSources = Math.Max(1, totalSources);
+        _propagateUnionRowFailures = propagateUnionRowFailures;
     }
+
+    internal SqlFailure? LastRowUnionMoveFailure => _lastRowUnionMoveFailure;
+
+    internal UnionRowFailureDetail? LastRowUnionFailureDetail => _lastRowUnionFailureDetail;
 
     public PhysicalPlanNode Metadata { get; }
 
@@ -296,13 +306,25 @@ public sealed class DerivedScopeOp : IPhysicalOperator, IKnownRowCountOperator
         }
 
         bool[]? referenced = _referencedColumns;
+        _lastRowUnionMoveFailure = null;
+        _lastRowUnionFailureDetail = null;
         while (!child.Eof)
         {
+            SqlFailure? rowUnionMoveFail = null;
+            UnionRowFailureDetail? rowUnionFailDetail = null;
             if (child.FetchFailure is { } fetch)
             {
-                failure = fetch;
-                row = default;
-                return PullStatus.Failure;
+                if (_propagateUnionRowFailures && child.CurrentUnionRowMoveFailure is { } unionMove)
+                {
+                    rowUnionMoveFail = unionMove;
+                    rowUnionFailDetail = child.CurrentUnionRowFailureDetail;
+                }
+                else
+                {
+                    failure = fetch;
+                    row = default;
+                    return PullStatus.Failure;
+                }
             }
             bool thisRowUnordered = false;
             bool rowDeleted = false;
@@ -347,6 +369,8 @@ public sealed class DerivedScopeOp : IPhysicalOperator, IKnownRowCountOperator
 
             long idx = _streamIndex++;
             _lastRowUnordered = thisRowUnordered;
+            _lastRowUnionMoveFailure = rowUnionMoveFail;
+            _lastRowUnionFailureDetail = rowUnionFailDetail;
             _childUnordered |= thisRowUnordered;
             RowId rid = EncodeDerivedRowId(idx);
             if (_emitTupleRowIds)
@@ -474,6 +498,16 @@ public sealed class DerivedScopeOp : IPhysicalOperator, IKnownRowCountOperator
             sourceName: plan.Sources[0].ScopeName,
             contract: Family3ExecutionHelpers.DefaultSyntheticContract);
 
+        bool propagateUnionRowFailures = host is IFamily4ExecutionHost
+            && !host.IsSubquery
+            && plan.Order.Count == 0
+            && !plan.Grouped
+            && plan.Predicate == SelectPredicate.All
+            && plan.Top is not { Percent: true }
+            && sub.IsUnion
+            && sub.Order.Count == 0
+            && sub.ArmAll.All(static all => all);
+
         using var op = new DerivedScopeOp(
             meta,
             sub,
@@ -484,7 +518,8 @@ public sealed class DerivedScopeOp : IPhysicalOperator, IKnownRowCountOperator
             skipDeletedRows: host.SkipDeletedRows,
             trackUnordered: true,
             materializeAllAtOpen: false,
-            explicitParameters: host.CopyNullableParameters());
+            explicitParameters: host.CopyNullableParameters(),
+            propagateUnionRowFailures: propagateUnionRowFailures);
 
         var ctx = new PhysicalExecutionContext(
             host.Database,
@@ -507,6 +542,7 @@ public sealed class DerivedScopeOp : IPhysicalOperator, IKnownRowCountOperator
         bool derivedUnordered = false;
         List<NativeVariant> derivedSlots = host.DerivedSlots;
         int derivedWidth = host.DerivedWidth;
+        IFamily4ExecutionHost? f4Host = host as IFamily4ExecutionHost;
 
         while (true)
         {
@@ -531,12 +567,71 @@ public sealed class DerivedScopeOp : IPhysicalOperator, IKnownRowCountOperator
             }
 
             var row = new ResultRow(default, -1, roots.Count, derivedIdx);
-            if (host.WhereRow(row, out failure) is not bool keep)
+            SqlFailure? rowUnionFail = propagateUnionRowFailures ? op.LastRowUnionMoveFailure : null;
+            bool? whereResult;
+            if (rowUnionFail is not null && plan.Where is not null)
+            {
+                UnionRowFailureDetail? detail = op.LastRowUnionFailureDetail;
+                if (detail is null)
+                {
+                    failure = rowUnionFail with { Phase = SqlPhase.Open };
+                    return null;
+                }
+                for (int c = 0; c < detail.ColumnFailed.Length; c++)
+                {
+                    if (detail.ColumnFailed[c]
+                        && plan.Where.UsesSlotInRange(BoundSelect.DerivedSlot0 + c, BoundSelect.DerivedSlot0 + c + 1))
+                    {
+                        // Outer WHERE references a column whose expression failed on this UNION ALL row:
+                        // do not evaluate WHERE against the nulled row and silently mask the failure.
+                        failure = detail.Underlying with { Phase = SqlPhase.Open };
+                        return null;
+                    }
+                }
+                int baseSlot = derivedIdx * derivedWidth;
+                if (anyReferenced)
+                {
+                    for (int c = 0; c < derivedWidth; c++)
+                    {
+                        derivedSlots[baseSlot + c] = detail.SurvivingValues[c];
+                    }
+                }
+                try
+                {
+                    whereResult = host.WhereRow(row, out failure);
+                }
+                finally
+                {
+                    if (anyReferenced)
+                    {
+                        for (int c = 0; c < derivedWidth; c++)
+                        {
+                            derivedSlots[baseSlot + c] = ScalarLiterals.Null;
+                        }
+                    }
+                }
+            }
+            else
+            {
+                whereResult = host.WhereRow(row, out failure);
+            }
+            if (whereResult is not bool keep)
             {
                 return null;
             }
             if (keep)
             {
+                if (rowUnionFail is not null && f4Host is not null)
+                {
+                    if (roots.Count == 0)
+                    {
+                        // Row 0 failure in Snapshot/Dynaset UNION ALL fails Open eagerly (never silently stored at index 0).
+                        failure = (op.LastRowUnionFailureDetail?.Underlying ?? rowUnionFail) with { Phase = SqlPhase.Open };
+                        return null;
+                    }
+                    f4Host.UnionRowMoveFailures ??= [];
+                    f4Host.UnionRowMoveFailures[roots.Count] = rowUnionFail;
+                }
                 derivedUnordered |= op.LastRowUnordered;
                 roots.Add(row);
             }

@@ -369,18 +369,19 @@ public sealed class Wave139QueryDefUnionDelIdentityTests
                 vals6);
         }
 
-        // Gate 4 Finding 5: unrecorded ordered distinct Yes/No + Null shapes (DESC, multi-column) refuse cleanly.
-        foreach (string unrecordedUnionSql in new[]
+        // evidence/r-q126-order-agg-union/union-types-core-{accdb,mdb} (u49, u50):
+        // DESC and multi-column ordered distinct Yes/No + Null UNIONs keep Null distinct through ORDER BY then project False.
+        foreach (string orderedYesNoSql in new[]
         {
             "SELECT Flag AS F FROM A UNION SELECT Null FROM B WHERE Id = 2 ORDER BY 1 DESC",
             "SELECT Id, Flag AS F FROM A UNION SELECT Id, Null FROM B WHERE Id = 2 ORDER BY 1",
         })
         {
-            using BoundSelect? planU = BoundSelect.Prepare(unrecordedUnionSql, db, out SqlFailure? bfU);
+            using BoundSelect? planU = BoundSelect.Prepare(orderedYesNoSql, db, out SqlFailure? bfU);
             Assert.Null(bfU);
             using SelectCursor? curU = SelectCursor.Open(planU!, db, ResultKind.Snapshot, null, out SqlFailure? ofU);
-            Assert.Null(curU);
-            Assert.Equal("NotModelled.UnionType", ofU?.NotModelled);
+            Assert.Null(ofU);
+            Assert.NotNull(curU);
         }
 
         // Gate 4 Finding 3: whitespace after '.' in PARAMETERS path fails ACE 3139.

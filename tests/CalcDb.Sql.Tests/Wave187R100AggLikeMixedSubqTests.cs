@@ -85,13 +85,21 @@ public sealed class Wave187R100AggLikeMixedSubqTests
         Assert.Null(BoundSelect.Prepare("SELECT StDevP(Bin) AS x FROM A", db1, out SqlFailure? sdpBinFail));
         Assert.Equal(3464, sdpBinFail?.Number);
 
-        // Sum(Text) / Avg(Text) over numeric-only Text stays refused at open as NotModelled.AggregateArgumentType
-        // (only non-numeric -> ACE 3464 is recorded in c4f1f292cf.a1 calls 98-99).
+        // evidence/r-q126-order-agg-union/agg-mixed-and-edge-types-{accdb,mdb} (a25, a26):
+        // Sum(Text) / Avg(Text) over numeric-only bare Text columns parse as Double (Field.Type 7, Size 8).
         Assert.True(ActionExecutor.Execute("CREATE TABLE TN (ID LONG PRIMARY KEY, S TEXT(20))", db1, DbFailOnError).Succeeded);
         Assert.True(ActionExecutor.Execute("INSERT INTO TN VALUES (1, '10')", db1, DbFailOnError).Succeeded);
         Assert.True(ActionExecutor.Execute("INSERT INTO TN VALUES (2, '20')", db1, DbFailOnError).Succeeded);
-        AssertOpenNotModelled(db1, "SELECT Sum(S) AS x FROM TN", "NotModelled.AggregateArgumentType");
-        AssertOpenNotModelled(db1, "SELECT Avg(S) AS x FROM TN", "NotModelled.AggregateArgumentType");
+        using (BoundSelect? sumTxt = BoundSelect.Prepare("SELECT Sum(S) AS total, Avg(S) AS avgVal FROM TN", db1, out SqlFailure? stBind))
+        {
+            Assert.Null(stBind);
+            using SelectCursor? stCur = SelectCursor.Open(sumTxt!, db1, ResultKind.Snapshot, out SqlFailure? stOpen);
+            Assert.Null(stOpen);
+            Assert.True(stCur!.Read(0, out NativeVariant sVal, out _));
+            Assert.True(stCur.Read(1, out NativeVariant aVal, out _));
+            Assert.Equal(30.0, sVal.Double);
+            Assert.Equal(15.0, aVal.Double);
+        }
 
         // Indexed NOT LIKE / LIKE Null unrecorded neighbours: ANSI-92 / ALIKE, consecutive '**', non-ASCII patterns.
         AssertPrepareNotModelled(db1, "SELECT ID FROM SA WHERE S NOT LIKE 'a**'", "NotModelled.IndexedLike");
@@ -115,7 +123,8 @@ public sealed class Wave187R100AggLikeMixedSubqTests
         AssertPrepareNotModelled(db4, "SELECT DISTINCT * FROM (SELECT G FROM DM) AS Sub", "NotModelled.FieldType");
         AssertPrepareNotModelled(db4, "SELECT DISTINCT V FROM (SELECT Switch(ID=1, 10, ID=4, Null) AS V FROM MO) AS Sub", "NotModelled.FieldType");
 
-        // Switch mixed non-text Binary projection with unrecorded Currency arm and Text+Double+Null stay NotModelled.ExpressionFieldType.
+        // Switch mixed non-text Binary projection with unrecorded Currency arm stays NotModelled.ExpressionFieldType;
+        // Text+Double+Null Switch now binds as Text (Field.Type 10) per r-q126 (m07, m25).
         using (BoundSelect? curPlan = BoundSelect.Prepare("SELECT ID, Switch(ID=1, 10, ID=2, CCur(5), ID=4, Null) AS V FROM MO ORDER BY 2, ID", db4, out SqlFailure? curBindFail))
         {
             Assert.Null(curBindFail);
@@ -128,8 +137,7 @@ public sealed class Wave187R100AggLikeMixedSubqTests
         {
             Assert.Null(dblBindFail);
             Assert.NotNull(dblTextPlan);
-            Assert.Equal(ColumnTypeRule.NotModelled, dblTextPlan!.Columns[1].TypeRule);
-            Assert.Equal("NotModelled.ExpressionFieldType", dblTextPlan.Columns[1].TypeOpen);
+            Assert.Equal(10, dblTextPlan!.Columns[1].FieldType);
         }
     }
 

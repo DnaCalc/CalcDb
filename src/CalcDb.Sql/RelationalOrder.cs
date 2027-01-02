@@ -129,6 +129,11 @@ public static unsafe class RelationalOrder
                 order = ((Int128)x * 10_000).CompareTo((Int128)b.Int64);
                 return true;
             }
+            if (b.Vt == (ushort)VarType.Decimal)
+            {
+                order = ((decimal)x).CompareTo(OwnedVariant.ReadDecimal(b).ToDecimal());
+                return true;
+            }
             if (FloatDouble(b, out double qd))
             {
                 order = CompareInt64ToDouble(x, qd);
@@ -148,6 +153,11 @@ public static unsafe class RelationalOrder
                 order = ((Int128)a.Int64).CompareTo((Int128)y * 10_000);
                 return true;
             }
+            if (b.Vt == (ushort)VarType.Decimal)
+            {
+                order = decimal.FromOACurrency(a.Int64).CompareTo(OwnedVariant.ReadDecimal(b).ToDecimal());
+                return true;
+            }
             if (FloatDouble(b, out double qd))
             {
                 order = CompareCurrencyToDouble(a.Int64, qd);
@@ -155,11 +165,31 @@ public static unsafe class RelationalOrder
             }
             return false;
         }
-        if (a.Vt == (ushort)VarType.Decimal && b.Vt == (ushort)VarType.Decimal)
+        if (a.Vt == (ushort)VarType.Decimal)
         {
-            // evidence/r-q51-codecs-props-compact/dec-desc-keys-accdb, dec-desc-keys-mdb: ORDER BY DECIMAL(18,4) ASC/DESC.
-            order = OwnedVariant.ReadDecimal(a).ToDecimal().CompareTo(OwnedVariant.ReadDecimal(b).ToDecimal());
-            return true;
+            decimal da = OwnedVariant.ReadDecimal(a).ToDecimal();
+            if (b.Vt == (ushort)VarType.Decimal)
+            {
+                // evidence/r-q51-codecs-props-compact/dec-desc-keys-accdb, dec-desc-keys-mdb: ORDER BY DECIMAL(18,4) ASC/DESC.
+                order = da.CompareTo(OwnedVariant.ReadDecimal(b).ToDecimal());
+                return true;
+            }
+            if (Integral(b, out long y))
+            {
+                order = da.CompareTo((decimal)y);
+                return true;
+            }
+            if (b.Vt == (ushort)VarType.Currency)
+            {
+                order = da.CompareTo(decimal.FromOACurrency(b.Int64));
+                return true;
+            }
+            if (FloatDouble(b, out double qd))
+            {
+                order = CompareDecimalToDouble(da, qd);
+                return true;
+            }
+            return false;
         }
         if (a.Vt == (ushort)(VarType.Array | VarType.UI1) && b.Vt == (ushort)(VarType.Array | VarType.UI1))
         {
@@ -197,6 +227,11 @@ public static unsafe class RelationalOrder
             if (b.Vt == (ushort)VarType.Currency)
             {
                 order = -CompareCurrencyToDouble(b.Int64, p);
+                return true;
+            }
+            if (b.Vt == (ushort)VarType.Decimal)
+            {
+                order = -CompareDecimalToDouble(OwnedVariant.ReadDecimal(b).ToDecimal(), p);
                 return true;
             }
             if (!FloatDouble(b, out double q))
@@ -428,6 +463,140 @@ public static unsafe class RelationalOrder
             }
         }
         return neg ? -magCmp : magCmp;
+    }
+
+    /// <summary>
+    /// Exact mathematical comparison of a 96-bit <see cref="decimal"/> against an IEEE 754 <see cref="double"/>
+    /// without lossy narrowing, preserving <c>negNaN &lt; -Inf &lt; -0.0 &lt; 0 == +0.0 &lt; +Inf &lt; posNaN</c>
+    /// (<c>evidence/r-q126-order-agg-union/mixed-order-group-distinct-{accdb,mdb}</c>).
+    /// </summary>
+    internal static int CompareDecimalToDouble(decimal dec, double d)
+    {
+        if (double.IsNaN(d))
+        {
+            return double.IsNegative(d) ? 1 : -1;
+        }
+        if (double.IsInfinity(d))
+        {
+            return double.IsNegativeInfinity(d) ? 1 : -1;
+        }
+        if (d == 0.0)
+        {
+            if (dec < 0m)
+            {
+                return -1;
+            }
+            if (dec > 0m)
+            {
+                return 1;
+            }
+            return double.IsNegative(d) ? 1 : 0;
+        }
+
+        ulong bits = BitConverter.DoubleToUInt64Bits(d);
+        bool neg = (bits >> 63) != 0;
+        if (dec <= 0m && !neg)
+        {
+            return -1;
+        }
+        if (dec >= 0m && neg)
+        {
+            return 1;
+        }
+
+        int biasedExp = (int)((bits >> 52) & 0x7FF);
+        ulong frac = bits & 0x000F_FFFF_FFFF_FFFFul;
+        ulong m;
+        int e;
+        if (biasedExp == 0)
+        {
+            m = frac;
+            e = -1074;
+        }
+        else
+        {
+            m = frac | (1ul << 52);
+            e = biasedExp - 1075;
+        }
+
+        decimal absDec = Math.Abs(dec);
+        decimal intDec = decimal.Truncate(absDec);
+        DecimalValue intDv = DecimalValue.FromDecimal(intDec);
+        UInt128 intPart = ((UInt128)intDv.High32 << 64) | intDv.Low64;
+        decimal fracDec = absDec - intDec;
+
+        int magCmp;
+        if (e >= 0)
+        {
+            // |d| = m * 2^e is an exact positive integer.
+            if (e >= 96)
+            {
+                // m >= 2^52 => m * 2^e >= 2^148 > 2^96 > decimal.MaxValue.
+                magCmp = -1;
+            }
+            else if (e >= 75)
+            {
+                // m * 2^e >= 2^127 > 2^96 > decimal.MaxValue.
+                magCmp = -1;
+            }
+            else
+            {
+                UInt128 dInt = (UInt128)m << e;
+                int intCmp = intPart.CompareTo(dInt);
+                magCmp = intCmp != 0 ? intCmp : (fracDec > 0m ? 1 : 0);
+            }
+        }
+        else
+        {
+            int shift = -e;
+            ulong dIntPart = shift >= 64 ? 0ul : m >> shift;
+            int intCmp = intPart.CompareTo(dIntPart);
+            if (intCmp != 0)
+            {
+                magCmp = intCmp;
+            }
+            else
+            {
+                ulong dFracBits = shift >= 64 ? m : (m & ((1ul << shift) - 1ul));
+                if (fracDec == 0m)
+                {
+                    magCmp = dFracBits == 0ul ? 0 : -1;
+                }
+                else if (dFracBits == 0ul)
+                {
+                    magCmp = 1;
+                }
+                else
+                {
+                    DecimalValue fracDv = DecimalValue.FromDecimal(fracDec);
+                    UInt128 scaledFrac = ((UInt128)fracDv.High32 << 64) | fracDv.Low64;
+                    int scale = fracDv.Scale;
+                    if (shift <= 32 && scale <= 18)
+                    {
+                        UInt128 lhs = scaledFrac << shift;
+                        UInt128 rhs = (UInt128)dFracBits * Pow10UInt128(scale);
+                        magCmp = lhs.CompareTo(rhs);
+                    }
+                    else
+                    {
+                        BigInteger lhs = (BigInteger)scaledFrac << shift;
+                        BigInteger rhs = (BigInteger)dFracBits * BigInteger.Pow(10, scale);
+                        magCmp = lhs.CompareTo(rhs);
+                    }
+                }
+            }
+        }
+        return neg ? -magCmp : magCmp;
+
+        static UInt128 Pow10UInt128(int scale)
+        {
+            UInt128 p = 1;
+            for (int i = 0; i < scale; i++)
+            {
+                p *= 10;
+            }
+            return p;
+        }
     }
 
     /// <summary>A numeric value as a double (integers, Single, Double, Date, Currency); false for other types.</summary>

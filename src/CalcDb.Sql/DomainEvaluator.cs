@@ -37,6 +37,7 @@ internal static unsafe class DomainEvaluator
         public ExpressionProgram? ExprProgram { get; init; }
         public ExpressionProgram? CriteriaProgram { get; init; }
         public int? ExprFieldType { get; init; }
+        public bool ExprCoerceToText { get; init; }
         public byte? BareColumnNativeType { get; init; }
         public string? BareColumnName { get; init; }
         public bool ExprIsBareGuid { get; init; }
@@ -529,6 +530,7 @@ internal static unsafe class DomainEvaluator
                             ExprProgram = plan.ExprProgram,
                             CriteriaProgram = plan.CriteriaProgram,
                             ExprFieldType = plan.ExprFieldType,
+                            ExprCoerceToText = plan.ExprCoerceToText,
                             BareColumnNativeType = bareNative,
                             BareColumnName = bareColDesc?.Name,
                             ExprIsBareGuid = bareNative == NativeTypes.Guid,
@@ -721,7 +723,7 @@ internal static unsafe class DomainEvaluator
             return false;
         }
 
-        var acc = new DomainAccumulator(function, isCountStar, exprIsGuid, exprIsDt2, effectiveContext.DatabaseOrder, site);
+        var acc = new DomainAccumulator(function, isCountStar, exprIsGuid, exprIsDt2, exprIsBareField: true, effectiveContext.DatabaseOrder, site);
         try
         {
             while (!cursor.Eof)
@@ -790,7 +792,13 @@ internal static unsafe class DomainEvaluator
         using ExpressionEvaluator? critEval = cached.CriteriaProgram?.CreateEvaluator();
         using ExpressionEvaluator? exprEval = isCountStar ? null : cached.ExprProgram?.CreateEvaluator();
 
-        var acc = new DomainAccumulator(function, isCountStar, cached.ExprIsBareGuid, cached.ExprIsDt2, effectiveContext.DatabaseOrder, site);
+        bool cachedIsBareField = cached.ExprProgram?.BareField is not null;
+        int? cachedTargetFieldType = !cachedIsBareField
+            && function is DomainFunction.DMin or DomainFunction.DMax
+            && (cached.ExprFieldType == 10 || cached.ExprCoerceToText)
+                ? 10
+                : null;
+        var acc = new DomainAccumulator(function, isCountStar, cached.ExprIsBareGuid, cached.ExprIsDt2, cachedIsBareField, effectiveContext.DatabaseOrder, site);
         try
         {
             for (RowId? rid = reader.Scan.Next(null); rid is { } r; rid = reader.Scan.Next(r))
@@ -839,7 +847,25 @@ internal static unsafe class DomainEvaluator
                 }
                 bool valIsGuid = exprEval.ValueIsGuid || cached.ExprIsBareGuid;
                 bool valIsDt2 = exprEval.ValueIsExtendedDateTime || cached.ExprIsDt2;
-                if (!acc.AddValue(exprEval.Value, valIsGuid, valIsDt2, out bool done, out failure))
+                NativeVariant coerced = default;
+                NativeVariant evalVal = exprEval.Value;
+                if (cachedTargetFieldType == 10
+                    && evalVal.Vt is not (ushort)VarType.Null and not (ushort)VarType.Empty
+                    && Execution.SelectProjectionCoercer.TryProjectValue(evalVal, 10, effectiveContext, SqlPhase.Read, out coerced, out _, valIsDt2))
+                {
+                    evalVal = coerced;
+                }
+                bool added;
+                bool done;
+                try
+                {
+                    added = acc.AddValue(evalVal, valIsGuid, valIsDt2, out done, out failure);
+                }
+                finally
+                {
+                    SelectValues.Clear(ref coerced);
+                }
+                if (!added)
                 {
                     return false;
                 }
@@ -887,9 +913,15 @@ internal static unsafe class DomainEvaluator
             && BoundSelect.EffectiveType(dt2Col) == NativeTypes.ExtendedDateTime)
             || plan.ExprFieldType == 26;
 
+        bool exprIsBareField = plan.ExprProgram?.BareField is not null;
+        int? exprTargetFieldType = !exprIsBareField
+            && function is DomainFunction.DMin or DomainFunction.DMax
+            && (plan.ExprFieldType == 10 || plan.ExprCoerceToText)
+                ? 10
+                : null;
         using ExpressionEvaluator? critEval = plan.CriteriaProgram?.CreateEvaluator();
         using ExpressionEvaluator? exprEval = isCountStar ? null : plan.ExprProgram?.CreateEvaluator();
-        var acc = new DomainAccumulator(function, isCountStar, exprIsBareGuid, exprIsDt2, effectiveContext.DatabaseOrder, site);
+        var acc = new DomainAccumulator(function, isCountStar, exprIsBareGuid, exprIsDt2, exprIsBareField, effectiveContext.DatabaseOrder, site);
         try
         {
             for (RowId? rid = reader.Scan.Next(null); rid is { } r; rid = reader.Scan.Next(r))
@@ -940,7 +972,25 @@ internal static unsafe class DomainEvaluator
                 }
                 bool valIsGuid = exprEval.ValueIsGuid || exprIsBareGuid;
                 bool valIsDt2 = exprEval.ValueIsExtendedDateTime || exprIsDt2;
-                if (!acc.AddValue(exprEval.Value, valIsGuid, valIsDt2, out bool done, out failure))
+                NativeVariant coerced = default;
+                NativeVariant evalVal = exprEval.Value;
+                if (exprTargetFieldType == 10
+                    && evalVal.Vt is not (ushort)VarType.Null and not (ushort)VarType.Empty
+                    && Execution.SelectProjectionCoercer.TryProjectValue(evalVal, 10, effectiveContext, SqlPhase.Read, out coerced, out _, valIsDt2))
+                {
+                    evalVal = coerced;
+                }
+                bool added;
+                bool done;
+                try
+                {
+                    added = acc.AddValue(evalVal, valIsGuid, valIsDt2, out done, out failure);
+                }
+                finally
+                {
+                    SelectValues.Clear(ref coerced);
+                }
+                if (!added)
                 {
                     return false;
                 }
@@ -969,6 +1019,7 @@ internal static unsafe class DomainEvaluator
         bool isCountStar,
         bool exprIsGuid,
         bool exprIsDt2,
+        bool exprIsBareField,
         TextCollation? collation,
         int site) : IDisposable
     {
@@ -1077,10 +1128,11 @@ internal static unsafe class DomainEvaluator
                     {
                         return true;
                     }
-                    if (!valIsGuid && !valIsDt2 && val.Vt == (ushort)VarType.Bstr && Bstrs.Chars(val.Pointer).IsEmpty)
+                    if (exprIsBareField && !valIsGuid && !valIsDt2 && val.Vt == (ushort)VarType.Bstr && Bstrs.Chars(val.Pointer).IsEmpty)
                     {
                         // r-def-expr-sql/expr-domain-aggregate-values call 162: DMin('S', 'Dm') skips empty string "" and returns " pad ".
                         // b2-domain-complex-types.a1.json calls 159/254 C19-C20: DMin/DMax over all-"" rows return VT_NULL.
+                        // Expression DMin (r-q126 m39: DMin("IIf(Id<=2, CLng, CTxt)", "TAll")) lets "" win and convert to VT_NULL at FinalizeResult.
                         return true;
                     }
                     if (!_seen)
@@ -1197,6 +1249,19 @@ internal static unsafe class DomainEvaluator
                     {
                         result = ScalarLiterals.Null;
                         isExtendedDateTime = exprIsDt2;
+                        return true;
+                    }
+                    if (!exprIsBareField
+                        && function is DomainFunction.DMin or DomainFunction.DMax
+                        && !_bestIsGuid
+                        && !_bestIsDt2
+                        && _best.Vt == (ushort)VarType.Bstr
+                        && Bstrs.Chars(_best.Pointer).IsEmpty)
+                    {
+                        // evidence/r-q126-order-agg-union/mixed-order-group-distinct-{accdb,mdb} (m39):
+                        // DMin/DMax over a mixed Text expression whose winning extremum is "" returns VT_NULL.
+                        SelectValues.Clear(ref _best);
+                        result = ScalarLiterals.Null;
                         return true;
                     }
                     if (_bestIsGuid)

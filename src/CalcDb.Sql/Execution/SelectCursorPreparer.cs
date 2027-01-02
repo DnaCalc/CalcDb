@@ -58,6 +58,8 @@ internal sealed unsafe class SelectCursorPreparer(
 
     private bool _topExpandedTies;
     private Dictionary<int, SqlFailure>? _unionRowMoveFailures;
+    private Dictionary<int, UnionRowFailureDetail>? _unionRowFailureDetails;
+    private Dictionary<(int Row, int Col), SqlFailure>? _unionCellReadFailures;
     private readonly List<NativeVariant> _slots = [];
     private readonly List<NativeVariant> _derivedSlots = [];
     private readonly List<NativeVariant[]>?[]? _joinedDerived = plan.Sources.Count > 1 && plan.Sources.Any(static s => s.Subquery is not null) ? new List<NativeVariant[]>[plan.Sources.Count] : null;
@@ -144,7 +146,7 @@ internal sealed unsafe class SelectCursorPreparer(
     void IFamily2ExecutionHost.Stand(ResultRow row) => Stand(row);
     SqlFailure IFamily2ExecutionHost.At(ExpressionFailure f) => At(f);
     bool IFamily2ExecutionHost.EvaluateProjected(int column, SqlPhase phase, out NativeVariant owned, out SqlFailure? failure) => EvaluateProjected(column, phase, out owned, out failure);
-    bool IFamily2ExecutionHost.TryProjectSortedColumnValue(ResultColumn col, int column, in NativeVariant raw, bool valueIsExtendedDateTime, out NativeVariant owned) => TryProjectSortedColumnValue(col, column, raw, valueIsExtendedDateTime, out owned);
+    bool IFamily2ExecutionHost.TryProjectSortedColumnValue(ResultColumn col, int column, in NativeVariant raw, bool valueIsExtendedDateTime, bool valueIsGuid, out NativeVariant owned) => TryProjectSortedColumnValue(col, column, raw, valueIsExtendedDateTime, valueIsGuid, out owned);
     void IFamily2ExecutionHost.SaveSortedColumnCache(int[] order, Dictionary<int, NativeVariant[]>? rawCache, Dictionary<int, NativeVariant[]>? projectedCache, Dictionary<int, bool[]>? projectedValid) => SaveSortedColumnCache(order, rawCache, projectedCache, projectedValid);
     void IFamily2ExecutionHost.ClearSortedColumnCache() => ClearSortedColumnCache();
     void IFamily2ExecutionHost.AddUndecidedRun(int start, int count, string reason) => _runs.Add((start, count, reason));
@@ -223,6 +225,8 @@ internal sealed unsafe class SelectCursorPreparer(
     bool[]? IFamily4ExecutionHost.ObservableColumns => observableColumns;
     int? IFamily4ExecutionHost.DerivedRowLimit => derivedRowLimit;
     Dictionary<int, SqlFailure>? IFamily4ExecutionHost.UnionRowMoveFailures { get => _unionRowMoveFailures; set => _unionRowMoveFailures = value; }
+    Dictionary<int, UnionRowFailureDetail>? IFamily4ExecutionHost.UnionRowFailureDetails { get => _unionRowFailureDetails; set => _unionRowFailureDetails = value; }
+    Dictionary<(int Row, int Col), SqlFailure>? IFamily4ExecutionHost.UnionCellReadFailures { get => _unionCellReadFailures; set => _unionCellReadFailures = value; }
     IReadOnlyList<ResultColumn> IFamily4ExecutionHost.RuntimeColumns { get => _columns; set => _columns = value; }
     NativeVariant[]? IFamily4ExecutionHost.PivotCells { get => _pivotCells; set => _pivotCells = value; }
     int IFamily4ExecutionHost.RowHeadingCount { get => _rowHeadingCount; set => _rowHeadingCount = value; }
@@ -327,6 +331,15 @@ internal sealed unsafe class SelectCursorPreparer(
             {
                 SelectValues.Clear(ref _pivotCells[i]);
             }
+        }
+        if (_unionRowFailureDetails is not null)
+        {
+            foreach (UnionRowFailureDetail detail in _unionRowFailureDetails.Values)
+            {
+                detail.Dispose();
+            }
+            _unionRowFailureDetails.Clear();
+            _unionRowFailureDetails = null;
         }
     }
 
@@ -818,7 +831,7 @@ internal sealed unsafe class SelectCursorPreparer(
         }
     }
 
-    private bool TryProjectSortedColumnValue(ResultColumn col, int column, in NativeVariant raw, bool valueIsExtendedDateTime, out NativeVariant owned)
+    private bool TryProjectSortedColumnValue(ResultColumn col, int column, in NativeVariant raw, bool valueIsExtendedDateTime, bool valueIsGuid, out NativeVariant owned)
     {
         owned = default;
         if (SelectProjectionCoercer.IsBarePrecision38DecimalRead(col, raw))
@@ -827,7 +840,7 @@ internal sealed unsafe class SelectCursorPreparer(
         }
         if (col.Origin == ColumnOrigin.Expression)
         {
-            if (SelectProjectionCoercer.TryProjectValue(raw, _types[column], plan.Context, SqlPhase.Read, out NativeVariant projected, out SqlFailure? projFailure, valueIsExtendedDateTime, col.IsExtendedDateTimeIIf, allowDomainExtendedDateTimeText: col.IsDomainFunctionCall))
+            if (SelectProjectionCoercer.TryProjectValue(raw, _types[column], plan.Context, SqlPhase.Read, out NativeVariant projected, out SqlFailure? projFailure, valueIsExtendedDateTime, col.IsExtendedDateTimeIIf, allowDomainExtendedDateTimeText: true, valueIsGuid: valueIsGuid))
             {
                 owned = projected;
                 return true;
@@ -910,11 +923,8 @@ internal sealed unsafe class SelectCursorPreparer(
         bool rawIsExtDt = (rawFlags & ColumnSemanticFlags.ExtendedDateTime) != 0;
         if (SelectProjectionCoercer.IsBarePrecision38DecimalRead(col, rawValue))
         {
-            // Keep non-Null bare Precision-38 reads at NotModelled.FieldType across DISTINCT/GROUP BY/subqueries/Ambiguous too.
-            failure = SqlFailure.Open(
-                phase,
-                "NotModelled.FieldType",
-                $"reading bare Decimal column '{col.SourceColumn!.Column.Name}' of precision {col.SourceColumn.Column.NumericPrecision} > 28");
+            // Keep non-Null bare Precision-38 reads at NotModelled across DISTINCT/GROUP BY/subqueries/Ambiguous too.
+            failure = SelectProjectionCoercer.CreateBarePrecision38DecimalFailure(col, phase);
             return false;
         }
         if (col.Origin == ColumnOrigin.Expression)
@@ -1434,6 +1444,8 @@ internal sealed unsafe class SelectCursorPreparer(
             StreamIndex = streamIndex,
             StreamCandidates = streamCandidates,
             UnionRowMoveFailures = _unionRowMoveFailures,
+            UnionRowFailureDetails = _unionRowFailureDetails,
+            UnionCellReadFailures = _unionCellReadFailures,
             ExecutionOptions = executionOptions,
             ExecutedCoveringIndexScan = _executedCoveringIndexScan,
             ExecutedFamily1Pipeline = _executedFamily1Pipeline,

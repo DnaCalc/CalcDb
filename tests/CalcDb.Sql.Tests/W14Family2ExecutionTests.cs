@@ -737,8 +737,8 @@ public sealed unsafe class W14Family2ExecutionTests
             }
         }
 
-        // 5a-2: Spilled group with persistent SpellingAmbiguous == true decodes cleanly (NOT CorruptAggregateAccumulator)
-        // and surfaces NotModelled.MinMaxSpelling at Finish.
+        // 5a-2: Spilled group with equal-collation spellings ('ß' then 'ss') decodes cleanly and preserves
+        // first-seen spelling 'ß' (evidence/r-q126-order-agg-union/agg-mixed-and-edge-types-{accdb,mdb} a56).
         const string ambigSql = "SELECT Grp, Max(Word) AS Best FROM SpellAmbig GROUP BY Grp";
         using (BoundSelect bound = BoundSelect.Prepare(ambigSql, db, out SqlFailure? bindFail)!)
         {
@@ -755,9 +755,9 @@ public sealed unsafe class W14Family2ExecutionTests
             using (op!)
             {
                 var ctx = new PhysicalExecutionContext(db, bound, ResultKind.Snapshot, executionOptions: spillOpts);
-                Assert.False(op!.Open(ctx, out SqlFailure? openFail));
-                Assert.NotNull(openFail);
-                Assert.Equal("NotModelled.MinMaxSpelling", openFail!.NotModelled);
+                List<string[]> rows = DrainOperatorValues(op!, ctx);
+                Assert.Equal(45, rows.Count);
+                Assert.Equal(["1", "ß"], rows[0]);
             }
         }
     }

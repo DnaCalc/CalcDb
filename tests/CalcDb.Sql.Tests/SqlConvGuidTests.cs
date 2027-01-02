@@ -85,13 +85,20 @@ public sealed unsafe class SqlConvGuidTests
             Assert.Equal(15, guidGroup!.Columns[0].FieldType);
         }
 
+        // evidence/r-q126-order-agg-union/union-types-core-{accdb,mdb} (u22): GUID UNION GUID binds as Type 15, Size 16.
+        using (BoundSelect? guidUnion = BoundSelect.Prepare("SELECT G FROM T UNION SELECT G FROM T", db, out SqlFailure? guFail))
+        {
+            Assert.Null(guFail);
+            Assert.Equal(15, guidUnion!.Columns[0].FieldType);
+            Assert.Equal(16, guidUnion.Columns[0].Size);
+        }
+
         // Unrecorded GUID shapes stay refused by name.
         (string Sql, string Expected)[] refused =
         [
             ("SELECT G & 'x' FROM T", "NotModelled.FieldType"),
             ("SELECT G = '{guid {00000000-0000-0000-0000-000000000000}}' FROM T", "NotModelled.FieldType"),
             ("SELECT G Is Null FROM T", "NotModelled.FieldType"),
-            ("SELECT G FROM T UNION SELECT G FROM T", "NotModelled.UnionType"),
             ("SELECT G FROM (SELECT G FROM T) AS S", "NotModelled.FieldType"),
             ("SELECT (SELECT G FROM T WHERE ID = 1) FROM T", "NotModelled.FieldType"),
         ];
@@ -265,10 +272,20 @@ public sealed unsafe class SqlConvGuidTests
         }
         Assert.Equal([(short)-1, (short)0], vals);
 
-        // Mixed UNION / UNION ALL over Yes/No with later Null stays refused by name.
+        // evidence/r-q126-order-agg-union/union-types-core-{accdb,mdb} (u52):
+        // Mixed UNION / UNION ALL over Yes/No with later Null projects Field.Type 1, Size 1 and returns [-1, 0, -1].
         using BoundSelect? mixed = BoundSelect.Prepare("SELECT y AS v FROM Ut UNION SELECT Null FROM One UNION ALL SELECT y FROM Ut", db, out SqlFailure? mixedFail);
-        Assert.Null(mixed);
-        Assert.Equal("NotModelled.UnionType", mixedFail?.NotModelled);
+        Assert.Null(mixedFail);
+        Assert.Equal(1, mixed!.Columns[0].FieldType);
+        Assert.Equal(1, mixed.Columns[0].Size);
+        using SelectCursor? mixedCur = SelectCursor.Open(mixed, db, ResultKind.Snapshot, out SqlFailure? mixedOpen);
+        Assert.Null(mixedOpen);
+        var mixedVals = new List<short>();
+        for (MoveOutcome m = mixedCur!.MoveFirst(); m == MoveOutcome.Moved; m = mixedCur.MoveNext())
+        {
+            mixedVals.Add((short)ReadVal(mixedCur, 0).Int64);
+        }
+        Assert.Equal([(short)-1, (short)0, (short)-1], mixedVals);
     }
 
     [Fact]

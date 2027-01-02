@@ -89,15 +89,27 @@ public sealed unsafe class Wave86SqlUnionMemoTxnTests
             Assert.Equal(expected, ReadSingleColumnText(qExpr, plan));
         }
 
-        // Unprobed neighbours refuse cleanly with NotModelled.UnionType:
-        // (1) explicit ORDER BY on Null-first raw-bytes-as-text;
-        AssertOpenNotModelled(accdb, "SELECT Null AS v FROM L UNION SELECT id FROM L ORDER BY v", "NotModelled.UnionType");
-        // (2) multiple non-Null Double rows (ordering unprobed);
-        AssertOpenNotModelled(accdb, "SELECT Null AS v FROM L UNION SELECT d FROM N", "NotModelled.UnionType");
-        // (3) Byte / Integer / Single / Memo Null-first distinct UNION;
-        AssertBindNotModelled(accdb, "SELECT Null AS v FROM L UNION SELECT m FROM S", "NotModelled.UnionType");
-        // (4) multiple non-Null Long rows including a negative value (sign ordering unprobed).
-        AssertOpenNotModelled(accdb, "SELECT Null AS v FROM L UNION SELECT -id FROM L", "NotModelled.UnionType");
+        // evidence/r-q126-order-agg-union/union-types-core-{accdb,mdb} (u40..u48):
+        // (1) explicit ORDER BY on Null-first raw-bytes-as-text fails ACE 3464;
+        AssertOpenAceError(accdb, "SELECT Null AS v FROM L UNION SELECT id FROM L ORDER BY v", 3464);
+        // (2) multiple non-Null Double rows & negative Long rows execute and project raw-bytes Text (10, 255);
+        using (BoundSelect pDbl = Prepare(accdb, "SELECT Null AS v FROM L UNION SELECT d FROM N"))
+        {
+            Assert.Equal(10, pDbl.Columns[0].FieldType);
+            Assert.Equal(255, pDbl.Columns[0].Size);
+            Assert.NotEmpty(ReadSingleColumnText(accdb, pDbl));
+        }
+        using (BoundSelect pMemo = Prepare(accdb, "SELECT Null AS v FROM L UNION SELECT m FROM S"))
+        {
+            Assert.Equal(12, pMemo.Columns[0].FieldType);
+            Assert.Equal(0, pMemo.Columns[0].Size);
+        }
+        using (BoundSelect pNeg = Prepare(accdb, "SELECT Null AS v FROM L UNION SELECT -id FROM L"))
+        {
+            Assert.Equal(10, pNeg.Columns[0].FieldType);
+            Assert.Equal(255, pNeg.Columns[0].Size);
+            Assert.NotEmpty(ReadSingleColumnText(accdb, pNeg));
+        }
     }
 
     [Fact]
@@ -159,22 +171,36 @@ public sealed unsafe class Wave86SqlUnionMemoTxnTests
         Assert.Equal([11, 10, 2, 1], ReadSingleColumnInts(db, "SELECT TOP 2 id AS v FROM L UNION SELECT TOP 2 rid FROM R ORDER BY v DESC"));
         Assert.Equal([1], ReadSingleColumnInts(db, "SELECT TOP 1 v FROM (SELECT id AS v FROM L UNION ALL SELECT id FROM L)"));
 
-        // Unprobed neighbours stay refused with NotModelled.UnionAllRowFailure:
-        // (1) MoveLast / MovePrevious / Move on a UNION ALL containing a failing row;
+        // evidence/r-q126-order-agg-union/union-all-row-failures-{accdb,mdb} (f24..f34):
+        // (1) MoveLast stops on the first failing row with ACE 3071 (EOF = False, Value = Null);
+        //     MovePrevious skips failing rows; Move(+2) stops at failing row with 3071.
         using (BoundSelect plan = Prepare(db, "SELECT CLng(t) AS v FROM TX UNION ALL SELECT id FROM L"))
         using (SelectCursor cur = OpenSnapshot(db, plan))
         {
-            Assert.Equal(MoveOutcome.NotSupported, cur.MoveLast());
-            Assert.Equal("NotModelled.UnionAllRowFailure", cur.FetchFailure?.NotModelled);
-            Assert.Equal(MoveOutcome.NotSupported, cur.MovePrevious());
-            Assert.Equal("NotModelled.UnionAllRowFailure", cur.FetchFailure?.NotModelled);
-            Assert.Equal(MoveOutcome.NotSupported, cur.Move(2));
-            Assert.Equal("NotModelled.UnionAllRowFailure", cur.FetchFailure?.NotModelled);
+            Assert.Equal(MoveOutcome.Moved, cur.MoveLast());
+            Assert.Equal(3071, cur.FetchFailure?.Number);
+            Assert.False(cur.Eof);
+            Assert.Equal(MoveOutcome.Moved, cur.MovePrevious());
+            Assert.Null(cur.FetchFailure);
+            Assert.Equal(MoveOutcome.Moved, cur.Move(2));
+            Assert.Equal(3071, cur.FetchFailure?.Number);
         }
-        // (2) derived-table UNION ALL under outer Snapshot TOP N stops before an unreached failing late arm
-        //     (r-par-1/err-union-bad-late-arm #93), while TOP N reaching the failing arm stays NotModelled.UnionAllRowFailure;
+        // (2) derived-table UNION ALL under outer Snapshot TOP 1 stops before late arm; TOP 10 opens and delivers 3071 on MoveNext.
         Assert.Equal([1], ReadSingleColumnInts(db, "SELECT TOP 1 v FROM (SELECT id AS v FROM L UNION ALL SELECT CLng(t) FROM TX)"));
-        AssertOpenNotModelled(db, "SELECT TOP 10 v FROM (SELECT id AS v FROM L UNION ALL SELECT CLng(t) FROM TX)", "NotModelled.UnionAllRowFailure");
+        using (BoundSelect top10 = Prepare(db, "SELECT TOP 10 v FROM (SELECT id AS v FROM L UNION ALL SELECT CLng(t) FROM TX)"))
+        using (SelectCursor cur10 = OpenSnapshot(db, top10))
+        {
+            bool saw3071 = false;
+            for (MoveOutcome m = cur10.MoveFirst(); m == MoveOutcome.Moved; m = cur10.MoveNext())
+            {
+                if (cur10.FetchFailure is { Number: 3071 })
+                {
+                    saw3071 = true;
+                    break;
+                }
+            }
+            Assert.True(saw3071);
+        }
         // (3) UNION ALL with ORDER BY materializes all arms at open and fails ACE 3464 (r-par-1/err-union-bad-late-arm #71).
         AssertOpenAceError(db, "SELECT id AS v FROM L UNION ALL SELECT CLng(t) FROM TX ORDER BY v", 3464);
     }

@@ -229,16 +229,10 @@ public sealed class StaticFieldTypeTests
     [InlineData("SELECT pImplicit * 1 AS v FROM T")]
     [InlineData("SELECT IIf(True, Null, Null) AS v FROM T")]
     [InlineData("SELECT IIf(True, CInt(1), CInt(2)) AS v FROM T")]
-    [InlineData("SELECT IIf(True, CCur(1), 'a') AS v FROM T")]
     [InlineData("SELECT IIf(True, 1.5, 2.5) AS v FROM T")]
     [InlineData("SELECT Choose(1, 1.5) AS v FROM T")]
     [InlineData("SELECT IIf(True, MemoCol, 1) AS v FROM T")]
     [InlineData("SELECT IIf(True, MemoCol, D) AS v FROM T")]
-    [InlineData("SELECT Choose(1, Y, 1, 'a') AS v FROM T")]
-    [InlineData("SELECT Choose(1, Y, 'a', 1) AS v FROM T")]
-    [InlineData("SELECT Choose(1, CInt(1), 1, 1.5) AS v FROM T")]
-    [InlineData("SELECT Choose(1, CInt(1), 1.5, 1) AS v FROM T")]
-    [InlineData("SELECT Choose(1, CByte(1), 1, 'a') AS v FROM T")]
     public void Unrecorded_combinations_stay_named(string sql)
     {
         using BoundSelect plan = Prepare(sql);
@@ -246,6 +240,21 @@ public sealed class StaticFieldTypeTests
         Assert.Null(col.FieldType);
         Assert.Equal(ColumnTypeRule.NotModelled, col.TypeRule);
         Assert.Equal("NotModelled.ExpressionFieldType", col.TypeOpen);
+    }
+
+    [Theory]
+    [InlineData("SELECT IIf(True, CCur(1), 'a') AS v FROM T", 10)]
+    [InlineData("SELECT Choose(1, Y, 1, 'a') AS v FROM T", 10)]
+    [InlineData("SELECT Choose(1, Y, 'a', 1) AS v FROM T", 10)]
+    [InlineData("SELECT Choose(1, CInt(1), 1, 1.5) AS v FROM T", 7)]
+    [InlineData("SELECT Choose(1, CInt(1), 1.5, 1) AS v FROM T", 7)]
+    [InlineData("SELECT Choose(1, CByte(1), 1, 'a') AS v FROM T", 10)]
+    public void Multi_arm_conditionals_resolve_r_q126_static_field_types(string sql, int expectedType)
+    {
+        // evidence/r-q126-order-agg-union/mixed-order-group-distinct-{accdb,mdb} (m08, m25, m26).
+        using BoundSelect plan = Prepare(sql);
+        ResultColumn col = Assert.Single(plan.Columns);
+        Assert.Equal(expectedType, col.FieldType);
     }
 
     [Theory]
@@ -478,6 +487,10 @@ public sealed class StaticFieldTypeTests
     [InlineData("SELECT Min(Txt & '') AS v FROM T", 10, 0)]
     [InlineData("SELECT Max(Txt & '') AS v FROM T", 10, 0)]
     [InlineData("SELECT Avg(C) AS v FROM T", 5, 8)]
+    [InlineData("SELECT First(Len(Txt)) AS v FROM T", 4, 4)]
+    [InlineData("SELECT Last(CDbl(D)) AS v FROM T", 7, 8)]
+    [InlineData("SELECT Sum(CDate(Txt)) AS v FROM T", 7, 8)]
+    [InlineData("SELECT Sum(Abs(L)) AS v FROM T", 7, 8)]
     public void Aggregates_over_expressions_take_the_recorded_result_type(string sql, int expectedType, int expectedSize)
     {
         using BoundSelect plan = Prepare(sql);
@@ -488,15 +501,9 @@ public sealed class StaticFieldTypeTests
     }
 
     /// <summary>
-    /// W-06 (agg-types): kind and type pairs no record shows stay named: First and Last of an expression,
-    /// Sum of a Date expression, an expression with no identified static type, and an expression
-    /// over a parameter (Avg/Min/Max of Currency expressions bind as Type 5 per r-q76-lab-ready-gate).
+    /// W-06 (agg-types): expressions over undeclared parameters or with unknown static types stay named.
     /// </summary>
     [Theory]
-    [InlineData("SELECT First(Len(Txt)) AS v FROM T")]
-    [InlineData("SELECT Last(CDbl(D)) AS v FROM T")]
-    [InlineData("SELECT Sum(CDate(Txt)) AS v FROM T")]
-    [InlineData("SELECT Sum(Abs(L)) AS v FROM T")]
     [InlineData("SELECT Sum(L * p) AS v FROM T")]
     public void Unrecorded_aggregates_over_expressions_stay_named(string sql)
     {
