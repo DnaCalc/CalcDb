@@ -681,8 +681,8 @@ public sealed unsafe partial class DualTypeLibAndRegistrationSwitcherTests
         XDocument ownDoc = XDocument.Load(Path.Combine(root, "src", "CalcDb.Com", "deploy", "CalcDb.Own.manifest"));
         XDocument compatDoc = XDocument.Load(Path.Combine(root, "src", "CalcDb.Com", "deploy", "CalcDb.Compat.manifest"));
 
-        Assert.Equal("1.4.1.0", (string?)ownDoc.Root?.Element(asm + "assemblyIdentity")?.Attribute("version"));
-        Assert.Equal("1.4.1.0", (string?)compatDoc.Root?.Element(asm + "assemblyIdentity")?.Attribute("version"));
+        Assert.Equal("1.4.2.0", (string?)ownDoc.Root?.Element(asm + "assemblyIdentity")?.Attribute("version"));
+        Assert.Equal("1.4.2.0", (string?)compatDoc.Root?.Element(asm + "assemblyIdentity")?.Attribute("version"));
 
         Dictionary<Guid, (string ProgId, string Description)> ownManifest = ownDoc
             .Descendants(asm + "comClass")
