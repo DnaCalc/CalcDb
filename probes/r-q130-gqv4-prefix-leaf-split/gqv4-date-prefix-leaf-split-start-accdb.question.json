@@ -1,0 +1,79 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q130-gqv4-prefix-leaf-split/gqv4-date-prefix-leaf-split-start-accdb",
+  "bookRefs": [
+    "W-05",
+    "R-FMT-2"
+  ],
+  "description": "Inserts an uncovered Date (#2024-01-01# < #2025-01-15#) at the START of a completely full 11-byte-prefix Date index root leaf (1,802 duplicate entries, 1 byte free) on ACCDB, keeping full database and index page bytes before/after open, insert, and close.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "clearErrorInfoBefore",
+    "excepinfo",
+    "deferredFill",
+    "errorInfo"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [
+    {
+      "role": "main",
+      "fileName": "gqv4-date-leaf-full-accdb.accdb",
+      "sha256": "5db66da6dd52afdb9abe1b04ce488a59a5157a1dd4ecab698741398dedd7ff94",
+      "length": 229376,
+      "provenance": "r-q130-create-date-full-accdb.a1 qk1-6c7c29f68461f289237d95ae641f6f2e61243c797028f49250876c64a90bf8a8 output:gqv4-date-leaf-full-accdb.accdb"
+    }
+  ],
+  "program": [
+    { "op": "observeFiles", "label": "before", "keep": false },
+    { "op": "create", "progId": "DAO.DBEngine.120", "bind": "eng" },
+    { "op": "observeModules", "label": "after-create" },
+
+    { "op": "observeFiles", "label": "input", "keep": false, "pageSize": 4096 },
+    { "op": "nativeOpen", "bind": "pages", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3 },
+    { "op": "nativeRead", "handle": "pages", "offset": 0, "count": 1048576, "keep": true },
+    { "op": "nativeClose", "handle": "pages" },
+
+    {
+      "op": "invoke",
+      "target": "eng",
+      "member": "OpenDatabase",
+      "kind": "method",
+      "args": [
+        { "type": "inputPath", "role": "main" },
+        { "type": "bool", "value": false },
+        { "type": "bool", "value": false }
+      ],
+      "bind": "db"
+    },
+    { "op": "observeFiles", "label": "opened", "keep": false, "pageSize": 4096 },
+    { "op": "nativeOpen", "bind": "pages", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3 },
+    { "op": "nativeRead", "handle": "pages", "offset": 0, "count": 1048576, "keep": true },
+    { "op": "nativeClose", "handle": "pages" },
+
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "Execute",
+      "kind": "method",
+      "args": [
+        { "type": "bstr", "text": "INSERT INTO T (Id, D) VALUES (1803, #2024-01-01#)" },
+        { "type": "i4", "value": 128 }
+      ]
+    },
+    { "op": "observeFiles", "label": "after-insert-start", "keep": false, "pageSize": 4096 },
+    { "op": "nativeOpen", "bind": "pages", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3 },
+    { "op": "nativeRead", "handle": "pages", "offset": 0, "count": 1048576, "keep": true },
+    { "op": "nativeClose", "handle": "pages" },
+
+    { "op": "invoke", "target": "db", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "db" },
+    { "op": "release", "target": "eng" },
+
+    { "op": "observeModules", "label": "after-close" },
+    { "op": "observeFiles", "label": "after-close", "keep": true, "pageSize": 4096 },
+    { "op": "nativeOpen", "bind": "pages", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3 },
+    { "op": "nativeRead", "handle": "pages", "offset": 0, "count": 1048576, "keep": true },
+    { "op": "nativeClose", "handle": "pages" }
+  ]
+}
