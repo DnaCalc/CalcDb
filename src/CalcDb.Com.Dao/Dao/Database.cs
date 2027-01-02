@@ -467,7 +467,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
     internal bool CreatedByCreateDatabase { get; }
 
     private DatabaseObject(WorkspaceObject workspace, string name, bool readOnly, bool exclusive, ComDatabaseSession session, InProcessFileCoordinator? coordinator = null, bool createdByCreateDatabase = false)
-        : base(Decl, Vtable, workspace.Engine, "DAO.Database", new ConnectionPointHub())
+        : base(Decl, Vtable, workspace.Engine, "DAO.Database", ConnectionPointHub.Empty)
     {
         _workspace = workspace;
         OpenSequence = workspace.Engine.NextSequence();
@@ -492,7 +492,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
     /// <c>evidence/r-q43-schema-lval-index/ro-ddl-disc-accdb</c> calls 20–29, <c>r-err-1b/lock-readonly-db-insert</c>).
     /// </summary>
     private DatabaseObject(WorkspaceObject workspace, string name, bool readOnly, bool inheritedWritable, PooledFileSession pooled)
-        : base(Decl, Vtable, workspace.Engine, "DAO.Database", new ConnectionPointHub())
+        : base(Decl, Vtable, workspace.Engine, "DAO.Database", ConnectionPointHub.Empty)
     {
         _workspace = workspace;
         OpenSequence = workspace.Engine.NextSequence();

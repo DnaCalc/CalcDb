@@ -608,6 +608,19 @@ public sealed class InProcessFileCoordinator
         }
     }
 
+    /// <summary>Whether any other in-process session has pending unrefreshed disk writes for <paramref name="reader"/>.</summary>
+    public bool HasAnyPendingExternalPages(ComDatabaseSession reader)
+    {
+        lock (_gate)
+        {
+            if (_fullRefreshPending.Contains(reader))
+            {
+                return true;
+            }
+            return _sessionPendingPages.TryGetValue(reader, out HashSet<ulong>? pending) && pending.Count > 0;
+        }
+    }
+
     /// <summary>Whether any other in-process session has written any of <paramref name="pages"/> to disk that <paramref name="reader"/> has not refreshed yet.</summary>
     public bool HasPendingExternalPages(ComDatabaseSession reader, IReadOnlyCollection<ulong> pages)
     {

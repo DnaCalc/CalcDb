@@ -194,22 +194,31 @@ public sealed unsafe class ConnectionPoint(Guid interfaceId)
 /// </summary>
 public sealed unsafe class ConnectionPointHub(params ConnectionPoint[] points)
 {
+    /// <summary>Shared stateless hub for objects that expose <c>IConnectionPointContainer</c> with zero connection points.</summary>
+    public static readonly ConnectionPointHub Empty = new();
+
     private readonly ConnectionPoint[] _points = points;
     private DispatchObject? _owner;
 
-    internal void AttachOwner(DispatchObject owner) => _owner = owner;
+    internal void AttachOwner(DispatchObject owner)
+    {
+        if (_points.Length > 0)
+        {
+            _owner = owner;
+        }
+    }
 
-    internal int EnumConnectionPoints(nint* ppEnum)
+    internal int EnumConnectionPoints(DispatchObject owner, nint* ppEnum)
     {
         if (ppEnum is null)
         {
             return HResults.E_POINTER;
         }
-        var enumerator = new EnumConnectionPointsObject(_owner!, _points, 0);
+        var enumerator = new EnumConnectionPointsObject(owner, _points, 0);
         return enumerator.Publish(ComIids.IEnumConnectionPoints, ppEnum);
     }
 
-    internal int FindConnectionPoint(in Guid riid, nint* ppCP)
+    internal int FindConnectionPoint(DispatchObject owner, in Guid riid, nint* ppCP)
     {
         if (ppCP is null)
         {
@@ -219,7 +228,7 @@ public sealed unsafe class ConnectionPointHub(params ConnectionPoint[] points)
         {
             if (point.InterfaceId == riid)
             {
-                var cp = new ConnectionPointObject(_owner!, point);
+                var cp = new ConnectionPointObject(owner, point);
                 return cp.Publish(ComIids.IConnectionPoint, ppCP);
             }
         }
@@ -257,14 +266,22 @@ internal static unsafe class ConnectionPointContainerVtable
     }
 
     [UnmanagedCallersOnly]
-    private static int EnumConnectionPoints(nint self, nint* ppEnum) =>
-        ComObject.Recover<DispatchObject>(self).ConnectionPoints!.EnumConnectionPoints(ppEnum);
+    private static int EnumConnectionPoints(nint self, nint* ppEnum)
+    {
+        DispatchObject owner = ComObject.Recover<DispatchObject>(self);
+        return owner.ConnectionPoints!.EnumConnectionPoints(owner, ppEnum);
+    }
 
     [UnmanagedCallersOnly]
-    private static int FindConnectionPoint(nint self, Guid* riid, nint* ppCP) =>
-        riid is null
-            ? HResults.E_POINTER
-            : ComObject.Recover<DispatchObject>(self).ConnectionPoints!.FindConnectionPoint(*riid, ppCP);
+    private static int FindConnectionPoint(nint self, Guid* riid, nint* ppCP)
+    {
+        if (riid is null)
+        {
+            return HResults.E_POINTER;
+        }
+        DispatchObject owner = ComObject.Recover<DispatchObject>(self);
+        return owner.ConnectionPoints!.FindConnectionPoint(owner, *riid, ppCP);
+    }
 }
 
 /// <summary>COM <c>IConnectionPoint</c> tear-off that keeps its owning <see cref="DispatchObject"/> alive while held.</summary>
