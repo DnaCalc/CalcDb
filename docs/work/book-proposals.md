@@ -480,7 +480,7 @@ entries (NativeTextKeyTests: 15,097 of 15,133 match, the rest the kana residual 
 | **`RC66-AD-06`** | `NotModelled.JoinTop` (`Wave 219B`) | `SELECT TOP N` over a join without `ORDER BY` (`r-q123` Q5): SQL leaves which `N` rows come first undefined; CalcDb returns a deterministic `N`-row prefix of its join output (which can differ from ACE's nested-loop prefix once hash join or join reordering runs). | Exact row count `min(N, totalJoinRows)`; every returned row is a valid member of the full join; `TOP 0` remains ACE `3141`. |
 | **`RC66-AD-07`** | `NotModelled.RepresentativeSpelling` (`Wave 219B`) | `GROUP BY`, `SELECT DISTINCT`, distinct `UNION`, and `TRANSFORM` over collation-equal strings with differing case/accent/trailing-space spelling outside recorded single-table General Snapshot shapes (`r-q123` Q6: even ACE 16 itself emits `("alpha", "Äpfel", "beta")` for `GROUP BY` vs `("alpha", "äpfel", "BETA")` for `SELECT DISTINCT` on the same 24-row join). | Exact group/distinct counts and aggregates; returned spelling is always one of the actual collation-equal input values; Memo `> 255` ACE `3163` (`DISTINCT`) and 255-char truncation (`UNION`) preserved. |
 
-## II-10 (Expressions): Immutable compiled `ExpressionProgram` bytecode VM & per-execution evaluator (v1.4.0, 2026-12-30)
+## II-10 (Expressions): Immutable compiled `ExpressionProgram` bytecode VM & per-execution evaluator (v1.4.0, 2026-12-30; **folded into Book v1.4 `RC-67`, tag `book-v1.4`**)
 
 - **Book v1.3.** `I-10`/`II-10` specifies expression binding, type promotion, error propagation, and host-function
   resolution, leaving the execution representation open (earlier CalcDb builds interpreted bound AST nodes directly per
@@ -496,7 +496,7 @@ entries (NativeTextKeyTests: 15,097 of 15,133 match, the rest the kana residual 
   `SemanticContract` and `PreparedPlanCache` admission) and **per-execution disposable `ExpressionEvaluator`** (owning
   evaluation scratch state and explicit host-callback lifetime release).
 
-## II-07 & II-12 (Snapshots & External Refresh): Zero-copy `ReadView`-per-`PublishedSerial` snapshots and lock-free `ExternalPollThrottle` (v1.4.0, 2026-12-30)
+## II-07 & II-12 (Snapshots & External Refresh): Zero-copy `ReadView`-per-`PublishedSerial` snapshots and lock-free `ExternalPollThrottle` (v1.4.0, 2026-12-30; **folded into Book v1.4 `RC-68`, tag `book-v1.4`**)
 
 - **Book v1.3.** `II-07` (`CUR-POP`) requires Snapshot cursors to freeze each row at the moment it is populated while
   avoiding blocking concurrent publications, and `II-09` (`PageTimeout`) requires Dynaset cursors to refresh externally
@@ -520,7 +520,7 @@ entries (NativeTextKeyTests: 15,097 of 15,133 match, the rest the kana residual 
   (with lossless fallback materialization on view-registration failure) as the reference realization of `CUR-POP` lazy
   snapshots, and document two-timestamp `ExternalPollThrottle` scheduling for `dbPageTimeout` refresh checks.
 
-## II-03 & II-11 (Spillable Operators): On-demand `64 MiB` resident budget with `LazySqlTempStore` (v1.4.0, 2026-12-30)
+## II-03 & II-11 (Spillable Operators): On-demand `64 MiB` resident budget with `LazySqlTempStore` (v1.4.0, 2026-12-30; **folded into Book v1.4 `RC-69`, tag `book-v1.4`**)
 
 - **Book v1.3.** `II-11` specifies spillable `GraceHashJoin`, `TopNHeap`, `HashAggregate`, and external `Sort` over
   `ISqlTempStore` (`W-14`), but does not mandate lazy temp-store instantiation or a default resident budget decoupled
@@ -539,7 +539,7 @@ entries (NativeTextKeyTests: 15,097 of 15,133 match, the rest the kana residual 
   admission/invalidation invariants (`Depth == 0`, `BoundSchemaGeneration > 0`, non-host-bound, cross-session & deferred
   DDL invalidation, and direct prebound `QueryDef` execution without SQL re-rendering).
 
-## II-12, A-02, & A-03: Sealed ACE 16 empirical contracts (`r-q124..r-q129`, `5,523 -> 5,690` captures) (v1.4.0, 2026-12-30)
+## II-12, A-02, & A-03: Sealed ACE 16 empirical contracts (`r-q124..r-q129`, `5,523 -> 5,690` captures) (v1.4.0, 2026-12-30; **folded into Book v1.4 `RC-71` [`5,706` captures incl. `r-q130`], tag `book-v1.4`**)
 
 - **Book v1.3.** Records `5,523` sealed ACE 16 captures across `200` folders in `00-book-release.md`, `A-02`, and `A-03`.
 - **Evidence (`W221-Win` & `W223-Win`, `88` new `Complete` captures + `12` frozen fixtures, all in `probes/compare-set-wide.json` and `docs/work/qualified.md`):**

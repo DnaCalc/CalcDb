@@ -157,3 +157,24 @@
 | 8 | `sql-groupby-highcard-500k` | `0.541×` | `0.984×` | **`0.338×`** *(beats ACE!)* | **762.8** | **`53.9 MB`** | **`3/3 MATCH` — `2.96×` faster than ACE 16 (beats `v1.3.0` too!)** via resident-first on-demand budget fix + `ScalarLongGroupHashTable` + batched `BudgetLease` + `DISTINCT` elision (`-37%` alloc). |
 | 9 | `qdf-param-loop-1000` | `0.604×` | `0.533×` | **`0.329×`** *(beats ACE!)* | 401.1 | `197.9 MB` | **`3/3 MATCH` — `3.04×` faster than ACE 16; `row.binds` `120 -> 80`, `cache.hits` `265 -> 205`** (`197.9 KB/iter` remaining NativeAOT alloc & `SortOp` re-binds deferred to `v1.4.2` Wave `W228`). |
 | 10 | `ado-getrows-getstring-100k` | `0.210×` | `0.199×` | **`0.165×`** *(beats ACE)* | 2,918.0 | `123.0 MB` | `3/3 MATCH`; `6.06×` faster than ACE 16 (`-44%` alloc vs `v1.3.0`). |
+
+---
+
+## 8. Release `v1.4.2` (`rel-v142` / CP76) Full 10-Case Paired A/B Report — `10/10` Clean Sweep Over ACE 16
+
+- **Measured (UTC):** `2027-01-02T13:13:57Z` – `2027-01-02T13:19:20Z` (100% uncontended, 0 active workers/probes/builds, 3 paired blocks, seed `20261230`).
+- **Candidate Snapshot:** `rel-v142` (commit `80938c17`, `CalcDb.dll` `1.4.2.0` SHA-256 `b68323b649affcd622783d1a74b912043527de77bf0853984bee2a93099939a1`, `10/10` unfiltered Windows suites **`9,754/9,754`**, `537/537` sealed SQL replays `206,716` values `0` mismatches, `CalcDb.Benchmarks --verify` **`51/51`**).
+- **Headline Result:** **`10/10` parity match (`0` failures) and `10/10` cases now beat live ACE 16** — closing the sole remaining `> 1.0×` case (`sql-dynaset-getrows-uptime-100k`) and cutting `qdf-param-loop-1000` managed allocations by **`-89%`** (`197.9 → 21.5 MB`).
+
+| # | Case (`perf/cases/*.case.json`) | `v1.3.0` / ACE | `v1.4.1` / ACE | **`v1.4.2` / ACE** | `v1.4.2` Warm (ms) | `v1.4.2` Alloc / Pass | Impact Summary (`v1.4.1 -> v1.4.2`) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
+| 1 | `sql-dynaset-movenext-loop-100k` *(6 s uptime)* | `1.104×` | `0.781×` | **`0.678×`** *(beats ACE)* | 884.9 | `32.0 MB` | `3/3 MATCH`; **`1.47×` faster than ACE 16** (eliminated phantom `PageTimeout` refresh). |
+| 2 | `sql-snapshot-movenext-loop-100k` | `0.488×` | `0.612×` | **`0.681×`** *(beats ACE)* | 779.7 | `32.0 MB` | `3/3 MATCH`; **`1.47×` faster than ACE 16** (`779.7 ms` vs ACE `1,185.8 ms`). |
+| 3 | `sql-dynaset-getrows-uptime-100k` *(6 s uptime)* | **FAIL** | `1.405×` | **`0.926×`** *(beats ACE!)* | **420.5** | `8.5 MB` (`0.00 MB` `GetRows`) | **`3/3 MATCH` — flipped from `1.405×` slower to `8%` FASTER than ACE 16!** (`DirectBaseGetRows` + raw Page 0 capture; exact `10.0` `FieldDecodes/row`). |
+| 4 | `sql-snapshot-getrows-wide-100k` | **FAIL** | `0.669×` | **`0.577×`** *(beats ACE)* | **349.7** | `7.4 MB` (`0.00 MB` `GetRows`) | `3/3 MATCH`; **`1.73×` faster than ACE 16** (`349.7 ms` vs ACE `573.7 ms`, `DirectBaseGetRows`). |
+| 5 | `sql-derived-join-pk-880x447k` | `12.455×` | `0.562×` | **`0.521×`** *(beats ACE)* | **14.5** | `5.7 MB` | `3/3 MATCH`; **`1.92×` faster than ACE 16** (`14.5 ms` vs ACE `29.6 ms`). |
+| 6 | `sql-star-join-4way-200k` | `13.951×` | `0.387×` | **`0.511×`** *(beats ACE)* | **43.4** | **`2.3 MB`** | `3/3 MATCH`; **`1.96×` faster than ACE 16** (`43.4 ms` vs ACE `96.1 ms`). |
+| 7 | `sql-top50-ordered-500k` | `1.055×` | `0.391×` | **`0.334×`** *(beats ACE)* | **481.7** | `25.4 MB` | `3/3 MATCH`; **`2.99×` faster than ACE 16** (`481.7 ms` vs ACE `1,469.9 ms`). |
+| 8 | `sql-groupby-highcard-500k` | `0.541×` | `0.338×` | **`0.303×`** *(beats ACE)* | **493.1** | **`53.9 MB`** | `3/3 MATCH`; **`3.30×` faster than ACE 16** (`493.1 ms` vs ACE `1,610.5 ms`). |
+| 9 | `qdf-param-loop-1000` | `0.604×` | `0.329×` | **`0.116×`** *(beats ACE!)* | **103.9** | **`21.5 MB`** (`-89%`) | **`3/3 MATCH` — `8.62×` faster than ACE 16!** Deferred `ReadOnlyFirstView` overlay + `PreboundSelectMetadata` cut alloc **`197.9 → 21.5 MB` (`21.5 KB/iter`)** & `rowBinds 80 → 40/iter`. |
+| 10 | `ado-getrows-getstring-100k` | `0.210×` | `0.165×` | **`0.161×`** *(beats ACE)* | **2,111.3** | `123.0 MB` | `3/3 MATCH`; **`6.21×` faster than ACE 16** (`GetString` now also supports all scalar & binary types per `r-q130`). |
