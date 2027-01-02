@@ -239,7 +239,8 @@ internal static class FieldValidationRuleValidator
             return Failure.Dao(3320, "DAO.Field", SyntaxErrorDescription);
         }
 
-        string source = trimmed[0] == '=' ? trimmed[1..].TrimStart() : trimmed;
+        bool hasLeadingEquals = trimmed[0] == '=';
+        string source = hasLeadingEquals ? trimmed[1..].TrimStart() : trimmed;
         if (source.Length == 0)
         {
             return Failure.Dao(3320, "DAO.Field", SyntaxErrorDescription);
@@ -259,6 +260,44 @@ internal static class FieldValidationRuleValidator
             return Failure.NotImplemented($"Field.DefaultValue put with unrecorded syntax error ({syntax.Failure?.Message}; qualified.md r-cat-1/r-cat-1b)");
         }
 
+        bool isBareClockName = syntax.Root is { Kind: SyntaxKind.Name, Bracketed: false, Text: { } bareClockText }
+            && (string.Equals(bareClockText, "Date", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(bareClockText, "Now", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(bareClockText, "Time", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(bareClockText, "Timer", StringComparison.OrdinalIgnoreCase));
+        if (isBareClockName && hasLeadingEquals)
+        {
+            string bareEqName = syntax.Root.Text!;
+            return column.TypeCode == NativeTypes.ExtendedDateTime
+                ? Failure.NotModelled(
+                    "NotModelled.ExtendedDateTimeClockDefault",
+                    $"leading-'=' paren-less host-clock name '{bareEqName}' in DefaultValue on DATETIME2 column '{tableName}.{column.Name}'")
+                : Failure.NotModelled(
+                    "NotModelled.DefaultHostFunction",
+                    $"leading-'=' paren-less host-clock name '{bareEqName}' in DefaultValue on column '{tableName}.{column.Name}'");
+        }
+
+        bool isBareNow = !hasLeadingEquals
+            && syntax.Root is { Kind: SyntaxKind.Name, Bracketed: false, Text: { } bareNowText }
+            && string.Equals(bareNowText, "Now", StringComparison.OrdinalIgnoreCase);
+        bool isBareDateOrTime = !hasLeadingEquals
+            && syntax.Root is { Kind: SyntaxKind.Name, Bracketed: false, Text: { } bareDtText }
+            && (string.Equals(bareDtText, "Date", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(bareDtText, "Time", StringComparison.OrdinalIgnoreCase));
+
+        // Unrecorded bare Now on non-DateTime columns stays refused by name before bare-Text handling
+        // so ValidateDefaultValue and ExpressionRuleBinder never diverge on bare "Now" on Text.
+        if (isBareNow && column.TypeCode != NativeTypes.DateTime)
+        {
+            return column.TypeCode == NativeTypes.ExtendedDateTime
+                ? Failure.NotModelled(
+                    "NotModelled.ExtendedDateTimeClockDefault",
+                    $"paren-less host-clock function Now in DefaultValue on DATETIME2 column '{tableName}.{column.Name}'")
+                : Failure.NotModelled(
+                    "NotModelled.DefaultHostFunction",
+                    $"paren-less host-clock function Now in DefaultValue on column '{tableName}.{column.Name}' (native type 0x{column.TypeCode:X2})");
+        }
+
         // Unquoted bare names on a Text column (e.g. "abc", 255x'd', bare "Time") are stored as text defaults in ACE
         // (evidence/r-cat-1b/field-defaultvalue-inputs-text calls 11, 61; r-q56-dao-ddl-props/field-default-required-put-accdb;
         // evidence/r-q129-expr-funcs/func-availability-contexts-accdb, func-availability-contexts-mdb clk_txt_bare_t).
@@ -267,13 +306,7 @@ internal static class FieldValidationRuleValidator
             return null;
         }
 
-        bool isBareNow = syntax.Root is { Kind: SyntaxKind.Name, Bracketed: false, Text: { } bareNowText }
-            && string.Equals(bareNowText, "Now", StringComparison.OrdinalIgnoreCase);
-        bool isBareDateOrTime = syntax.Root is { Kind: SyntaxKind.Name, Bracketed: false, Text: { } bareDtText }
-            && (string.Equals(bareDtText, "Date", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(bareDtText, "Time", StringComparison.OrdinalIgnoreCase));
-
-        // Date(), Now(), Time(), and Timer() (plus bare Now) evaluate at DefaultValue runtime on recorded types:
+        // Date(), Now(), Time(), and Timer() (plus bare Now on DateTime) evaluate at DefaultValue runtime on recorded types:
         // evidence/r-cat-1b/field-defaultvalue-inputs-text #46;
         // evidence/r-q63-ready-gate/edit-publication-remaining-accdb-mdb c7b9842800.a1 calls 251..255;
         // evidence/r-q93-ready-gate/expr-financial-math-bitexact-and-notmodelled-accdb b4ce3ced09.a1 calls 184..195, 225..231;
@@ -282,28 +315,34 @@ internal static class FieldValidationRuleValidator
         // evidence/r-q108-ready-gate/expr-functions-contexts-and-complex-edges-accdb-mdb 1e75b79cd3.a1 calls 336 ACCDB, 880 MDB;
         // evidence/r-q129-expr-funcs/func-availability-contexts-accdb, func-availability-contexts-mdb (clk_bin_date, clk_bin_timer,
         // clk_ole_now, clk_guid_date, clk_dt_bare_d, clk_dt_bare_n, clk_txt_bare_t, after_dt2_now_def, after_dt2_bare_date_def):
-        // Binary admits Date()/Timer(), Ole (LongBinary) admits Now(), ACCDB ExtendedDateTime (DateTime2) admits Now(),
-        // and Guid + host clock / non-text bare Date/Time fall through to ExpressionRuleBinder.BindDefault for ACE 13 (Type mismatch).
+        // Binary admits exact Date()/Timer(), Ole (LongBinary) admits exact Now(), ACCDB ExtendedDateTime (DateTime2) admits exact Now(),
+        // Guid + exact Date() and non-text bare Date/Time fall through to ExpressionRuleBinder.BindDefault for ACE 13 (Type mismatch).
         string? hostClockFn = isBareNow ? "Now" : FindHostClockFunction(syntax.Root);
         if (hostClockFn is not null && !isBareDateOrTime)
         {
-            bool hasDate = ContainsCall(syntax.Root, "Date");
-            bool hasNow = isBareNow || ContainsCall(syntax.Root, "Now");
-            bool hasTime = ContainsCall(syntax.Root, "Time");
             bool hasTimer = ContainsCall(syntax.Root, "Timer");
 
             if (column.TypeCode == NativeTypes.Guid)
             {
                 // r-q129-expr-funcs/func-availability-contexts-accdb, func-availability-contexts-mdb (clk_guid_date):
-                // delegate to ExpressionRuleBinder.BindDefault so GUID + host-clock surfaces ACE 13 ("Type mismatch").
+                // only exact Date() on GUID is recorded to fail ACE 13 ("Type mismatch"); other host-clock calls stay NotModelled.Function.
+                if (!IsExactZeroArgCall(syntax.Root, "Date"))
+                {
+                    return Failure.NotModelled(
+                        "NotModelled.Function",
+                        $"host-clock function {hostClockFn}() in DefaultValue on {(isAccdb ? "ACCDB" : "MDB")} GUID column '{tableName}.{column.Name}'");
+                }
             }
             else if (column.TypeCode == NativeTypes.ExtendedDateTime)
             {
-                // r-q129-expr-funcs/func-availability-contexts-accdb (after_dt2_now_def): ACCDB DATETIME2 admits Now();
-                // Date(), Time(), and Timer() on DATETIME2 stay refused by name.
-                if (!(isAccdb && hasNow && !hasDate && !hasTime && !hasTimer))
+                // r-q129-expr-funcs/func-availability-contexts-accdb (after_dt2_now_def): ACCDB DATETIME2 admits exact Now();
+                // Date(), Time(), Timer(), and compound clock expressions on DATETIME2 stay refused by name.
+                if (!(isAccdb && IsExactZeroArgCall(syntax.Root, "Now")))
                 {
-                    string refusedDt2Fn = hasTimer ? "Timer" : hasDate ? "Date" : hasTime ? "Time" : hostClockFn;
+                    string refusedDt2Fn = hasTimer ? "Timer"
+                        : ContainsCall(syntax.Root, "Date") ? "Date"
+                        : ContainsCall(syntax.Root, "Time") ? "Time"
+                        : hostClockFn;
                     return Failure.NotModelled(
                         "NotModelled.ExtendedDateTimeClockDefault",
                         $"host-clock function {refusedDt2Fn}() in DefaultValue on DATETIME2 column '{tableName}.{column.Name}'");
@@ -312,10 +351,12 @@ internal static class FieldValidationRuleValidator
             else if (column.TypeCode == NativeTypes.Binary)
             {
                 // r-q129-expr-funcs/func-availability-contexts-accdb, func-availability-contexts-mdb (clk_bin_date, clk_bin_timer):
-                // Binary admits Date() and Timer() on both ACCDB and MDB; Now()/Time() stay refused by name.
-                if (hasNow || hasTime)
+                // Binary admits exact Date() and exact Timer() on both ACCDB and MDB; Now()/Time() and compound clock expressions stay refused by name.
+                if (!IsExactZeroArgCall(syntax.Root, "Date") && !IsExactZeroArgCall(syntax.Root, "Timer"))
                 {
-                    string refusedBinFn = hasNow ? "Now" : "Time";
+                    string refusedBinFn = ContainsCall(syntax.Root, "Now") ? "Now"
+                        : ContainsCall(syntax.Root, "Time") ? "Time"
+                        : hostClockFn;
                     return Failure.NotModelled(
                         "NotModelled.Function",
                         $"host-clock function {refusedBinFn}() in DefaultValue on {(isAccdb ? "ACCDB" : "MDB")} column '{tableName}.{column.Name}' (native type 0x{column.TypeCode:X2}, p={column.NumericPrecision}, s={column.NumericScale})");
@@ -324,10 +365,13 @@ internal static class FieldValidationRuleValidator
             else if (column.TypeCode == NativeTypes.Ole)
             {
                 // r-q129-expr-funcs/func-availability-contexts-accdb, func-availability-contexts-mdb (clk_ole_now):
-                // LongBinary (Ole) admits Now() on both ACCDB and MDB; Date()/Time()/Timer() stay refused by name.
-                if (hasDate || hasTime || hasTimer)
+                // LongBinary (Ole) admits exact Now() on both ACCDB and MDB; Date()/Time()/Timer() and compound clock expressions stay refused by name.
+                if (!IsExactZeroArgCall(syntax.Root, "Now"))
                 {
-                    string refusedOleFn = hasTimer ? "Timer" : hasDate ? "Date" : "Time";
+                    string refusedOleFn = hasTimer ? "Timer"
+                        : ContainsCall(syntax.Root, "Date") ? "Date"
+                        : ContainsCall(syntax.Root, "Time") ? "Time"
+                        : hostClockFn;
                     return Failure.NotModelled(
                         "NotModelled.Function",
                         $"host-clock function {refusedOleFn}() in DefaultValue on {(isAccdb ? "ACCDB" : "MDB")} column '{tableName}.{column.Name}' (native type 0x{column.TypeCode:X2}, p={column.NumericPrecision}, s={column.NumericScale})");
@@ -874,4 +918,8 @@ internal static class FieldValidationRuleValidator
         message = string.Empty;
         return false;
     }
+
+    private static bool IsExactZeroArgCall(SyntaxNode? node, string functionName) =>
+        node is { Kind: SyntaxKind.Call, Bracketed: false, Items.Count: 0, Text: { } text }
+        && string.Equals(text, functionName, StringComparison.OrdinalIgnoreCase);
 }

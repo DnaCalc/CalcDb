@@ -5422,7 +5422,16 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                     bool isDecimal38 = column.Origin == ColumnOrigin.BaseColumn
                         && column.SourceColumn?.Column is { TypeCode: NativeTypes.Numeric, CalculatedResultType: null, NumericPrecision: 38 }
                         && failure.Number == 3000;
-                    if (!isDecimal38)
+                    // evidence/r-q126-order-agg-union/union-all-row-failures-accdb, union-all-row-failures-mdb (f38, f39):
+                    // ForwardOnly UNION ALL GetRows stops before a failing row (3464/11) after reading >= 1 good row,
+                    // returning the good prefix with EOF = False and leaving DBEngine.Errors untouched.
+                    bool isForwardOnlyUnionCellStop = Plan.IsUnion
+                        && !_hasOrderBy
+                        && RecordsetType == 8
+                        && column.Origin == ColumnOrigin.Union
+                        && rows > 0
+                        && failure.Number is 3464 or AceError.DivisionByZero;
+                    if (!isDecimal38 && !isForwardOnlyUnionCellStop)
                     {
                         if (IsMdb)
                         {
@@ -5432,7 +5441,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                         {
                             return CallResult.Fail(Failure.NotModelled(
                                 "NotModelled.GetRowsDaoCellError",
-                                $"GetRows cell DAO error {failure.Number} on {column.Origin} column {column.Name} (only ACCDB projected expression errors, Decimal(38) 3000, and dynaset deleted rows are recorded)"));
+                                $"GetRows cell DAO error {failure.Number} on {column.Origin} column {column.Name} (only ACCDB projected expression errors, Decimal(38) 3000, ForwardOnly UNION ALL good-prefix stops, and dynaset deleted rows are recorded)"));
                         }
                     }
                     buffer.RollbackTo(rowStart);
@@ -5995,7 +6004,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         && _queryEntry is null
         && Plan.IsUnion
         && !_hasOrderBy
-        && RecordsetType is 2 or 4 or 8
+        && RecordsetType is 2 or 4
         && !fetch.IsNotModelled
         && fetch.Phase == SqlPhase.Fetch
         && fetch.Number == AceError.ExpressionTooComplex;

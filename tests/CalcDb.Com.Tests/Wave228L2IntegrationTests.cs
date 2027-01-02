@@ -452,6 +452,13 @@ public sealed unsafe class Wave228L2IntegrationTests : ComManagedTestBase
         Assert.Null(bareDateOnDt.HelpFile);
         Assert.Equal(-1, bareDateOnDt.HelpContext);
 
+        // Negative boundaries (Gate 4 Major #2): unrecorded host-clock shapes stay refused by name.
+        Assert.Equal(FailureKind.NotModelled, Fail(Put(fG, "DefaultValue", "Now()")).Kind);
+        Assert.Equal(FailureKind.NotModelled, Fail(Put(fB, "DefaultValue", "Date() + 1")).Kind);
+        Assert.Equal(FailureKind.NotModelled, Fail(Put(fO, "DefaultValue", "Now() + 1")).Kind);
+        Assert.Equal(FailureKind.NotModelled, Fail(Put(fS, "DefaultValue", "Now")).Kind);
+        Assert.Equal(FailureKind.NotModelled, Fail(Put(fD, "DefaultValue", "=Date")).Kind);
+
         // Bare Now on DateTime and bare Time on Text succeed.
         Ok(Put(fD, "DefaultValue", "Now"));
         Ok(Put(fS, "DefaultValue", "Time"));
@@ -461,6 +468,8 @@ public sealed unsafe class Wave228L2IntegrationTests : ComManagedTestBase
             DispatchObject tdDt2 = Item(tds, "TDt2");
             DispatchObject fDt2 = Item(Recover<DispatchObject>(Ok(Get(tdDt2, "Fields"))), "DT2");
             Ok(Put(fDt2, "DefaultValue", "Now()"));
+            Assert.Equal(FailureKind.NotModelled, Fail(Put(fDt2, "DefaultValue", "Now")).Kind);
+            Assert.Equal(FailureKind.NotModelled, Fail(Put(fDt2, "DefaultValue", "Now() + 1")).Kind);
 
             Failure bareDateOnDt2 = Fail(Put(fDt2, "DefaultValue", "Date"));
             Assert.Equal(FailureKind.Dao, bareDateOnDt2.Kind);
@@ -469,13 +478,32 @@ public sealed unsafe class Wave228L2IntegrationTests : ComManagedTestBase
             Assert.Equal("Type mismatch", bareDateOnDt2.Description);
         }
 
-        // Insert a row relying on all applied defaults and verify bare "Time" stored literal "Time" and non-null clock defaults.
+        // Insert a row relying on all applied defaults and verify all 5 columns (S, D, B, O, G).
         Ok(Method(db, "Execute", "INSERT INTO TVal (N) VALUES (42)", DbFailOnError));
         SelectRecordsetObject checkRs = Recover<SelectRecordsetObject>(Ok(Method(db, "OpenRecordset",
             "SELECT S, D, B, O, G FROM TVal WHERE N = 42", DbOpenSnapshot)));
         DispatchObject chkFlds = Recover<DispatchObject>(Ok(Get(checkRs, "Fields")));
         Assert.Equal("Time", TextValue(Ok(Get(Item(chkFlds, "S"), "Value"))));
         Assert.True(DateValue(Ok(Get(Item(chkFlds, "D"), "Value"))) > 40000.0);
+
+        // Gate 4 Minor #4: verify Binary Timer() (4B float padded to 16B), Ole Now() (8B OA Date), and Guid GenGUID() bytes.
+        byte[] binBytes = ByteArrayValue(Ok(Get(Item(chkFlds, "B"), "Value")));
+        Assert.Equal(16, binBytes.Length);
+        float timerSecs = System.Buffers.Binary.BinaryPrimitives.ReadSingleLittleEndian(binBytes);
+        Assert.InRange(timerSecs, 0f, 86400f);
+
+        byte[] oleBytes = ByteArrayValue(Ok(Get(Item(chkFlds, "O"), "Value")));
+        Assert.Equal(8, oleBytes.Length);
+        double oleOaDate = System.Buffers.Binary.BinaryPrimitives.ReadDoubleLittleEndian(oleBytes);
+        Assert.True(oleOaDate > 40000.0);
+
+        // DAO SELECT Field.Value formats GUID as "{guid {XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}}".
+        string guidText = TextValue(Ok(Get(Item(chkFlds, "G"), "Value")));
+        Assert.StartsWith("{guid {", guidText, StringComparison.Ordinal);
+        Assert.EndsWith("}}", guidText, StringComparison.Ordinal);
+        Assert.True(Guid.TryParseExact(guidText[6..^1], "B", out Guid parsedGuid), $"Unexpected GUID string '{guidText}'");
+        Assert.NotEqual(Guid.Empty, parsedGuid);
+
         Ok(Method(checkRs, "Close"));
         Ok(Method(db, "Close"));
     }
@@ -492,5 +520,89 @@ public sealed unsafe class Wave228L2IntegrationTests : ComManagedTestBase
         Assert.True(result.HasScalar);
         Assert.Equal(VarType.Date, (VarType)result.Scalar.Vt);
         return result.Scalar.Double;
+    }
+
+    // -------------------------------------------------------------------------
+    // 5. r-q126 UNION ALL GetRows good-prefix delivery (f35..f39, ACCDB & MDB)
+    // -------------------------------------------------------------------------
+
+    [Theory]
+    [InlineData(".accdb", DbVersion120)]
+    [InlineData(".mdb", DbVersion40)]
+    public void RQ126_UnionAll_GetRows_SnapshotDynasetForwardOnly_ReturnsGoodPrefixAndPreservesErrors(string ext, int dbVersion)
+    {
+        // Replays evidence/r-q126-order-agg-union/union-all-row-failures-accdb and union-all-row-failures-mdb
+        // (f35_grows_clng_s, f36_grows_div0_s, f37_grows_clng_d, f38_grows_clng_f, f39_grows_div0_f):
+        // multi-column UNION ALL hitting a failing row (CLng 3464 or /0 11) after >= 1 good row returns
+        // [0+2, 0+1] with EOF=False across Snapshot (4), Dynaset (2), and ForwardOnly (8) on both ACCDB and Jet 4 MDB.
+        string path = TempPath(ext);
+        DBEngineObject eng = CreateDaoEngine(fresh: true);
+        DatabaseObject db = CreateDaoDatabase(path, dbVersion, engine: eng);
+
+        Ok(Method(db, "Execute", "CREATE TABLE TErr (Id LONG CONSTRAINT PK_TE PRIMARY KEY, Txt TEXT(20), Num LONG, Den LONG)", DbFailOnError));
+        Ok(Method(db, "Execute", "INSERT INTO TErr (Id, Txt, Num, Den) VALUES (1, '100', 10, 2)", DbFailOnError));
+        Ok(Method(db, "Execute", "INSERT INTO TErr (Id, Txt, Num, Den) VALUES (2, 'bad', 10, 0)", DbFailOnError));
+        Ok(Method(db, "Execute", "INSERT INTO TErr (Id, Txt, Num, Den) VALUES (3, '300', 18, 3)", DbFailOnError));
+
+        const string clngSql = "SELECT Id, CLng(Txt) AS V FROM TErr WHERE Id = 1 UNION ALL SELECT Id, CLng(Txt) FROM TErr WHERE Id IN (2, 3)";
+        const string div0Sql = "SELECT Id, Num / Den AS V FROM TErr WHERE Id = 1 UNION ALL SELECT Id, Num / Den FROM TErr WHERE Id IN (2, 3)";
+
+        foreach ((string sql, int rsType, bool isDiv0) in new[]
+        {
+            (clngSql, DbOpenSnapshot, false), // f35_grows_clng_s
+            (div0Sql, DbOpenSnapshot, true),  // f36_grows_div0_s
+            (clngSql, DbOpenDynaset, false),  // f37_grows_clng_d
+            (clngSql, 8, false),              // f38_grows_clng_f (dbOpenForwardOnly)
+            (div0Sql, 8, true),               // f39_grows_div0_f (dbOpenForwardOnly)
+        })
+        {
+            SelectRecordsetObject rs = Recover<SelectRecordsetObject>(Ok(Method(db, "OpenRecordset", sql, rsType)));
+            using (OwnedVariant arr = TakeArray(Ok(Method(rs, "GetRows", 10))))
+            {
+                Assert.Equal([(0, 2), (0, 1)], SafeArrays.Shape(arr.Pointer->Pointer));
+                NativeVariant* idCell = (NativeVariant*)SafeArrays.ElementPointer(arr.Pointer->Pointer, 0, 0);
+                NativeVariant* valCell = (NativeVariant*)SafeArrays.ElementPointer(arr.Pointer->Pointer, 1, 0);
+                Assert.Equal(VarType.I4, (VarType)idCell->Vt);
+                Assert.Equal(1, (int)idCell->Int64);
+                if (isDiv0)
+                {
+                    Assert.Equal(VarType.R8, (VarType)valCell->Vt);
+                    Assert.Equal(5.0, valCell->Double);
+                }
+                else
+                {
+                    Assert.Equal(VarType.I4, (VarType)valCell->Vt);
+                    Assert.Equal(100, (int)valCell->Int64);
+                }
+            }
+            Assert.False(BoolValue(Ok(Get(rs, "EOF"))));
+            if (rsType is DbOpenSnapshot or DbOpenDynaset)
+            {
+                DispatchObject errs = Recover<DispatchObject>(Ok(Get(eng, "Errors")));
+                Assert.Equal(1, Int16Value(Ok(Get(errs, "Count"))));
+                DispatchObject err0 = Item(errs, 0);
+                Assert.Equal(3071, Int32Value(Ok(Get(err0, "Number"))));
+                Assert.Equal("DAO.Recordset", TextValue(Ok(Get(err0, "Source"))));
+            }
+            Ok(Method(rs, "Close"));
+        }
+
+        Ok(Method(db, "Close"));
+    }
+
+    private static OwnedVariant TakeArray(CallResult result)
+    {
+        Assert.True(result.Failure is null, result.Failure?.Description);
+        Assert.NotNull(result.Value);
+        return result.Value!;
+    }
+
+    private static byte[] ByteArrayValue(CallResult result)
+    {
+        using OwnedVariant arr = TakeArray(result);
+        Assert.Equal((ushort)(VarType.Array | VarType.UI1), arr.Pointer->Vt);
+        (int Lower, int Count)[] shape = SafeArrays.Shape(arr.Pointer->Pointer);
+        Assert.Single(shape);
+        return new ReadOnlySpan<byte>(SafeArrays.ElementPointer(arr.Pointer->Pointer, shape[0].Lower), shape[0].Count).ToArray();
     }
 }

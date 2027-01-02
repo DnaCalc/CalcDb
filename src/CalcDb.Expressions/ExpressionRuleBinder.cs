@@ -66,8 +66,8 @@ public enum FieldRuleForm : byte
 /// </summary>
 public sealed class ExpressionRuleBinder(ExpressionContext query) : IMutationRuleBinder
 {
-    private readonly ExpressionContext _default = new(query.Lcid, query.Compare, query.DatabaseOrder, ExpressionUse.DefaultValue, query.TextOrder);
-    private readonly ExpressionContext _rule = new(query.Lcid, query.Compare, query.DatabaseOrder, ExpressionUse.ValidationRule, query.TextOrder);
+    private readonly ExpressionContext _default = new(query.Lcid, query.Compare, query.DatabaseOrder, ExpressionUse.DefaultValue, query.TextOrder, query.Ansi92Like);
+    private readonly ExpressionContext _rule = new(query.Lcid, query.Compare, query.DatabaseOrder, ExpressionUse.ValidationRule, query.TextOrder, query.Ansi92Like);
 
     /// <summary>
     /// Expands a field-level <c>ValidationRule</c> expression against <paramref name="columnName"/> and reports which
@@ -113,14 +113,15 @@ public sealed class ExpressionRuleBinder(ExpressionContext query) : IMutationRul
             {
                 if (hostFn.Parenless)
                 {
-                    // evidence/r-q129-expr-funcs/func-availability-contexts-{accdb,mdb} (clk_dt_bare_d, clk_dt_bare_n,
-                    // clk_txt_bare_t, after_dt2_bare_date_def, tval_row2):
-                    // bare unbracketed Now evaluates as Now(); bare Date/Time are literal strings on Text/Memo ("Time")
+                    // evidence/r-q129-expr-funcs/func-availability-contexts-accdb and func-availability-contexts-mdb
+                    // (clk_dt_bare_d, clk_dt_bare_n, clk_txt_bare_t, after_dt2_bare_date_def, tval_row2):
+                    // bare unbracketed Now on DateTime evaluates as Now(); bare Date/Time are literal strings on Text/Memo ("Time")
                     // and fail ACE 13 ("Type mismatch") on non-text columns (DateTime, ExtendedDateTime, etc.);
-                    // unprobed bare Timer stays refused by name.
+                    // unprobed bare Now on non-DateTime and bare Timer stay refused by name.
                     if (syntax.Root is { Kind: SyntaxKind.Name, Bracketed: false, Text: { } bareName })
                     {
-                        if (string.Equals(bareName, "Now", StringComparison.OrdinalIgnoreCase))
+                        if (string.Equals(bareName, "Now", StringComparison.OrdinalIgnoreCase)
+                            && column.TypeCode == NativeTypes.DateTime)
                         {
                             compileSource = "Now()";
                             isHostClock = true;
@@ -164,16 +165,22 @@ public sealed class ExpressionRuleBinder(ExpressionContext query) : IMutationRul
                 {
                     if (column.TypeCode == NativeTypes.Guid)
                     {
-                        // evidence/r-q129-expr-funcs/func-availability-contexts-{accdb,mdb} (clk_guid_date):
-                        // Date() on GUID fails ACE 13 ("Type mismatch").
-                        bindFailure = ExpressionFailure.Ace(ExpressionPhase.Bind, 13, "Type mismatch");
-                        notAdmitted = null;
+                        // evidence/r-q129-expr-funcs/func-availability-contexts-accdb and func-availability-contexts-mdb (clk_guid_date):
+                        // Date() on GUID fails ACE 13 ("Type mismatch"); other host-clock functions on GUID stay refused by name.
+                        if (syntax.Root is { Kind: SyntaxKind.Call, Bracketed: false, Items.Count: 0, Text: { } callName }
+                            && string.Equals(callName, "Date", StringComparison.OrdinalIgnoreCase))
+                        {
+                            bindFailure = ExpressionFailure.Ace(ExpressionPhase.Bind, 13, "Type mismatch");
+                            notAdmitted = null;
+                            return null;
+                        }
+                        notAdmitted = $"NotModelled.Function: host-clock function {hostFn.Name}() in DefaultValue on GUID column '{column.Name}'";
                         return null;
                     }
                     // evidence/r-q95-ready-gate, evidence/r-q99-ready-gate, &
-                    // evidence/r-q129-expr-funcs/func-availability-contexts-{accdb,mdb} (clk_bin_date, clk_bin_timer,
-                    // clk_ole_now, after_dt2_now_def, tval_row2):
-                    // paren-full Date()/Now()/Time()/Timer() (and bare Now) are admitted on DateTime, ExtendedDateTime,
+                    // evidence/r-q129-expr-funcs/func-availability-contexts-accdb and func-availability-contexts-mdb
+                    // (clk_bin_date, clk_bin_timer, clk_ole_now, after_dt2_now_def, tval_row2):
+                    // paren-full Date()/Now()/Time()/Timer() (and bare Now on DateTime) are admitted on DateTime, ExtendedDateTime,
                     // Binary, Ole, Text, Memo, Long, Integer, Double, Currency, Byte, Boolean (YesNo), Single, Numeric, and BigInt;
                     // unrecorded column types (Complex) stay refused by name.
                     if (column.TypeCode is not (NativeTypes.DateTime or NativeTypes.ExtendedDateTime
@@ -188,7 +195,8 @@ public sealed class ExpressionRuleBinder(ExpressionContext query) : IMutationRul
             }
         }
         ExpressionFailure? failure = null;
-        ExpressionProgram? program = cache is null
+        bool bypassCacheForRnd = compileSource.Contains("Rnd", StringComparison.OrdinalIgnoreCase);
+        ExpressionProgram? program = cache is null || bypassCacheForRnd
             ? ExpressionProgram.Compile(compileSource, new NoFields(), _default, out failure)
             : cache.GetOrAdd(
                 new ExpressionProgramCacheKey(
@@ -703,7 +711,7 @@ public sealed class ExpressionRuleBinder(ExpressionContext query) : IMutationRul
                 failure = null;
                 return true;
             }
-            // evidence/r-q129-expr-funcs/func-availability-contexts-{accdb,mdb} (clk_bin_timer, clk_ole_now, tval_row2):
+            // evidence/r-q129-expr-funcs/func-availability-contexts-accdb and func-availability-contexts-mdb (clk_bin_timer, clk_ole_now, tval_row2):
             // host-clock defaults on Binary / Ole store the raw little-endian IEEE 754 bytes of Timer() (VT_R4, 4 bytes)
             // or Date()/Now()/Time() (VT_DATE, 8 bytes) as VT_ARRAY|VT_UI1.
             if (isHostClock

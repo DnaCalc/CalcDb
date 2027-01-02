@@ -1105,8 +1105,11 @@ public sealed unsafe partial class ComHostExtensionTests
                     nint tableRs = OpenSelectRecordset(dbPtr, "T1", 2); // dbOpenDynaset on base table -> RecordsetObject
                     try
                     {
-                        // Detached -> FindFirst fails NotModelled.Function cleanly.
+                        // Detached -> FindFirst fails ACE 3072 ("Unknown function name", 0x800A0C00;
+                        // evidence/r-q129-expr-funcs/func-availability-contexts-accdb, func-availability-contexts-mdb).
                         Assert.Equal(HResults.DISP_E_EXCEPTION, TryInvokeStr1(tableRs, "FindFirst", "HostDouble(V) = 40", out ExcepInfo detFindEx));
+                        Assert.Equal(unchecked((int)0x800A0C00), detFindEx.Scode);
+                        Assert.Equal("Unknown function name", Marshal.PtrToStringBSTR(detFindEx.Description));
                         FreeExcepInfo(ref detFindEx);
 
                         // Attach x2 on Database -> FindFirst binds & positions on ID = 2 (20 * 2 = 40).
@@ -1119,6 +1122,8 @@ public sealed unsafe partial class ComHostExtensionTests
                         // Detach -> SAME criteria text MUST invalidate _criteria cache and refuse rather than serving stale binding.
                         db.HostContext = null;
                         Assert.Equal(HResults.DISP_E_EXCEPTION, TryInvokeStr1(tableRs, "FindFirst", "HostDouble(V) = 40", out ExcepInfo detAfterEx));
+                        Assert.Equal(unchecked((int)0x800A0C00), detAfterEx.Scode);
+                        Assert.Equal("Unknown function name", Marshal.PtrToStringBSTR(detAfterEx.Description));
                         FreeExcepInfo(ref detAfterEx);
 
                         // Attach x3 on Engine (fallback via EffectiveHostContext) -> SAME criteria text "HostDouble(V) = 40" rebinds (10/20/30 * 3 != 40 -> NoMatch),
@@ -1146,6 +1151,8 @@ public sealed unsafe partial class ComHostExtensionTests
                     {
                         db.HostContext = null;
                         Assert.Equal(HResults.DISP_E_EXCEPTION, TryInvokeStr1(selRs, "FindFirst", "HostDouble(V) = 40", out ExcepInfo sDetEx));
+                        Assert.Equal(unchecked((int)0x800A0C00), sDetEx.Scode);
+                        Assert.Equal("Unknown function name", Marshal.PtrToStringBSTR(sDetEx.Description));
                         FreeExcepInfo(ref sDetEx);
 
                         db.HostContext = hostX2;
