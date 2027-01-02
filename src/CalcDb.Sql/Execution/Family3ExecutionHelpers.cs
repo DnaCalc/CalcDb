@@ -119,6 +119,7 @@ internal interface IFamily3ExecutionHost : IFamily2ExecutionHost
     new bool DerivedTableUnordered { get; set; }
 
     List<NativeVariant[]>?[]? JoinedDerived { get; }
+    List<RowId?>?[]? JoinedDerivedBaseRowIds { get; }
     bool[]? JoinedDerivedOrdered { get; }
     long[]? JoinedDerivedRow { get; }
 
@@ -1569,7 +1570,7 @@ internal static unsafe class Family3ExecutionHelpers
 
     public static int ClassifySingleSlotWhere(BoundSelect plan)
     {
-        if (plan.Where is not { Fields.Count: > 0 } where)
+        if (plan.HavingPreFilter is not null || plan.Where is not { Fields.Count: > 0 } where)
         {
             return -1;
         }
@@ -2222,7 +2223,8 @@ internal sealed class DerivedScopeBindingOp(
     DerivedScopeOp inner,
     int sourceSlot,
     List<NativeVariant[]>?[]? joinedDerived,
-    bool[]? joinedDerivedOrdered) : IPhysicalOperator, IKnownRowCountOperator
+    bool[]? joinedDerivedOrdered,
+    List<RowId?>?[]? joinedDerivedBaseRowIds = null) : IPhysicalOperator, IKnownRowCountOperator
 {
     private bool _disposed;
 
@@ -2259,6 +2261,10 @@ internal sealed class DerivedScopeBindingOp(
             if (taken is not null)
             {
                 joinedDerived[sourceSlot] = taken;
+                if (joinedDerivedBaseRowIds is not null)
+                {
+                    joinedDerivedBaseRowIds[sourceSlot] = inner.TakeMaterializedBaseRowIds();
+                }
                 if (joinedDerivedOrdered is not null)
                 {
                     joinedDerivedOrdered[sourceSlot] = inner.IsOrdered;
@@ -2377,6 +2383,7 @@ internal static unsafe class Family3JoinExecutor
             || plan.Subqueries.Count > 0
             || plan.IsDomainAggregate
             || plan.ComplexExpansionList.Count > 0
+            || plan.HavingPreFilter is not null
             || HasPreservedOnFilter(tree)
             || (plan.Where is not null && (plan.Where.UsesSubqueries || plan.Where.UsesDomainFunctions || plan.Where.HasVolatileOrHostCall)))
         {
@@ -4148,14 +4155,8 @@ internal static unsafe class Family3JoinExecutor
                         if (failure is not null) return null;
                     }
 
-                    if (join.PreservedOnFilter is not null && host.Kind != ResultKind.Snapshot)
-                    {
-                        failure = SqlFailure.Open(
-                            SqlPhase.Open,
-                            "NotModelled.OuterJoinPreservedSideOnPredicate",
-                            "non-snapshot LEFT JOIN with a preserved-side ON predicate is not recorded");
-                        return null;
-                    }
+                    // evidence/r-q125-sql-clauses/outer-join-preserved-on-{accdb,mdb} (p06..p10):
+                    // PreservedOnFilter opens identically across Snapshot, Dynaset, and ForwardOnly cursors.
 
                     // Before scanning an indexed inner base table, attempt live IndexedNestedLoopJoinOp (e.g. derived outer x indexed PK inner)!
                     if (TryExecuteSourceNodeInlj(host, join, width, out List<RowId?[]>? inljList, out int inljMaxMatches, out failure))
@@ -5823,6 +5824,10 @@ internal static unsafe class Family3JoinExecutor
         rows = null;
         failure = null;
         BoundSelect plan = host.Plan;
+        if (plan.HavingPreFilter is not null)
+        {
+            return false;
+        }
         RowReader?[] readers = host.Readers;
         JoinNode? join = plan.Tree as JoinNode;
         ExpressionProgram? pred = join is not null ? join.On : plan.Where;

@@ -514,11 +514,12 @@ public sealed unsafe class Wave85SqlDistinctRowBinderParamsTests
             Assert.Equal(2, ReadAllTextRows(cur!).Count);
         }
 
-        // Unrecorded CSng(...) paired with non-Double arm stays refused by name.
+        // evidence/r-q126-order-agg-union/union-types-core-{accdb,mdb} (u56): CSng(...) UNION Text widens to Text (10, Size 255).
         using (BoundSelect? csngText = BoundSelect.Prepare("SELECT CSng(1) AS v FROM ONE UNION SELECT '1' FROM ONE", db, out SqlFailure? csngFail))
         {
-            Assert.Null(csngText);
-            Assert.Equal("NotModelled.UnionType", csngFail?.NotModelled);
+            Assert.Null(csngFail);
+            Assert.Equal(10, csngText!.Columns[0].FieldType);
+            Assert.Equal(255, csngText.Columns[0].Size);
         }
     }
 

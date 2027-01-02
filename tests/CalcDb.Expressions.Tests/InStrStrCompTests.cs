@@ -112,16 +112,28 @@ public sealed class InStrStrCompTests
         }
     }
 
-    [Theory]
-    [InlineData("InStr(1073741825, 'abc', 'a')", "NotModelled.InStrStartBound")]
-    [InlineData("InStr(1, 'abc', 'a', 4)", "NotModelled.Scalar.TextCompareMode")]
-    public void InStr_names_unmodelled_cases(string text, string expectedOpen)
+    [Fact]
+    public void InStr_high_start_and_compare_4_match_r_q129()
     {
-        using BoundExpression expr = Bind(text);
-        Assert.False(expr.Evaluate(EmptyRow.Instance));
-        Assert.NotNull(expr.LastFailure);
-        Assert.True(expr.LastFailure!.IsNotModelled);
-        Assert.Equal(expectedOpen, expr.LastFailure.NotModelled);
+        // evidence/r-q129-expr-funcs/info-instr-replace-bounds-{accdb,mdb} (is_st2p30p1, is_st2p30p1_e, is_cmp4):
+        // start > 1073741824 fails ACE 5 for non-empty string2 and returns start for empty string2; compare = 4 uses text compare.
+        using (BoundExpression highStart = Bind("InStr(1073741825, 'abc', 'a')"))
+        {
+            Assert.False(highStart.Evaluate(EmptyRow.Instance));
+            Assert.NotNull(highStart.LastFailure);
+            Assert.False(highStart.LastFailure!.IsNotModelled);
+            Assert.Equal(5, highStart.LastFailure.Number);
+        }
+        using (BoundExpression highStartEmpty = Bind("InStr(1073741825, 'abc', '')"))
+        {
+            Assert.True(highStartEmpty.Evaluate(EmptyRow.Instance), highStartEmpty.LastFailure?.ToString());
+            Assert.Equal(1073741825, (int)highStartEmpty.Value.Int64);
+        }
+        using (BoundExpression cmp4 = Bind("InStr(1, 'ABC', 'b', 4)"))
+        {
+            Assert.True(cmp4.Evaluate(EmptyRow.Instance), cmp4.LastFailure?.ToString());
+            Assert.Equal(2, (int)cmp4.Value.Int64);
+        }
     }
 
     [Theory]

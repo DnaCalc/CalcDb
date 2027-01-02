@@ -326,7 +326,7 @@ internal static class SelectOpenValidator
 
     internal static bool CanExecuteLiveCoveringScan(BoundSelect plan, PhysicalPlanNode root, ISqlDatabase database)
     {
-        if (!PhysicalPlanBuilder.IsFamily1PlanTree(root))
+        if (plan.HavingPreFilter is not null || !PhysicalPlanBuilder.IsFamily1PlanTree(root))
         {
             return false;
         }

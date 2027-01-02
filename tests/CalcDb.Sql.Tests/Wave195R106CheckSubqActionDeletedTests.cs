@@ -325,10 +325,10 @@ public sealed unsafe class Wave195R106CheckSubqActionDeletedTests
         (_, List<object?[]> rowsT1) = ReadSelectWithNames(db, "SELECT ID, K, V FROM T1 ORDER BY ID");
         AssertRowsEqual([[2, -5, 200]], rowsT1);
 
-        // Refused neighbour: unaliased derived table in comma FROM stays NotModelled.Subquery.
-        using BoundSelect? unaliased = BoundSelect.Prepare("SELECT T2.Val FROM (SELECT ID FROM T1), T2", db, out SqlFailure? unaliasedFail);
-        Assert.Null(unaliased);
-        Assert.Equal("NotModelled.Subquery", unaliasedFail?.NotModelled);
+        // Sealed in r-q125-sql-clauses/groupby-having-orderby-{accdb,mdb} (o18_der_unali_c):
+        // unaliased derived table in comma FROM is admitted and cross-joins with T2.
+        (_, List<object?[]> unaliasedRows) = ReadSelectWithNames(db, "SELECT T2.Val FROM (SELECT ID FROM T1), T2 ORDER BY T2.Val");
+        Assert.Equal(3, unaliasedRows.Count);
     }
 
     // =========================================================================

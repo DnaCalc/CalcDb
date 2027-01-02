@@ -263,6 +263,7 @@ public sealed unsafe class CrosstabOp : IPhysicalOperator
         SqlFailure? unprobedMixedBigInt = null;
         var keyEvaluators = new ExpressionEvaluator[keys];
         var aggArgEvaluators = new ExpressionEvaluator?[aggregates.Count];
+        SelectProjectionCoercer.ConditionalEvaluators?[]? aggCondEvaluators = HashAggregateOp.CreateAggConditionalEvaluators(plan);
         using ExpressionEvaluator pivotEval = xtab.Pivot.CreateEvaluator();
         using ExpressionEvaluator transformEval = xtab.Transform.CreateEvaluator();
         try
@@ -426,7 +427,7 @@ public sealed unsafe class CrosstabOp : IPhysicalOperator
 
                 for (int a = 0; a < rowAggCount; a++)
                 {
-                    if (!AggregateEvaluator.Step(plan, host, aggregates[a], aggArgEvaluators[a], ref CollectionsMarshal.AsSpan(rowStates)[(group * rowAggCount) + a], mixedBigIntSumColumns, ref unprobedMixedBigInt, host.At, out failure))
+                    if (!AggregateEvaluator.Step(plan, host, aggregates[a], aggArgEvaluators[a], ref CollectionsMarshal.AsSpan(rowStates)[(group * rowAggCount) + a], mixedBigIntSumColumns, ref unprobedMixedBigInt, host.At, out failure, aggCondEvaluators?[a]))
                     {
                         return null;
                     }
@@ -441,7 +442,7 @@ public sealed unsafe class CrosstabOp : IPhysicalOperator
                     }
                     for (int a = 0; a < xtabAggCount; a++)
                     {
-                        if (!AggregateEvaluator.Step(plan, host, aggregates[rowAggCount + a], aggArgEvaluators[rowAggCount + a], ref cell[a], mixedBigIntSumColumns, ref unprobedMixedBigInt, host.At, out failure))
+                        if (!AggregateEvaluator.Step(plan, host, aggregates[rowAggCount + a], aggArgEvaluators[rowAggCount + a], ref cell[a], mixedBigIntSumColumns, ref unprobedMixedBigInt, host.At, out failure, aggCondEvaluators?[rowAggCount + a]))
                         {
                             return null;
                         }
@@ -650,6 +651,7 @@ public sealed unsafe class CrosstabOp : IPhysicalOperator
         {
             SelectProjectionCoercer.DisposeEvaluators(keyEvaluators);
             SelectProjectionCoercer.DisposeEvaluators(aggArgEvaluators);
+            HashAggregateOp.DisposeConditionalEvaluators(aggCondEvaluators);
             Family2ExecutionHelpers.ClearProbe(probe, keys);
             groupCompositeKeys.Dispose();
             if (fixedTextVariants is not null)
@@ -719,7 +721,13 @@ public sealed unsafe class CrosstabOp : IPhysicalOperator
         failure = null;
         NativeVariant probe = pivotVal;
         NativeVariant ownedText = default;
-        static bool IsDynamicPivotNumericMixVarType(ushort vt) => vt == (ushort)VarType.I4;
+        // evidence/r-q126-order-agg-union/mixed-order-group-distinct-{accdb,mdb} (m34..m38):
+        // PIVOT over mixed Double/Currency/Date/Boolean/Decimal/BigInt/Int/Byte + Text coerces all non-text
+        // pivot values to their formatted heading text and merges/orders by heading text collation.
+        static bool IsDynamicPivotNumericMixVarType(ushort vt) => vt is (ushort)VarType.Bool
+            or (ushort)VarType.UI1 or (ushort)VarType.I2 or (ushort)VarType.I4 or (ushort)VarType.I8
+            or (ushort)VarType.R4 or (ushort)VarType.R8
+            or (ushort)VarType.Currency or (ushort)VarType.Date or (ushort)VarType.Decimal;
         try
         {
             if (headingTextMode && pivotVal.Vt is not ((ushort)VarType.Null or (ushort)VarType.Empty or (ushort)VarType.Bstr))
@@ -727,7 +735,7 @@ public sealed unsafe class CrosstabOp : IPhysicalOperator
                 if (!IsDynamicPivotNumericMixVarType(pivotVal.Vt))
                 {
                     bucketIndex = -1;
-                    failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.MixedOrderTypes", "PIVOT over mixed heading types beyond Long and Text");
+                    failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.MixedOrderTypes", "PIVOT over mixed heading types beyond numeric/date/bool and text");
                     return false;
                 }
                 string h = CrosstabHeading.FormatRuntimeValue(pivotVal, plan.Context, out _);

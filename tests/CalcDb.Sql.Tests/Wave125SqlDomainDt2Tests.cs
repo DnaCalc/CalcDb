@@ -139,8 +139,6 @@ public sealed unsafe class Wave125SqlDomainDt2Tests
     [Theory]
     [InlineData("SELECT DSum('D', 'T') AS v FROM One", "NotModelled.DomainExtendedDateTimeAggregate")]
     [InlineData("SELECT DAvg('D', 'T') AS v FROM One", "NotModelled.DomainExtendedDateTimeAggregate")]
-    [InlineData("SELECT DStDev('D', 'T') AS v FROM One", "NotModelled.DomainExtendedDateTimeAggregate")]
-    [InlineData("SELECT DVar('D', 'T') AS v FROM One", "NotModelled.DomainExtendedDateTimeAggregate")]
     [InlineData("SELECT DLookup(D, 'T') AS v FROM T WHERE ID = 3", "NotModelled.ExtendedDateTimeDomainArg")]
     [InlineData("SELECT DLookup('D', 'T', 'ID = ' & One.ID) AS v FROM One ORDER BY 1", "NotModelled.ExtendedDateTimeProjection")]
     [InlineData("SELECT DISTINCT DLookup('D', 'T', 'ID = ' & One.ID) AS v FROM One", "NotModelled.ExtendedDateTimeProjection")]
@@ -160,6 +158,30 @@ public sealed unsafe class Wave125SqlDomainDt2Tests
         Assert.Equal(MoveOutcome.Moved, cur!.MoveFirst());
         Assert.False(cur.Read(0, out _, out SqlFailure? rf));
         Assert.Equal(expectedNotModelled, rf?.NotModelled);
+    }
+
+    [Theory]
+    [InlineData("SELECT DStDev('D', 'T') AS v FROM One")]
+    [InlineData("SELECT DStDevP('D', 'T') AS v FROM One")]
+    [InlineData("SELECT DVar('D', 'T') AS v FROM One")]
+    [InlineData("SELECT DVarP('D', 'T') AS v FROM One")]
+    public void DomainEvaluator_stat_aggregates_over_DateTime2_fail_ace_3464(string sql)
+    {
+        // Sealed in evidence/r-q129-expr-funcs/domain-functions-core-accdb (ac_DStDev_CDt2..ac_DVarP_CDt2).
+        using WritableSqlFixture db = CreateDt2Fixture();
+        using BoundSelect? plan = BoundSelect.Prepare(sql, db, out SqlFailure? bf);
+        Assert.Null(bf);
+        using SelectCursor? cur = SelectCursor.Open(plan!, db, ResultKind.Snapshot, out SqlFailure? of);
+        if (of is not null)
+        {
+            Assert.False(of.IsNotModelled);
+            Assert.Equal(3464, of.Number);
+            return;
+        }
+        Assert.Equal(MoveOutcome.Moved, cur!.MoveFirst());
+        Assert.False(cur.Read(0, out _, out SqlFailure? rf));
+        Assert.False(rf!.IsNotModelled);
+        Assert.Equal(3464, rf.Number);
     }
 
     [Fact]
@@ -235,8 +257,11 @@ public sealed unsafe class Wave125SqlDomainDt2Tests
             Assert.Equal("x", Bstrs.Chars(v1.Pointer).ToString());
 
             Assert.Equal(MoveOutcome.Moved, cur.MoveNext());
-            Assert.False(cur.Read(0, out _, out SqlFailure? rf2));
-            Assert.Equal("NotModelled.ExtendedDateTimeProjection", rf2?.NotModelled);
+            // evidence/r-q126-order-agg-union/mixed-order-group-distinct-accdb (m48):
+            // IIf(cond, Text, DateTime2) projects DATETIME2 as Text formatted "MM/dd/yyyy HH:mm:ss.fffffff".
+            Assert.True(cur.Read(0, out NativeVariant v2, out SqlFailure? rf2), rf2?.ToString());
+            Assert.Equal((ushort)VarType.Bstr, v2.Vt);
+            Assert.Matches(@"^\d{2}/\d{2}/\d{4} \d{2}:\d{2}:\d{2}\.\d{7}$", Bstrs.Chars(v2.Pointer).ToString());
         }
 
         using (BoundSelect? plan = BoundSelect.Prepare("SELECT ID FROM T WHERE ID = 5 ORDER BY IIf(ID = 1, 'x', D)", db, out SqlFailure? bf))

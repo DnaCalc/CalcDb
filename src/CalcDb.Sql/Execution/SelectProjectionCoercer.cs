@@ -104,13 +104,29 @@ internal static unsafe class SelectProjectionCoercer
     }
 
     /// <summary>
-    /// Returns true when reading a bare stored <c>Decimal</c> column with precision &gt; 28 whose value is non-Null
-    /// (r-dec-read/accdb-daofield-sql-literal #73/#74/#116 &amp; r-ado-1b/param-decimal-scale #29).
+    /// Returns true when reading a bare stored <c>Decimal</c> column (or non-Count aggregate over one) with
+    /// precision &gt; 28 whose value is non-Null
+    /// (r-dec-read/accdb-daofield-sql-literal #73/#74/#116, r-ado-1b/param-decimal-scale #29,
+    /// r-q126/agg-mixed-and-edge-types a42..a46).
     /// </summary>
     public static bool IsBarePrecision38DecimalRead(ResultColumn col, in NativeVariant value) =>
-        col.Origin is ColumnOrigin.BaseColumn or ColumnOrigin.GroupKey
-        && col.SourceColumn is { Column: { TypeCode: NativeTypes.Numeric, CalculatedResultType: null, NumericPrecision: > 28 } }
-        && value.Vt != (ushort)VarType.Null;
+        value.Vt != (ushort)VarType.Null
+        && ((col.Origin is ColumnOrigin.BaseColumn or ColumnOrigin.GroupKey
+                && col.SourceColumn is { Column: { TypeCode: NativeTypes.Numeric, CalculatedResultType: null, NumericPrecision: > 28 } })
+            || (col.Origin == ColumnOrigin.Aggregate
+                && col.Aggregate is not (ResultAggregateKind.Count or ResultAggregateKind.CountRows)
+                && col.AggregateColumn is { TypeCode: NativeTypes.Numeric, CalculatedResultType: null, NumericPrecision: > 28 }));
+
+    public static SqlFailure CreateBarePrecision38DecimalFailure(ResultColumn col, SqlPhase phase) =>
+        col.Origin == ColumnOrigin.Aggregate
+            ? SqlFailure.Open(
+                phase,
+                "NotModelled.AggregateArgumentType",
+                $"reading non-Null {col.Aggregate} aggregate over Decimal column '{col.AggregateColumn!.Name}' of precision {col.AggregateColumn.NumericPrecision} > 28")
+            : SqlFailure.Open(
+                phase,
+                "NotModelled.FieldType",
+                $"reading bare Decimal column '{col.SourceColumn!.Column.Name}' of precision {col.SourceColumn.Column.NumericPrecision} > 28");
 
     /// <summary>
     /// Evaluates one column using owned <see cref="ExpressionEvaluator"/> / <see cref="ConditionalEvaluators"/>
@@ -256,7 +272,8 @@ internal static unsafe class SelectProjectionCoercer
         out SqlFailure? failure,
         bool valueIsExtendedDateTime = false,
         bool isExtendedDateTimeIIf = false,
-        bool allowDomainExtendedDateTimeText = false)
+        bool allowDomainExtendedDateTimeText = false,
+        bool valueIsGuid = false)
     {
         converted = default;
         failure = null;
@@ -274,9 +291,9 @@ internal static unsafe class SelectProjectionCoercer
                 }
                 if (RelationalOrder.TryReadExtendedDateTimePayload(source, out ExtendedDateTimeValue dt2))
                 {
-                    // evidence/r-access-udf-context/domain-functions-complex-and-types-accdb (b2-domain-complex-types.a1.json
-                    // calls 211, 215, 219, 227, 231, 239, 306..334): standalone DAO and ADO project DATETIME2 domain-function
-                    // results as Text (Field.Type = 10) formatted "MM/dd/yyyy HH:mm:ss.fffffff".
+                    // evidence/r-access-udf-context/domain-functions-complex-and-types-accdb (b2-domain-complex-types) and
+                    // evidence/r-q126-order-agg-union/mixed-order-group-distinct-accdb (m48: IIf(Id<=2, CDt2, CTxt)):
+                    // DATETIME2 projected as Text (Field.Type = 10) formats as "MM/dd/yyyy HH:mm:ss.fffffff".
                     dt2.ToComponents(out int y, out int m, out int d, out int h, out int min, out int s, out int frac7);
                     string formatted = string.Create(
                         CultureInfo.InvariantCulture,
@@ -406,15 +423,73 @@ internal static unsafe class SelectProjectionCoercer
                 converted = new NativeVariant { Vt = (ushort)VarType.Bstr, Pointer = evenBstr };
                 return true;
             }
+            if (valueIsGuid)
+            {
+                ReadOnlySpan<char> chars = Bstrs.Chars(source.Pointer);
+                if (chars.Length >= 8
+                    && chars[0] == '{'
+                    && chars[^1] == '}'
+                    && chars.StartsWith("{guid {", StringComparison.OrdinalIgnoreCase)
+                    && chars[^2] == '}')
+                {
+                    // evidence/r-q126-order-agg-union/mixed-order-group-distinct-{accdb,mdb} (m29, m31, m33):
+                    // GUID column projected through a Text (Field.Type = 10) expression strips the "{guid ...}" wrapper -> "{...}".
+                    ReadOnlySpan<char> unwrapped = chars[6..^1];
+                    nint unwrappedBstr = Bstrs.FromUnits(unwrapped.Length, unwrapped, static (dest, s) => s.CopyTo(dest));
+                    converted = new NativeVariant { Vt = (ushort)VarType.Bstr, Pointer = unwrappedBstr };
+                    return true;
+                }
+            }
             return false;
+        }
+        if (ft == 10 && source.Vt == (ushort)(VarType.Array | VarType.UI1))
+        {
+            // evidence/r-q126-order-agg-union/mixed-order-group-distinct-{accdb,mdb} (m28, m29):
+            // Binary column projected through a Text (Field.Type = 10) expression reinterprets its raw bytes as UTF-16LE.
+            if (source.Pointer == 0)
+            {
+                return false;
+            }
+            (int Lower, int Count)[] shape = SafeArrays.Shape(source.Pointer);
+            if (shape.Length != 1)
+            {
+                return false;
+            }
+            int evenLen = shape[0].Count & ~1;
+            nint binBstr = evenLen == 0
+                ? Bstrs.FromUnits(0, 0, static (_, _) => { })
+                : Bstrs.FromBytes(new ReadOnlySpan<byte>(SafeArrays.ElementPointer(source.Pointer, shape[0].Lower), evenLen));
+            converted = new NativeVariant { Vt = (ushort)VarType.Bstr, Pointer = binBstr };
+            return true;
         }
         if (ft == 10 && source.Vt == (ushort)VarType.Bool)
         {
-            // r-q52-ddl-make-domain/domain-all-scalar-dao-* (#74 DLookup('Active', 'Items')):
-            // Yes/No projected through a Text column (domain function) formats as "-1" / "0", not "True" / "False".
+            // r-q52-ddl-make-domain/domain-all-scalar-dao-* (#74 DLookup('Active', 'Items')),
+            // evidence/r-q126-order-agg-union/mixed-order-group-distinct-{accdb,mdb} (m09, m25):
+            // Yes/No projected through a Text column formats as "-1" / "0", not "True" / "False".
             string text = (short)source.Int64 != 0 ? "-1" : "0";
             nint bstr = Bstrs.FromUnits(text.Length, text, static (dest, s) => s.AsSpan().CopyTo(dest));
             converted = new NativeVariant { Vt = (ushort)VarType.Bstr, Pointer = bstr };
+            return true;
+        }
+        if (ft == 10 && source.Vt == (ushort)VarType.I8)
+        {
+            // evidence/r-q126-order-agg-union/mixed-order-group-distinct-accdb (m45): BigInt -> Text formats as invariant integer text.
+            string text = source.Int64.ToString(CultureInfo.InvariantCulture);
+            nint bstr = Bstrs.FromUnits(text.Length, text, static (dest, s) => s.AsSpan().CopyTo(dest));
+            converted = new NativeVariant { Vt = (ushort)VarType.Bstr, Pointer = bstr };
+            return true;
+        }
+        if (ft == 4 && source.Vt == (ushort)VarType.Bool)
+        {
+            // evidence/r-q126-order-agg-union/mixed-order-group-distinct-{accdb,mdb} (m23, m24): Yes/No -> Long is -1 / 0.
+            converted = new NativeVariant { Vt = (ushort)VarType.I4, Int64 = (uint)(int)(short)source.Int64 };
+            return true;
+        }
+        if (ft == 8 && source.Vt == (ushort)VarType.Bool)
+        {
+            // evidence/r-q126-order-agg-union/mixed-order-group-distinct-{accdb,mdb} (m22): Yes/No -> Date is -1.0 / 0.0.
+            converted = new NativeVariant { Vt = (ushort)VarType.Date, Double = (short)source.Int64 };
             return true;
         }
         if (ft == 16)
@@ -504,13 +579,11 @@ internal static unsafe class SelectProjectionCoercer
 
         if (IsBarePrecision38DecimalRead(col, rawValue))
         {
-            // r-dec-read/accdb-daofield-sql-literal #73/#74/#116 & r-ado-1b/param-decimal-scale #29:
+            // r-dec-read/accdb-daofield-sql-literal #73/#74/#116, r-ado-1b/param-decimal-scale #29,
+            // r-q126/agg-mixed-and-edge-types a42..a46:
             // Precision-38 Decimal values evaluate in SQL expressions (WHERE N = ?, CStr(N), CDbl(N)) and ADO
-            // reads, while non-Null bare DAO Field.Value / Collect reads fail 3000 via SelectRecordset.cs:5699.
-            failure = SqlFailure.Open(
-                phase,
-                "NotModelled.FieldType",
-                $"reading bare Decimal column '{col.SourceColumn!.Column.Name}' of precision {col.SourceColumn.Column.NumericPrecision} > 28");
+            // reads, while non-Null bare DAO Field.Value / non-Count aggregate reads refuse cleanly.
+            failure = CreateBarePrecision38DecimalFailure(col, phase);
             return false;
         }
 
@@ -518,6 +591,8 @@ internal static unsafe class SelectProjectionCoercer
             && !(plan.SuppressUnboundExpressionProjection && col.TypeRule != ColumnTypeRule.Bound))
         {
             bool rawIsExtDt = (rawFlags & ColumnSemanticFlags.ExtendedDateTime) != 0;
+            bool rawIsGuid = (rawFlags & ColumnSemanticFlags.Guid) != 0;
+            bool allowDt2Text = allowDomainExtendedDateTimeText || !col.IsDomainFunctionCall;
             if (TryProjectValue(
                 rawValue,
                 effectiveFieldType,
@@ -527,7 +602,8 @@ internal static unsafe class SelectProjectionCoercer
                 out SqlFailure? projFailure,
                 rawIsExtDt,
                 col.IsExtendedDateTimeIIf,
-                allowDomainExtendedDateTimeText: allowDomainExtendedDateTimeText))
+                allowDomainExtendedDateTimeText: allowDt2Text,
+                valueIsGuid: rawIsGuid))
             {
                 owned = projected;
                 if (effectiveFieldType == 15)

@@ -184,11 +184,11 @@ public sealed partial class BoundSelect
                     qp.Used = true;
                     return new SlotBinding(ParameterSlot0 + qIdx, qp.Declaring, StaticType.Value, OperandOrigin.Parameter, false);
                 }
-                // r-def-expr-sql/sql-foreign-identifier-quoting calls 42, 49, 63, 70, 77, 84:
-                // @ID, :ID, @p, :p bind as implicit unresolved parameters (never as table columns) so OpenRecordset fails 3061.
-                // Track distinct syntax offsets because WHERE binding can visit the same node more than once.
+                // r-def-expr-sql/sql-foreign-identifier-quoting calls 42, 49, 63, 70, 77, 84,
+                // r-q129-expr-funcs/param-markers-contexts-{accdb,mdb}:
+                // @ID, :ID, @p, :p bind to a matching declared PARAMETER if present, else as implicit unresolved parameters.
                 (_foreignParameterMarkerOffsets ??= []).Add(node.Offset);
-                int markerIndex = parameters.FindIndex(p => !p.Declared && p.Is(name));
+                int markerIndex = parameters.FindIndex(p => p.Is(name));
                 if (markerIndex < 0)
                 {
                     parameters.Add(new QueryParameter(name, 10, Declared: false));
@@ -196,7 +196,17 @@ public sealed partial class BoundSelect
                 }
                 QueryParameter mp = parameters[markerIndex];
                 mp.Used = true;
-                return new SlotBinding(ParameterSlot0 + markerIndex, mp.Declaring, StaticType.Value, OperandOrigin.Parameter, false);
+                bool isGuidMarker = mp.Declared && mp.DaoType == 15;
+                return new SlotBinding(
+                    ParameterSlot0 + markerIndex,
+                    mp.Declaring,
+                    mp.Declared && mp.DaoType == 1 ? StaticType.Boolean : StaticType.Value,
+                    OperandOrigin.Parameter,
+                    IsExtendedDateTime: mp.Declared && mp.DaoType is 20 or 26,
+                    IsGuid: isGuidMarker,
+                    AllowBareBinary: mp.Declared && mp.DaoType is 9 or 11,
+                    IsDeclaredParameter: mp.Declared,
+                    AllowBareGuid: isGuidMarker);
             }
             int declaredIdx = parameters.FindIndex(p => p.Declared && p.Is(name));
             if (declaredIdx >= 0)

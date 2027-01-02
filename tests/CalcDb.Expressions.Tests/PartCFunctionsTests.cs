@@ -246,7 +246,9 @@ public sealed class PartCFunctionsTests
         Assert.Null(chSyntax.Failure);
         using BoundExpression? chDv = BoundExpression.Bind(chSyntax, Schema, dvCtx, out ExpressionFailure? chDvFail);
         Assert.Null(chDv);
-        Assert.Equal("NotModelled.Function", chDvFail?.NotModelled);
+        Assert.NotNull(chDvFail);
+        Assert.False(chDvFail!.IsNotModelled);
+        Assert.Equal(3388, chDvFail.Number);
     }
 
     [Fact]

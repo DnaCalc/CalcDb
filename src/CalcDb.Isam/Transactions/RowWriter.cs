@@ -2943,7 +2943,7 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
             {
                 return NotWritten($"{index.Logical.Name}: {keyFailure}");
             }
-            ReadOnlySpan<byte> newKey = newEntry.AsSpan(0, newEntry.Length - 4);
+            ReadOnlySpan<byte> newKey = newEntry.AsSpan(0, newEntry.Length - _d.IndexPage.LeafTrailerBytes);
             if (LeafForInsert(physical, newEntry, seen, out string? descentFailure) is not { } targetLeaf)
             {
                 return NotWritten($"{index.Logical.Name}: {descentFailure}");
@@ -3363,7 +3363,7 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
             {
                 return NotWritten($"{index.Logical.Name}: {keyFailure}");
             }
-            ReadOnlySpan<byte> oldKey = oldEntry.AsSpan(0, oldEntry.Length - 4);
+            ReadOnlySpan<byte> oldKey = oldEntry.AsSpan(0, oldEntry.Length - _d.IndexPage.LeafTrailerBytes);
             uint targetLeaf;
             int leafEntryCount;
             IndexPage? emptyLeafDecoded = null;
@@ -6420,18 +6420,28 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
         List<byte[]> all = [.. entries];
         int insertAt = all.FindIndex(e => IndexKeys.Compare(e, newEntry) > 0);
         all.Insert(insertAt < 0 ? all.Count : insertAt, newEntry);
-        if (!TryPickLeafSplit(all, _d.IndexPage.EntryAreaBytes, out int splitAt, out int genLowerPrefix, out int genUpperPrefix))
+        int entryAreaBytes = _d.IndexPage.EntryAreaBytes;
+        int rowIdBytes = _d.IndexPage.LeafTrailerBytes;
+        if (TryPickLeafSplit(all, entryAreaBytes, rowIdBytes, out int splitAt, out int genLowerPrefix, out int genUpperPrefix))
         {
-            failure = $"the {all.Count} entries on leaf {leafPage} cannot fit into two split leaves";
+            List<byte[]> genLower = all.GetRange(0, splitAt);
+            List<byte[]> genUpper = all.GetRange(splitAt, all.Count - splitAt);
+            bool genJoinsLower = insertAt >= 0 && insertAt < splitAt;
+            return leafPage == physical.RootPage
+                ? SplitRoot(physical, leaf, genLower, genLowerPrefix, genUpper, genUpperPrefix, allocator, seen, edits, out failure, copyLower: true, copyUpper: genJoinsLower)
+                : SplitLeaf(physical, leafPage, leaf, genLower, genLowerPrefix, genUpper, genUpperPrefix, newEntry, allocator, seen, edits, descentPath, out failure);
+        }
+        if (!TryPartitionLeafEntries(all, entryAreaBytes, rowIdBytes, out List<LeafPartition> parts))
+        {
+            failure = $"the {all.Count} entries on leaf {leafPage} cannot fit into split leaves";
             return false;
         }
-        List<byte[]> genLower = all.GetRange(0, splitAt);
-        List<byte[]> genUpper = all.GetRange(splitAt, all.Count - splitAt);
-        bool genJoinsLower = insertAt >= 0 && insertAt < splitAt;
         return leafPage == physical.RootPage
-            ? SplitRoot(physical, leaf, genLower, genLowerPrefix, genUpper, genUpperPrefix, allocator, seen, edits, out failure, copyLower: true, copyUpper: genJoinsLower)
-            : SplitLeaf(physical, leafPage, leaf, genLower, genLowerPrefix, genUpper, genUpperPrefix, newEntry, allocator, seen, edits, descentPath, out failure);
+            ? SplitRootMulti(physical, leaf, all, parts, allocator, seen, edits, out failure)
+            : SplitLeafMulti(physical, leafPage, leaf, all, parts, allocator, seen, edits, descentPath, out failure);
     }
+
+    internal readonly record struct LeafPartition(int Start, int Count, int PrefixLength);
 
     private static int IndexEntryPayloadBytes(IReadOnlyList<byte[]> entries, int prefixLength)
     {
@@ -6443,51 +6453,83 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
         return used;
     }
 
-    private static bool TryPickLeafSplit(IReadOnlyList<byte[]> sortedEntries, int entryAreaBytes, out int splitAt, out int lowerPrefix, out int upperPrefix)
+    internal static bool TryPickLeafSplit(
+        IReadOnlyList<byte[]> sortedEntries,
+        int entryAreaBytes,
+        int rowIdBytes,
+        out int splitAt,
+        out int lowerPrefix,
+        out int upperPrefix)
     {
-        int m = sortedEntries.Count;
+        // Two-tier prefix policy (II-05 §9; W-05/growth-structural-closure; gqv4):
+        // 1. Prefer the key-only prefix cap (entry.Length - rowIdBytes, excluding the 4-byte [u24BE page, u8 slot]
+        //    RowId trailer in both standard ACCDB and 64 GiB Large-File Mode per A-04 §§1.2, 4.1) so duplicate-key
+        //    inserts across data pages keep sharing the stored prefix whenever a 2-way split fits.
+        // 2. If no 2-way split fits under the key-only cap (e.g., tightly compressed 1,802-entry Date leaves whose
+        //    stored prefix overlaps high RowId bytes), fall back to full CommonPrefixLength (up to min(len) - 1).
+        if (TryPickLeafSplitRange(sortedEntries, 0, sortedEntries.Count, entryAreaBytes, rowIdBytes, out splitAt, out lowerPrefix, out upperPrefix))
+        {
+            return true;
+        }
+        return rowIdBytes > 1
+            && TryPickLeafSplitRange(sortedEntries, 0, sortedEntries.Count, entryAreaBytes, suffixReserveBytes: 1, out splitAt, out lowerPrefix, out upperPrefix);
+    }
+
+    private static bool TryPickLeafSplitRange(
+        IReadOnlyList<byte[]> sortedEntries,
+        int rangeStart,
+        int rangeCount,
+        int entryAreaBytes,
+        int suffixReserveBytes,
+        out int splitAt,
+        out int lowerPrefix,
+        out int upperPrefix)
+    {
         splitAt = 0;
         lowerPrefix = 0;
         upperPrefix = 0;
-        if (m < 2)
+        if (rangeCount < 2)
         {
             return false;
         }
-        // Cap fresh prefix lengths to key bytes only (excluding the 4-byte [dataPage(3B), slot(1B)] suffix)
-        // so inserts of duplicate keys on other data pages still share the stored prefix (II-05 §9).
-        int[] prefLen = new int[m];
-        int p = Math.Max(0, sortedEntries[0].Length - 4);
+        int reserve = Math.Max(1, suffixReserveBytes);
+        int[] prefLen = new int[rangeCount];
+        byte[] first = sortedEntries[rangeStart];
+        int p = Math.Max(0, first.Length - reserve);
         prefLen[0] = p;
-        for (int i = 1; i < m; i++)
+        for (int i = 1; i < rangeCount; i++)
         {
-            int keyCap = Math.Max(0, sortedEntries[i].Length - 4);
-            p = Math.Min(p, Math.Min(keyCap, sortedEntries[0].AsSpan(0, p).CommonPrefixLength(sortedEntries[i])));
+            byte[] entry = sortedEntries[rangeStart + i];
+            int cap = Math.Max(0, entry.Length - reserve);
+            p = Math.Min(p, Math.Min(cap, first.AsSpan(0, p).CommonPrefixLength(entry)));
             prefLen[i] = p;
         }
-        int[] sufLen = new int[m];
-        p = Math.Max(0, sortedEntries[m - 1].Length - 4);
-        sufLen[m - 1] = p;
-        for (int i = m - 2; i >= 0; i--)
+        int[] sufLen = new int[rangeCount];
+        byte[] last = sortedEntries[rangeStart + rangeCount - 1];
+        p = Math.Max(0, last.Length - reserve);
+        sufLen[rangeCount - 1] = p;
+        for (int i = rangeCount - 2; i >= 0; i--)
         {
-            int keyCap = Math.Max(0, sortedEntries[i].Length - 4);
-            p = Math.Min(p, Math.Min(keyCap, sortedEntries[m - 1].AsSpan(0, p).CommonPrefixLength(sortedEntries[i])));
+            byte[] entry = sortedEntries[rangeStart + i];
+            int cap = Math.Max(0, entry.Length - reserve);
+            p = Math.Min(p, Math.Min(cap, last.AsSpan(0, p).CommonPrefixLength(entry)));
             sufLen[i] = p;
         }
-        int[] sumLen = new int[m + 1];
-        for (int i = 0; i < m; i++)
+        int[] sumLen = new int[rangeCount + 1];
+        for (int i = 0; i < rangeCount; i++)
         {
-            sumLen[i + 1] = sumLen[i] + sortedEntries[i].Length;
+            sumLen[i + 1] = sumLen[i] + sortedEntries[rangeStart + i].Length;
         }
         int bestDiff = int.MaxValue;
         int bestMidDist = int.MaxValue;
-        int midTarget = m / 2;
+        int midTarget = rangeCount / 2;
         bool found = false;
-        for (int s = 1; s < m; s++)
+        for (int s = 1; s < rangeCount; s++)
         {
             int lp = s == 1 ? 0 : prefLen[s - 1];
-            int up = (m - s) == 1 ? 0 : sufLen[s];
+            int up = (rangeCount - s) == 1 ? 0 : sufLen[s];
             int lowerUsed = sumLen[s] - ((s - 1) * lp);
-            int upperUsed = (sumLen[m] - sumLen[s]) - ((m - s - 1) * up);
+            int upperUsed = (sumLen[rangeCount] - sumLen[s]) - ((rangeCount - s - 1) * up);
             if (lowerUsed > entryAreaBytes || upperUsed > entryAreaBytes)
             {
                 continue;
@@ -6505,6 +6547,178 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
             }
         }
         return found;
+    }
+
+    internal static bool TryPartitionLeafEntries(
+        IReadOnlyList<byte[]> sortedEntries,
+        int entryAreaBytes,
+        int rowIdBytes,
+        out List<LeafPartition> partitions)
+    {
+        partitions = [];
+        int m = sortedEntries.Count;
+        if (m < 2)
+        {
+            return false;
+        }
+        for (int i = 0; i < m; i++)
+        {
+            if (sortedEntries[i].Length == 0 || sortedEntries[i].Length > entryAreaBytes)
+            {
+                return false;
+            }
+        }
+        if (!TryGreedyPartitionLeafEntries(sortedEntries, entryAreaBytes, suffixReserveBytes: 1, out List<LeafPartition> fullParts))
+        {
+            return false;
+        }
+        List<LeafPartition>? keyParts = null;
+        bool useKeyOnlyTier = rowIdBytes > 1
+            && TryGreedyPartitionLeafEntries(sortedEntries, entryAreaBytes, suffixReserveBytes: rowIdBytes, out keyParts)
+            && keyParts.Count <= fullParts.Count;
+        List<LeafPartition> chosen = useKeyOnlyTier ? keyParts! : fullParts;
+        if (chosen.Count < 2)
+        {
+            if (!TryPickLeafSplit(sortedEntries, entryAreaBytes, rowIdBytes, out int splitAt, out int lp, out int up))
+            {
+                return false;
+            }
+            partitions =
+            [
+                new LeafPartition(0, splitAt, lp),
+                new LeafPartition(splitAt, m - splitAt, up),
+            ];
+            return true;
+        }
+        int reserveForRebalance = useKeyOnlyTier ? rowIdBytes : 1;
+        for (int i = chosen.Count - 2; i >= 0; i--)
+        {
+            LeafPartition left = chosen[i];
+            LeafPartition right = chosen[i + 1];
+            int combinedStart = left.Start;
+            int combinedCount = left.Count + right.Count;
+            bool rebalanced = TryPickLeafSplitRange(
+                sortedEntries,
+                combinedStart,
+                combinedCount,
+                entryAreaBytes,
+                rowIdBytes,
+                out int splitAt,
+                out int lp,
+                out int up);
+            if (!rebalanced && reserveForRebalance == 1)
+            {
+                rebalanced = TryPickLeafSplitRange(
+                    sortedEntries,
+                    combinedStart,
+                    combinedCount,
+                    entryAreaBytes,
+                    suffixReserveBytes: 1,
+                    out splitAt,
+                    out lp,
+                    out up);
+            }
+            if (rebalanced)
+            {
+                chosen[i] = new LeafPartition(combinedStart, splitAt, lp);
+                chosen[i + 1] = new LeafPartition(combinedStart + splitAt, combinedCount - splitAt, up);
+            }
+        }
+        if (!useKeyOnlyTier && rowIdBytes > 1)
+        {
+            for (int i = 0; i < chosen.Count; i++)
+            {
+                LeafPartition part = chosen[i];
+                if (part.Count <= 1)
+                {
+                    if (part.PrefixLength != 0)
+                    {
+                        chosen[i] = part with { PrefixLength = 0 };
+                    }
+                    continue;
+                }
+                int keyPrefix = ComputeRangePrefix(sortedEntries, part.Start, part.Count, rowIdBytes);
+                if (keyPrefix < part.PrefixLength && ComputeRangePayloadBytes(sortedEntries, part.Start, part.Count, keyPrefix) <= entryAreaBytes)
+                {
+                    chosen[i] = part with { PrefixLength = keyPrefix };
+                }
+            }
+        }
+        partitions = chosen;
+        return true;
+    }
+
+    private static bool TryGreedyPartitionLeafEntries(
+        IReadOnlyList<byte[]> sortedEntries,
+        int entryAreaBytes,
+        int suffixReserveBytes,
+        out List<LeafPartition> partitions)
+    {
+        partitions = [];
+        int m = sortedEntries.Count;
+        int reserve = Math.Max(1, suffixReserveBytes);
+        int start = 0;
+        while (start < m)
+        {
+            byte[] first = sortedEntries[start];
+            if (first.Length > entryAreaBytes)
+            {
+                partitions.Clear();
+                return false;
+            }
+            int sumLen = first.Length;
+            int prefix = Math.Max(0, first.Length - reserve);
+            int bestCount = 1;
+            int bestPrefix = 0;
+            for (int end = start + 1; end < m; end++)
+            {
+                byte[] entry = sortedEntries[end];
+                int cap = Math.Max(0, entry.Length - reserve);
+                int nextPrefix = Math.Min(prefix, Math.Min(cap, first.AsSpan(0, prefix).CommonPrefixLength(entry)));
+                int nextSumLen = sumLen + entry.Length;
+                int count = end - start + 1;
+                int used = nextSumLen - ((count - 1) * nextPrefix);
+                if (used > entryAreaBytes)
+                {
+                    break;
+                }
+                prefix = nextPrefix;
+                sumLen = nextSumLen;
+                bestCount = count;
+                bestPrefix = nextPrefix;
+            }
+            partitions.Add(new LeafPartition(start, bestCount, bestCount == 1 ? 0 : bestPrefix));
+            start += bestCount;
+        }
+        return partitions.Count > 0;
+    }
+
+    private static int ComputeRangePrefix(IReadOnlyList<byte[]> sortedEntries, int start, int count, int suffixReserveBytes)
+    {
+        if (count <= 1)
+        {
+            return 0;
+        }
+        int reserve = Math.Max(1, suffixReserveBytes);
+        byte[] first = sortedEntries[start];
+        int p = Math.Max(0, first.Length - reserve);
+        for (int i = 1; i < count; i++)
+        {
+            byte[] entry = sortedEntries[start + i];
+            int cap = Math.Max(0, entry.Length - reserve);
+            p = Math.Min(p, Math.Min(cap, first.AsSpan(0, p).CommonPrefixLength(entry)));
+        }
+        return p;
+    }
+
+    private static int ComputeRangePayloadBytes(IReadOnlyList<byte[]> sortedEntries, int start, int count, int prefixLength)
+    {
+        int used = 0;
+        for (int i = 0; i < count; i++)
+        {
+            used += i == 0 ? sortedEntries[start + i].Length : sortedEntries[start + i].Length - prefixLength;
+        }
+        return used;
     }
 
     private static bool TryPickInteriorSplit(
@@ -6669,6 +6883,192 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
         }
         byte[] lowerFence = IndexPages.InteriorEntry(lower[^1], leafPage);
         return InsertIntoInterior(physical, path, path.Count - 2, leafPage, lowerFence, added, allocator, seen, edits, out failure);
+    }
+
+    /// <summary>
+    /// General <c>K &gt;= 2</c> root-leaf split (W-05/growth-structural-closure; gqv4): allocates <c>K</c> new leaf
+    /// pages linked in peer order and rewrites <see cref="PhysicalIndex.RootPage"/> as a level-1 interior page holding
+    /// the <c>K - 1</c> separators (cascading via <see cref="InsertIntoInterior"/> if the separators exceed one page).
+    /// </summary>
+    internal bool SplitRootMulti(
+        PhysicalIndex physical,
+        IndexPage root,
+        List<byte[]> all,
+        IReadOnlyList<LeafPartition> parts,
+        PageAllocator allocator,
+        PrivateOverlay? seen,
+        List<PageEdit> edits,
+        out string? failure)
+    {
+        failure = null;
+        byte[]? fullRaw = ReadEffectivePage(physical.RootPage, seen, edits);
+        if (fullRaw is null)
+        {
+            failure = $"root {physical.RootPage} could not be pinned";
+            return false;
+        }
+        int k = parts.Count;
+        if (k < 2)
+        {
+            failure = $"root split requires at least 2 partitions, got {k}";
+            return false;
+        }
+        uint[] leafPages = new uint[k];
+        for (int i = 0; i < k; i++)
+        {
+            if (NewLeaf(physical, allocator, seen, edits, out failure) is not { } page)
+            {
+                return false;
+            }
+            leafPages[i] = page;
+        }
+        for (int i = 0; i < k; i++)
+        {
+            LeafPartition part = parts[i];
+            List<byte[]> partEntries = all.GetRange(part.Start, part.Count);
+            byte[] leafBytes = NewLeafBytes(fullRaw, root.Owner, copy: false);
+            IndexPages.SetPeers(leafBytes, i == 0 ? 0u : leafPages[i - 1], i == k - 1 ? 0u : leafPages[i + 1], _d);
+            if (!IndexPages.TryWriteEntries(leafBytes, partEntries, part.PrefixLength, _d, out failure))
+            {
+                failure = $"the split leaf {i}: {failure}";
+                return false;
+            }
+            edits.Add(new PageEdit(leafPages[i], new WholePage(leafBytes), PageRole.Index));
+        }
+        List<byte[]> separators = new(k - 1);
+        for (int i = 0; i < k - 1; i++)
+        {
+            LeafPartition part = parts[i];
+            byte[] lastEntry = all[part.Start + part.Count - 1];
+            separators.Add(IndexPages.InteriorEntry(lastEntry, leafPages[i]));
+        }
+        byte[] rootBytes = fullRaw.ToArray();
+        if (IndexPages.TryMakeInterior(rootBytes, separators, leafPages[k - 1], 1, _d, out failure))
+        {
+            edits.Add(new PageEdit(physical.RootPage, new WholePage(rootBytes), PageRole.Index));
+            return true;
+        }
+        // Fallback when K - 1 separators exceed one interior page: seed with the first separator and cascade the rest.
+        rootBytes = fullRaw.ToArray();
+        if (!IndexPages.TryMakeInterior(rootBytes, [separators[0]], leafPages[1], 1, _d, out failure))
+        {
+            failure = $"the root: {failure}";
+            return false;
+        }
+        edits.Add(new PageEdit(physical.RootPage, new WholePage(rootBytes), PageRole.Index));
+        for (int i = 1; i < k - 1; i++)
+        {
+            byte[] hintEntry = all[parts[i].Start];
+            if (!FindPathToIndexPage(physical, leafPages[i], hintEntry, seen, edits, out List<uint> stepPath, out failure) || stepPath.Count < 2)
+            {
+                failure ??= $"parent of split leaf {leafPages[i]} could not be located";
+                return false;
+            }
+            if (!InsertIntoInterior(physical, stepPath, stepPath.Count - 2, leafPages[i], separators[i], leafPages[i + 1], allocator, seen, edits, out failure))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /// <summary>
+    /// General <c>K &gt;= 2</c> non-root leaf split (W-05/growth-structural-closure; gqv4): keeps partition 0 on
+    /// <paramref name="leafPage"/>, allocates <c>K - 1</c> new leaves linked in peer order (updating the old
+    /// <see cref="IndexPage.NextPeer"/>'s <c>PreviousPeer</c> to the last new leaf), and inserts each of the
+    /// <c>K - 1</c> separators sequentially into the parent interior chain (re-resolving the live ancestor path after
+    /// each step so mid-split parent or root interior splits are tracked cleanly).
+    /// </summary>
+    internal bool SplitLeafMulti(
+        PhysicalIndex physical,
+        uint leafPage,
+        IndexPage leaf,
+        List<byte[]> all,
+        IReadOnlyList<LeafPartition> parts,
+        PageAllocator allocator,
+        PrivateOverlay? seen,
+        List<PageEdit> edits,
+        IReadOnlyList<uint>? descentPath,
+        out string? failure)
+    {
+        failure = null;
+        int k = parts.Count;
+        if (k < 2)
+        {
+            failure = $"leaf split requires at least 2 partitions, got {k}";
+            return false;
+        }
+        IReadOnlyList<uint>? initialPath = descentPath;
+        if (initialPath is null || initialPath.Count < 2 || initialPath[^1] != leafPage)
+        {
+            byte[]? hint = all.Count > 0 ? all[0] : null;
+            if (!FindPathToIndexPage(physical, leafPage, hint, seen, edits, out List<uint> foundPath, out failure) || foundPath.Count < 2)
+            {
+                failure ??= $"parent of leaf {leafPage} could not be located";
+                return false;
+            }
+            initialPath = foundPath;
+        }
+        byte[]? leafRaw = ReadEffectivePage(leafPage, seen, edits);
+        if (leafRaw is null)
+        {
+            failure = $"leaf {leafPage} could not be pinned";
+            return false;
+        }
+        uint[] leafPages = new uint[k];
+        leafPages[0] = leafPage;
+        for (int i = 1; i < k; i++)
+        {
+            if (NewLeaf(physical, allocator, seen, edits, out failure) is not { } added)
+            {
+                return false;
+            }
+            leafPages[i] = added;
+        }
+        for (int i = 0; i < k; i++)
+        {
+            LeafPartition part = parts[i];
+            List<byte[]> partEntries = all.GetRange(part.Start, part.Count);
+            byte[] pageBytes = i == 0 ? leafRaw.ToArray() : NewLeafBytes(leafRaw, leaf.Owner, copy: false);
+            uint prevPeer = i == 0 ? leaf.PreviousPeer : leafPages[i - 1];
+            uint nextPeer = i == k - 1 ? leaf.NextPeer : leafPages[i + 1];
+            IndexPages.SetPeers(pageBytes, prevPeer, nextPeer, _d);
+            if (!IndexPages.TryWriteEntries(pageBytes, partEntries, part.PrefixLength, _d, out failure))
+            {
+                failure = $"the split leaf {i}: {failure}";
+                return false;
+            }
+            edits.Add(new PageEdit(leafPages[i], new WholePage(pageBytes), PageRole.Index));
+        }
+        if (leaf.NextPeer != 0)
+        {
+            edits.Add(new PageEdit(leaf.NextPeer, new BytePatch(_d.IndexPage.PreviousPeer.Offset, LittleEndian(leafPages[k - 1], _d.IndexPage.PreviousPeer.Width)), PageRole.Index));
+        }
+        for (int i = 0; i < k - 1; i++)
+        {
+            IReadOnlyList<uint> stepPath;
+            if (i == 0)
+            {
+                stepPath = initialPath;
+            }
+            else
+            {
+                byte[] hintEntry = all[parts[i].Start];
+                if (!FindPathToIndexPage(physical, leafPages[i], hintEntry, seen, edits, out List<uint> refreshedPath, out failure) || refreshedPath.Count < 2)
+                {
+                    failure ??= $"parent of split leaf {leafPages[i]} could not be located";
+                    return false;
+                }
+                stepPath = refreshedPath;
+            }
+            LeafPartition part = parts[i];
+            byte[] separator = IndexPages.InteriorEntry(all[part.Start + part.Count - 1], leafPages[i]);
+            if (!InsertIntoInterior(physical, stepPath, stepPath.Count - 2, leafPages[i], separator, leafPages[i + 1], allocator, seen, edits, out failure))
+            {
+                return false;
+            }
+        }
+        return true;
     }
 
     /// <summary>

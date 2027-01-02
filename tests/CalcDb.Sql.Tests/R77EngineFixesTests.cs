@@ -206,10 +206,15 @@ public sealed class R77EngineFixesTests
             Assert.Equal(12.3456, rows[0][8].R8, 4);
         }
 
-        // Unrecorded BigInt stays refused honestly.
-        using BoundSelect? biPlan = BoundSelect.Prepare("SELECT Sum(IIf(Flag=1, C_BigInt, 0)) AS S_Bi FROM TSum", db, out SqlFailure? biFail);
-        Assert.Null(biPlan);
-        Assert.Equal("NotModelled.AggregateArgumentType", biFail?.NotModelled);
+        // evidence/r-q126-order-agg-union/mixed-order-group-distinct-accdb (m41) & agg-mixed-and-edge-types-accdb (a64, a67):
+        // Sum(IIf(Flag=1, C_BigInt, 0)) now binds as Double (Field.Type 7, Size 8) and executes cleanly.
+        using (BoundSelect? biPlan = BoundSelect.Prepare("SELECT Sum(IIf(Flag=1, C_BigInt, 0)) AS S_Bi FROM TSum", db, out SqlFailure? biFail))
+        {
+            Assert.Null(biFail);
+            Assert.NotNull(biPlan);
+            Assert.Equal(7, biPlan!.Columns[0].FieldType);
+            Assert.Equal(8, biPlan.Columns[0].Size);
+        }
     }
 
     [Fact]

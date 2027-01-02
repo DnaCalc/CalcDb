@@ -79,11 +79,14 @@ public sealed unsafe class Wave81ExprAceParityTests
             Assert.Equal("Undefined function 'NoSuchFunc' in expression.", qf.Message);
         }
 
+        // evidence/r-q129-expr-funcs/func-availability-contexts-{accdb,mdb} (FindFirst NoSuchFunc): fails 3072 "Unknown function name".
         using (BoundExpression? f = BoundExpression.Compile("NoSuchFunc(1)", new EmptySchema(), FindContext(), out ExpressionFailure? ff))
         {
             Assert.Null(f);
             Assert.NotNull(ff);
-            Assert.Equal("NotModelled.Function", ff!.NotModelled);
+            Assert.False(ff!.IsNotModelled, ff.ToString());
+            Assert.Equal(3072, ff.Number);
+            Assert.Equal(ExpressionMessages.UnknownFunction, ff.Message);
         }
     }
 
@@ -186,12 +189,12 @@ public sealed unsafe class Wave81ExprAceParityTests
             Assert.Equal(aceErr, err.LastFailure!.Number);
         }
 
-        using (BoundExpression? open = BoundExpression.Compile("InStrRev('abc', 'b', -1, 4)", new EmptySchema(), QueryContext(), out ExpressionFailure? bf))
+        // evidence/r-q129-expr-funcs/info-instr-replace-bounds-{accdb,mdb} (ir_cmp4): compare = 4 uses text compare.
+        using (BoundExpression? cmp4 = BoundExpression.Compile("InStrRev('ABC', 'b', -1, 4)", new EmptySchema(), QueryContext(), out ExpressionFailure? bf))
         {
             Assert.Null(bf);
-            Assert.False(open!.Evaluate(EmptyRow.Instance));
-            Assert.NotNull(open.LastFailure);
-            Assert.Equal("NotModelled.Scalar.TextCompareMode", open.LastFailure!.NotModelled);
+            Assert.True(cmp4!.Evaluate(EmptyRow.Instance), cmp4.LastFailure?.ToString());
+            Assert.Equal(2, (int)cmp4.Value.Int64);
         }
     }
 

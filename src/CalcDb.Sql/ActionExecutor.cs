@@ -1993,10 +1993,8 @@ public static unsafe class ActionExecutor
                 return ActionOutcome.Ok(0);
             }
 
-            if (!failOnError && targetSlots.Count > 1)
-            {
-                return ActionOutcome.Fail(SqlFailure.Open(SqlPhase.Execute, "NotModelled.JoinedAction", "multi-table UPDATE without dbFailOnError is not recorded"));
-            }
+            // evidence/r-q125-sql-clauses/action-joined-update-{accdb,mdb} (u05-multi-noerr):
+            // multi-table UPDATE without dbFailOnError (options=0) applies updates across all target slots.
 
             IReadOnlyList<SourceSlot> sourceList = plan.UpdateSelect!.SourceList;
             var cursors = new TableCursor?[targetSlots.Count];
@@ -2006,7 +2004,9 @@ public static unsafe class ActionExecutor
                 for (int k = 0; k < targetSlots.Count; k++)
                 {
                     SourceSlot slot = sourceList[targetSlots[k]];
-                    if (!OpenTargetTable(slot.Table, slot.TableName, database, out TableEditContext? editContext, out TableCursor? cursor, out SqlFailure? openFailure))
+                    TableDefinition slotTable = slot.Subquery is { Sources: [SourceSlot subBase] } ? subBase.Table : slot.Table;
+                    string slotTableName = slot.Subquery is { Sources: [SourceSlot subBase2] } ? subBase2.TableName : slot.TableName;
+                    if (!OpenTargetTable(slotTable, slotTableName, database, out TableEditContext? editContext, out TableCursor? cursor, out SqlFailure? openFailure))
                     {
                         return ActionOutcome.Fail(openFailure!);
                     }
@@ -2016,7 +2016,7 @@ public static unsafe class ActionExecutor
                         bool assignedColumnConstrained = slotAssignments[k].Any(aIdx =>
                         {
                             int physNum = plan.Assignments[aIdx].Column.PhysicalNumber;
-                            if (slot.Table.PhysicalIndexes.Any(ix => ix.Columns.Any(c => c.PhysicalNumber == physNum)))
+                            if (slotTable.PhysicalIndexes.Any(ix => ix.Columns.Any(c => c.PhysicalNumber == physNum)))
                             {
                                 return true;
                             }
@@ -2492,7 +2492,7 @@ public static unsafe class ActionExecutor
 
         var candidates = new RowIdChunkedList();
         var seenRowIds = new HashSet<RowId>();
-        bool hasDuplicateTarget = false;
+        int nullExtendedTargetCount = 0;
         var joinedRow = new JoinedActionRowContext(joinCursor, plan.Subqueries, database, paramValues);
         using ExpressionEvaluator? whereEval = plan.Where?.CreateEvaluator();
         for (; !joinCursor.Eof; joinCursor.MoveNext())
@@ -2519,7 +2519,11 @@ public static unsafe class ActionExecutor
             }
             if (maybeRowId is not { } rowId)
             {
-                return ActionOutcome.Fail(SqlFailure.Open(SqlPhase.Execute, "NotModelled.NullExtendedDeleteTarget", "joined DELETE matched a NULL-extended target row"));
+                // evidence/r-q125-sql-clauses/action-joined-delete-{accdb,mdb} (d16-del-left-nl):
+                // joined DELETE targeting the NULL-extended side of a LEFT JOIN leaves tables unchanged
+                // while counting matched NULL-extended rows in RecordsAffected.
+                nullExtendedTargetCount++;
+                continue;
             }
             if (seenRowIds.Add(rowId))
             {
@@ -2527,7 +2531,6 @@ public static unsafe class ActionExecutor
             }
             else if (!plan.DeleteDistinctRow)
             {
-                hasDuplicateTarget = true;
                 candidates.Add(rowId);
             }
         }
@@ -2535,14 +2538,14 @@ public static unsafe class ActionExecutor
         {
             return ActionOutcome.Fail(fetchFail);
         }
-        if (hasDuplicateTarget && !failOnError)
+        // evidence/r-q125-sql-clauses/action-joined-delete-{accdb,mdb} (d10-del-dup-noer):
+        // without dbFailOnError, duplicate target matches skip the already-deleted row in DeleteCandidateRows.
+        ActionOutcome delOutcome = DeleteCandidateRows(plan, database, failOnError, candidates, acceptsFailure);
+        if (delOutcome.Succeeded && nullExtendedTargetCount > 0)
         {
-            return ActionOutcome.Fail(SqlFailure.Open(
-                SqlPhase.Execute,
-                "NotModelled.JoinedAction",
-                "joined DELETE without DISTINCTROW matching a target row more than once without dbFailOnError is not recorded"));
+            return ActionOutcome.Ok(delOutcome.RecordsAffected + nullExtendedTargetCount);
         }
-        return DeleteCandidateRows(plan, database, failOnError, candidates, acceptsFailure);
+        return delOutcome;
     }
 
     private static ActionOutcome DeleteCandidateRows(
@@ -2594,6 +2597,13 @@ public static unsafe class ActionExecutor
                     RowId rowId = candidates[r];
                     if (deletedInBatch is not null && deletedInBatch.Contains(rowId))
                     {
+                        if (!failOnError)
+                        {
+                            // evidence/r-q125-sql-clauses/action-joined-delete-{accdb,mdb} (d10-del-dup-noer):
+                            // without dbFailOnError, duplicate target matches skip the already-deleted row and
+                            // RecordsAffected reflects the distinct rows actually deleted.
+                            continue;
+                        }
                         // evidence/r-q102-ready-gate/action-joined-readonly-and-external-in-accdb-mdb (8d25b5407e.a1
                         // calls 99 ACCDB & 350 MDB): non-DISTINCTROW joined DELETE matching the same target row twice
                         // fails DAO 3167 ("Record is deleted.") and rolls back under dbFailOnError.

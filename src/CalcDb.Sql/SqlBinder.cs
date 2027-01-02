@@ -247,10 +247,8 @@ public sealed partial class BoundSelect
             }
             arm.Portability = arm.ComputePortability();
         }
-        if (Arms.Any(a => a.HasForeignParameterMarker || a.HasQuestionParameterMarker))
-        {
-            return SqlFailure.Open(SqlPhase.Bind, "NotModelled.ParameterMarker", "foreign parameter marker (@/:/?) in a UNION query is not recorded");
-        }
+        // evidence/r-q129-expr-funcs/param-markers-contexts-{accdb,mdb} (sq_union_at, sq_union_q):
+        // foreign (@/:) and positional (?) parameter markers in UNION arms are admitted and behave as regular parameters.
         int width = Arms[0].ColumnList.Count;
         if (Arms.Any(a => a.ColumnList.Count != width))
         {
@@ -376,7 +374,10 @@ public sealed partial class BoundSelect
                     }
                     return SqlFailure.Ace(SqlPhase.Bind, 3070, $"The Microsoft Access database engine does not recognize '{o.Expression.Text(Source).Trim()}' as a valid field name or expression.");
                 }
-                return SqlFailure.Open(SqlPhase.Bind, "NotModelled.OrderByNumber", "ORDER BY a non-integer number over a union");
+                // evidence/r-q125-sql-clauses/groupby-having-orderby-{accdb,mdb} (o11_union_1p5):
+                // non-integer number in UNION ORDER BY (e.g. ORDER BY 1.5) fails ACE 3351.
+                string nonIntCompacted = CompactExpressionQuote(o.Expression.Text(Source).Trim());
+                return SqlFailure.Ace(SqlPhase.Bind, 3351, $"The ORDER BY expression ({nonIntCompacted}) includes fields that are not selected by the query. Only those fields requested in the first query can be included in an ORDER BY expression.");
             }
             if (o.Expression.Syntax.Root is not { Kind: SyntaxKind.Name })
             {
@@ -429,8 +430,10 @@ public sealed partial class BoundSelect
             List<SourceSlot> sources,
             List<BoundSubquery> subqueries,
             ISqlDatabase database,
-            ExpressionHostContext? hostContext)
+            ExpressionHostContext? hostContext,
+            out bool coerceToText)
         {
+            coerceToText = false;
             var dummySyntax = new SelectSyntax("");
             using var dummyBound = new BoundSelect(dummySyntax, database.Context, [], ownsSyntax: false, hostContext);
             dummyBound.SourceList.AddRange(sources);
@@ -439,6 +442,7 @@ public sealed partial class BoundSelect
             {
                 var binder = new Binder(dummyBound, dummySyntax, database) { _scope = scope };
                 StaticTypeResult st = binder.StaticTypeOf(exprRoot, null);
+                coerceToText = st.FieldType == 10 && binder.IsMixedTextOrderConditional(exprRoot);
                 // Only commit a static DAO Field.Type when InnerMatchesDao is true so mixed-arm IIf/Switch/Choose,
                 // CVar, and nested DLookup expressions evaluate per row without false-positive static rejections.
                 return st.InnerMatchesDao ? st.FieldType : null;
@@ -587,29 +591,15 @@ public sealed partial class BoundSelect
             {
                 return distinctFailure;
             }
-            if (bound.SourceList.Any(s => s.Subquery?.HasForeignParameterMarker == true || s.Subquery?.HasQuestionParameterMarker == true)
-                || bound.Subqueries.Any(q => q.Plan.HasForeignParameterMarker || q.Plan.HasQuestionParameterMarker))
+            // evidence/r-q129-expr-funcs/param-markers-contexts-{accdb,mdb} (sq_2at..sq_in_q, qd_sel_at..qd_in_q):
+            // foreign (@/:) and positional (?) markers are admitted across multi-marker, mixed, derived, subquery,
+            // UNION, and crosstab (? only; @/: in crosstab fails ACE 3070 at parse/bind) queries.
+            if (_scope.ForeignParameterMarkerCount > 0)
             {
-                return Open("NotModelled.ParameterMarker", "foreign parameter marker (@/:/?) inside a derived table or subquery is not recorded");
-            }
-            if (_scope.ForeignParameterMarkerCount > 1)
-            {
-                return Open("NotModelled.ParameterMarker", "multiple foreign parameter markers (@/:) in one SELECT (not recorded)");
-            }
-            if (_scope.ForeignParameterMarkerCount == 1)
-            {
-                if (bound.ParameterList.Count > 1 || syntax.Parameters.Count > 0 || outerChain is not null || bound.IsCrosstab)
-                {
-                    return Open("NotModelled.ParameterMarker", "foreign parameter marker (@/:) combined with other parameters, subqueries, or crosstab is not recorded");
-                }
                 bound.HasForeignParameterMarker = true;
             }
             if (_scope.QuestionParameterMarkerCount > 0)
             {
-                if (outerChain is not null || bound.IsCrosstab)
-                {
-                    return Open("NotModelled.ParameterMarker", "positional parameter marker (?) inside a subquery or crosstab is not recorded");
-                }
                 bound.HasQuestionParameterMarker = true;
                 if (_scope.HasNonWhereQuestionParameterMarker)
                 {
@@ -1085,6 +1075,10 @@ public sealed partial class BoundSelect
                     && bound.SourceList[0].Subquery is not null
                     && bound.SourceList[0].SavedQueryName is null
                     && effectiveRoot is { Kind: SyntaxKind.Name };
+                if (IsIncompatibleBinaryGuidConditional(effectiveRoot))
+                {
+                    return SqlFailure.Ace(SqlPhase.Bind, 3464, SqlMessages.DataTypeMismatch);
+                }
                 ExpressionProgram? program = null;
                 IIfProjectionPlan? conditionalPlan = null;
                 SqlFailure? programFailure;
@@ -1230,6 +1224,7 @@ public sealed partial class BoundSelect
             {
                 ExpressionProgram? key;
                 SyntaxNode keyRoot;
+                IIfProjectionPlan? orderConditional = null;
                 int outputColumnIndex = -1;
                 if (TryOrderPosition(o, out int pos, out SqlFailure? pf))
                 {
@@ -1242,26 +1237,41 @@ public sealed partial class BoundSelect
                     {
                         return posBindFail;
                     }
+                    orderConditional = target.ConditionalPlan;
                     outputColumnIndex = pos - 1;
                 }
                 else
                 {
                     keyRoot = o.Expression.Syntax.Root!;
-                    bool allowBareBinary = Field(keyRoot) is { TypeCode: NativeTypes.Binary };
-                    bool allowBareGuid = Field(keyRoot) is { TypeCode: NativeTypes.Guid };
-                    _scope.TreatAliasesAsParameters = true;
-                    SqlFailure? f;
-                    try
+                    if (IsIncompatibleBinaryGuidConditional(keyRoot))
                     {
-                        f = Program(o.Expression, _scope, out key, allowBareBinary, allowBareGuid);
+                        return SqlFailure.Ace(SqlPhase.Bind, 3464, SqlMessages.DataTypeMismatch);
                     }
-                    finally
+                    if (TryBindRecordedIIfProjection(keyRoot, o.Expression, out key, out orderConditional, out SqlFailure? condFail, allowGroupBy: true))
                     {
-                        _scope.TreatAliasesAsParameters = false;
+                        if (condFail is not null)
+                        {
+                            return condFail;
+                        }
                     }
-                    if (f is not null)
+                    else
                     {
-                        return f;
+                        bool allowBareBinary = Field(keyRoot) is { TypeCode: NativeTypes.Binary };
+                        bool allowBareGuid = Field(keyRoot) is { TypeCode: NativeTypes.Guid };
+                        _scope.TreatAliasesAsParameters = true;
+                        SqlFailure? f;
+                        try
+                        {
+                            f = Program(o.Expression, _scope, out key, allowBareBinary, allowBareGuid);
+                        }
+                        finally
+                        {
+                            _scope.TreatAliasesAsParameters = false;
+                        }
+                        if (f is not null)
+                        {
+                            return f;
+                        }
                     }
                 }
                 int? derivedFieldType = key!.BareSlot is int ds
@@ -1321,19 +1331,36 @@ public sealed partial class BoundSelect
                         return Open("NotModelled.LongValueOrder", "ORDER BY over a Memo expression, OLE or Binary expression (r-sql-13b/memo-order-scope; R-SORT-3 Length510)");
                     }
                 }
-                if (IsThreeWayMixedIIf(keyRoot))
+                if (IsThreeWayMixedIIf(keyRoot) || IsIncompatibleBinaryGuidConditional(keyRoot))
                 {
-                    // evidence/r-q108-ready-gate/sql-aggregates-mixed-order-and-subquery-types-accdb-mdb (3ea204a5af.a1
-                    // calls 1259, 1268 ACCDB & 2348, 2357 MDB): ORDER BY over 3-way nested IIf (Long + Text + Date) fails 3464.
+                    // evidence/r-q108-ready-gate (3-way nested IIf) & evidence/r-q126-order-agg-union (m27, m30 Binary/GUID + Numeric):
+                    // fails ACE 3464 at bind/open.
                     if (outputColumnIndex < 0)
                     {
                         _ = key.ReleaseHostFunctions();
+                        orderConditional?.Dispose();
                     }
                     return SqlFailure.Ace(SqlPhase.Bind, 3464, SqlMessages.DataTypeMismatch);
                 }
+                if (IsMixedBigIntStoredDecimalConditional(keyRoot))
+                {
+                    // evidence/r-q126-order-agg-union/mixed-order-group-distinct-accdb (m44):
+                    // ACE ORDER BY over mixed (BigInt, StoredDecimal) IIf/Switch places non-null Decimal arm values before NULL;
+                    // refuse cleanly rather than silently diverging from the sealed record.
+                    if (outputColumnIndex < 0)
+                    {
+                        _ = key.ReleaseHostFunctions();
+                        orderConditional?.Dispose();
+                    }
+                    return Open("NotModelled.MixedOrderTypes", "ORDER BY over mixed BigInt and StoredDecimal conditional expression is not modelled (r-q126 m44)");
+                }
                 bool coerceToText = IsMixedTextOrderConditional(keyRoot);
-                bool isGuid = key.BareField?.Column.TypeCode == NativeTypes.Guid || derivedFieldType == 15 || complexFieldType == 15;
-                bound.Order.Add(new OrderKey(key!, o.Descending, memoPrefix, coerceToText, isGuid, outputColumnIndex));
+                bool isGuid = key.BareField?.Column.TypeCode == NativeTypes.Guid
+                    || derivedFieldType == 15
+                    || complexFieldType == 15
+                    || (outputColumnIndex >= 0 && bound.ColumnList[outputColumnIndex].FieldType == 15)
+                    || (orderConditional is not null && StaticTypeOf(keyRoot, null).FieldType == 15);
+                bound.Order.Add(new OrderKey(key!, o.Descending, memoPrefix, coerceToText, isGuid, outputColumnIndex, orderConditional));
             }
             return null;
         }
@@ -1677,6 +1704,7 @@ public sealed partial class BoundSelect
         try
         {
             int? exprFieldType = null;
+            bool exprCoerceToText = false;
             if (exprRoot is not null)
             {
                 scope.InWhere = false;
@@ -1688,7 +1716,7 @@ public sealed partial class BoundSelect
                 }
                 if (exprProgram!.BareField is null)
                 {
-                    exprFieldType = Binder.InferDomainExpressionFieldType(exprRoot, scope, sources, subqueries, database, effectiveHostContext);
+                    exprFieldType = Binder.InferDomainExpressionFieldType(exprRoot, scope, sources, subqueries, database, effectiveHostContext, out exprCoerceToText);
                 }
             }
             if (criteriaRoot is not null)
@@ -1713,7 +1741,7 @@ public sealed partial class BoundSelect
                 criteriaProgram?.Portability,
                 ..subqueries.Select(s => s.Plan.Portability),
             ]);
-            plan = new DomainPlan(exprProgram, criteriaProgram, subqueries, portability, exprFieldType);
+            plan = new DomainPlan(exprProgram, criteriaProgram, subqueries, portability, exprFieldType, exprCoerceToText);
             exprProgram = null;
             criteriaProgram = null;
             subqueries = [];

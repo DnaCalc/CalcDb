@@ -406,7 +406,14 @@ public sealed partial class SchemaWriter
     private const byte ForeignKeyUpdateActionCascade = 0x01;
     private const byte ForeignKeyDeleteActionNone = 0x00;
     private const byte ForeignKeyDeleteActionCascade = 0x01;
-    private static string ParentRelationshipIndexName(uint logicalId) => $".r{(char)('A' + logicalId)}";
+    // evidence/r-q47-bigint-expr-edges/rel-multi-parent-* (0..15 -> ".rA"..".rP"),
+    // evidence/r-q128-ddl-targeted/fk-create-and-alter-{dao,ado}-{accdb,mdb} (16..23 -> ".rAB"..".rHB"):
+    // ACE encodes parent logical index IDs in little-endian base-16 letters ('A'..'P'):
+    // 0..15 -> ".rA"..".rP"; 16..31 -> ".r" + ('A' + (id & 0xF)) + ('A' + (id >> 4)) (".rAB"..".rPB").
+    private static string ParentRelationshipIndexName(uint logicalId) =>
+        logicalId < 16
+            ? $".r{(char)('A' + logicalId)}"
+            : $".r{(char)('A' + (logicalId & 0xF))}{(char)('A' + (logicalId >> 4))}";
 
     /// <summary>
     /// The flags of the column blocks ACE writes: fixed 03, variable 02, AutoNumber (COUNTER/AUTOINCREMENT) 07

@@ -929,7 +929,8 @@ public sealed unsafe class W14DpccpAndSpillableHashTests
             Assert.NotNull(openFail);
         }
 
-        // 3. Gate 4 B-1: derived Boolean join key (> 256 pairs) MUST NOT bypass ScalarKernel's NotModelled.BooleanComparison refusal!
+        // 3. Sealed in r-q129-expr-funcs/scalar-bool-date-coercions-{accdb,mdb} (bd_bool):
+        // derived Boolean join key opens and matches Boolean rows cleanly.
         const string derivedBoolSql =
             "SELECT B.Id " +
             "FROM (SELECT Id, Flag FROM SrcMix) AS D " +
@@ -938,9 +939,9 @@ public sealed unsafe class W14DpccpAndSpillableHashTests
         {
             Assert.True(plan is not null && bindFail is null, bindFail?.ToString());
             using SelectCursor? cursor = SelectCursor.Open(plan!, db, ResultKind.Snapshot, null, out SqlFailure? openFail);
-            Assert.Null(cursor);
-            Assert.NotNull(openFail);
-            Assert.Contains("BooleanComparison", openFail!.ToString(), StringComparison.Ordinal);
+            Assert.Null(openFail);
+            Assert.NotNull(cursor);
+            Assert.False(cursor!.Eof);
         }
     }
 }

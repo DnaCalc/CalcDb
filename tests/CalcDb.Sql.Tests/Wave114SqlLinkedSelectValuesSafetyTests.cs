@@ -687,7 +687,10 @@ public sealed class Wave114SqlLinkedSelectValuesSafetyTests
         AssertOpenAce(db, "SELECT DSum('Name & ''''', 'Items', '1 = 0') FROM Groups WHERE Gid = 1", 3464);
         AssertOpenAce(db, "SELECT DAvg('CStr(Qty)', 'Items', '1 = 0') FROM Groups WHERE Gid = 1", 3464);
         AssertOpenAce(db, "SELECT DSum('''abc''', 'EmptyTbl') FROM Groups WHERE Gid = 1", 3464);
-        AssertOpenAce(db, "SELECT DStDev('UCase(Name)', 'Items', '1 = 0') FROM Groups WHERE Gid = 1", 3464);
+        // r-q129-expr-funcs/domain-functions-core-{accdb,mdb} (ty_DStDev_CTxtNum, ty_DStDev_CTxt):
+        // DStDev evaluates Text row-by-row via CDbl (Null on 0 rows, 3464 on non-numeric text rows).
+        AssertSingleNull(db, "SELECT DStDev('UCase(Name)', 'Items', '1 = 0') FROM Groups WHERE Gid = 1");
+        AssertOpenAce(db, "SELECT DStDev('UCase(Name)', 'Items') FROM Groups WHERE Gid = 1", 3464);
 
         // r-expr-1b/meta-memo-functions: UCase(Memo) and Left(Memo, 5) statically produce DAO Field.Type 10 (Text),
         // so DSum/DAvg fail 3464 even on 0 matching rows while DMin returns Null; bare/parenthesized Memo still
@@ -729,10 +732,11 @@ public sealed class Wave114SqlLinkedSelectValuesSafetyTests
         Assert.Equal(gMinBare, ReadSingleText(guidDb, "SELECT DMin('U', 'G')"), ignoreCase: true);
         Assert.Equal(gMaxBare, ReadSingleText(guidDb, "SELECT DMax('U', 'G')"), ignoreCase: true);
 
-        // Arithmetic/stat domain aggregates over bare GUID refuse honestly (NotModelled.DomainGuidAggregate) on 0 and >0 rows.
+        // Arithmetic DSum/DAvg over bare GUID stay NotModelled.DomainGuidAggregate;
+        // DStDev over GUID fails ACE 3600 ("Aggregation expressions cannot use GUIDs.", r-q129 ty_DStDev_CGuid).
         AssertOpenNotModelled(guidDb, "SELECT DSum('U', 'G', '1 = 0')", "NotModelled.DomainGuidAggregate");
         AssertOpenNotModelled(guidDb, "SELECT DAvg('U', 'G')", "NotModelled.DomainGuidAggregate");
-        AssertOpenNotModelled(guidDb, "SELECT DStDev('U', 'G', '1 = 0')", "NotModelled.DomainGuidAggregate");
+        AssertOpenAce(guidDb, "SELECT DStDev('U', 'G', '1 = 0')", 3600);
 
         // 3. DCount Int32 overflow guard rejects > int.MaxValue with ACE 6 (Overflow) rather than silent wrap.
         Assert.True(DomainEvaluator.TryMakeDCountResult(int.MaxValue, site: 0, out NativeVariant maxOk, out ExpressionFailure? okFail));

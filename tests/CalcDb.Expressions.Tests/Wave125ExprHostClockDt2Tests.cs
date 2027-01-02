@@ -357,9 +357,6 @@ public sealed unsafe class Wave125ExprHostClockDt2Tests
     // -------------------------------------------------------------------------
 
     [Theory]
-    [InlineData("Date")]
-    [InlineData("Now")]
-    [InlineData("Time")]
     [InlineData("Date + 1")]
     [InlineData("Now + 0.5")]
     [InlineData("Date() + Date")]
@@ -384,6 +381,48 @@ public sealed unsafe class Wave125ExprHostClockDt2Tests
         Assert.Null(dt2Def);
         Assert.NotNull(dt2Reason);
         Assert.StartsWith("NotModelled.ExtendedDateTimeClockDefault:", dt2Reason, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ExpressionRuleBinder_BindDefault_bare_Now_Date_Time_match_r_q129()
+    {
+        // evidence/r-q129-expr-funcs/func-availability-contexts-{accdb,mdb} (clk_dt_bare_d, clk_dt_bare_n, clk_txt_bare_t, after_dt2_bare_date_def, tval_row2):
+        var binder = new ExpressionRuleBinder(QueryContext());
+        ColumnDescriptor dtCol = MakeCol(0, "Dt", NativeTypes.DateTime, 8);
+        ColumnDescriptor textCol = MakeCol(1, "Txt", NativeTypes.Text, 50, isFixed: false);
+        ColumnDescriptor dt2Col = MakeCol(2, "ExtD", NativeTypes.ExtendedDateTime, 42);
+        TableDefinition table = MakeMinimalTable(dtCol, textCol, dt2Col);
+
+        // Bare Now binds as Now() on DateTime and ExtendedDateTime.
+        using (IFieldDefault? nowDt = binder.BindDefault(table, dtCol, "Now", out string? nowErr))
+        {
+            Assert.Null(nowErr);
+            Assert.NotNull(nowDt);
+            Assert.True(nowDt!.Sample(out NativeVariant v, out string? sErr), sErr);
+            Assert.Equal((ushort)VarType.Date, v.Vt);
+        }
+
+        // Bare Time on Text evaluates as literal string "Time".
+        using (IFieldDefault? timeTxt = binder.BindDefault(table, textCol, "Time", out string? tErr))
+        {
+            Assert.Null(tErr);
+            Assert.NotNull(timeTxt);
+            Assert.True(timeTxt!.Sample(out NativeVariant v, out string? sErr), sErr);
+            Assert.Equal((ushort)VarType.Bstr, v.Vt);
+            Assert.Equal("Time", Bstrs.Chars(v.Pointer).ToString());
+        }
+
+        // Bare Date on DateTime and ExtendedDateTime fails ACE 13 ("Type mismatch").
+        using (IFieldDefault? dateDt = binder.BindDefault(table, dtCol, "Date", out string? dErr))
+        {
+            Assert.Null(dateDt);
+            Assert.Contains("Type mismatch", dErr, StringComparison.Ordinal);
+        }
+        using (IFieldDefault? dateDt2 = binder.BindDefault(table, dt2Col, "Date", out string? d2Err))
+        {
+            Assert.Null(dateDt2);
+            Assert.Contains("Type mismatch", d2Err, StringComparison.Ordinal);
+        }
     }
 
     [Fact]
@@ -429,11 +468,21 @@ public sealed unsafe class Wave125ExprHostClockDt2Tests
             Assert.False(okByte!.Sample(out _, out string? ovfErr));
             Assert.Contains("Overflow", ovfErr, StringComparison.Ordinal);
         }
+        // evidence/r-q129-expr-funcs/func-availability-contexts-{accdb,mdb} (clk_bin_date, clk_guid_date):
+        // Binary admits Date() (sampling 8 little-endian OA Date bytes); GUID fails ACE 13 ("Type mismatch").
         ColumnDescriptor binCol = intCol with { Name = "Bin", TypeCode = NativeTypes.Binary, Length = 8 };
-        using (IFieldDefault? badBin = binder.BindDefault(table, binCol, "Date()", out string? binErr))
+        using (IFieldDefault? okBin = binder.BindDefault(table, binCol, "Date()", out string? binErr))
         {
-            Assert.Null(badBin);
-            Assert.StartsWith("NotModelled.Function:", binErr, StringComparison.Ordinal);
+            Assert.Null(binErr);
+            Assert.NotNull(okBin);
+            Assert.True(okBin!.Sample(out NativeVariant bv, out string? sampleErr), sampleErr);
+            Assert.Equal((ushort)(VarType.Array | VarType.UI1), bv.Vt);
+        }
+        ColumnDescriptor guidCol = intCol with { Name = "G", TypeCode = NativeTypes.Guid, Length = 16 };
+        using (IFieldDefault? badGuid = binder.BindDefault(table, guidCol, "Date()", out string? guidErr))
+        {
+            Assert.Null(badGuid);
+            Assert.Contains("Type mismatch", guidErr, StringComparison.Ordinal);
         }
     }
 
@@ -451,7 +500,6 @@ public sealed unsafe class Wave125ExprHostClockDt2Tests
     [InlineData("FormatDateTime(D, 2)", "NotModelled.ExtendedDateTimeFormatDateTime")]
     [InlineData("DateValue(D)", "NotModelled.ExtendedDateTimeDateValue")]
     [InlineData("TimeValue(D)", "NotModelled.ExtendedDateTimeTimeValue")]
-    [InlineData("IsNumeric(D)", "NotModelled.ExtendedDateTimeIsNumeric")]
     [InlineData("DLookup(D, 'T')", "NotModelled.ExtendedDateTimeDomainArg")]
     public void ExtendedDateTime_refuses_unrecorded_Format_DateValue_TimeValue_IsNumeric_and_DomainArg_without_leaking_UI1(
         string exprText,
@@ -478,6 +526,28 @@ public sealed unsafe class Wave125ExprHostClockDt2Tests
         // Null DATETIME2 also refuses explicitly with the named NotModelled code.
         Assert.False(expr.Evaluate(new SingleSlotRow(new NativeVariant { Vt = (ushort)VarType.Null })));
         Assert.Equal(expectedNotModelled, expr.LastFailure?.NotModelled);
+    }
+
+    [Fact]
+    public void ExtendedDateTime_IsNumeric_fails_3071_on_non_null_and_returns_0_on_null()
+    {
+        // evidence/r-q129-expr-funcs/info-instr-replace-bounds-accdb (ac_IsNumeric_CDt2_nn, ac_IsNumeric_CDt2_n):
+        Assert.True(ExtendedDateTimeCodec.TryParseText("2026-03-05 13:45:01.1234567", out ExtendedDateTimeValue dtVal));
+        byte[] encoded = ExtendedDateTimeCodec.Encode(dtVal, ExtendedDateTimeWriteMode.SqlInsert);
+        nint arr = SafeArrays.Create(VarType.UI1, (0, encoded.Length));
+        encoded.CopyTo(new Span<byte>(SafeArrays.ElementPointer(arr, 0), encoded.Length));
+        using OwnedVariant dt2Variant = OwnedVariant.TakeArray(arr, VarType.UI1);
+
+        var schema = new SingleSlotSchema("D", new SlotBinding(0, VarType.Array | VarType.UI1, StaticType.Value, OperandOrigin.Field, IsExtendedDateTime: true));
+        using BoundExpression expr = BoundExpression.Compile("IsNumeric(D)", schema, QueryContext(), out ExpressionFailure? bf)!;
+        Assert.Null(bf);
+
+        Assert.False(expr.Evaluate(new SingleSlotRow(*dt2Variant.Pointer)));
+        Assert.False(expr.LastFailure!.IsNotModelled);
+        Assert.Equal(3071, expr.LastFailure.Number);
+
+        Assert.True(expr.Evaluate(new SingleSlotRow(new NativeVariant { Vt = (ushort)VarType.Null })));
+        Assert.Equal((short)0, (short)expr.Value.Int64);
     }
 
     [Fact]

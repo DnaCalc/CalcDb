@@ -287,10 +287,10 @@ public sealed unsafe class Wave192R104DdlFkFieldTypeAndMdbInteriorTests
             "ddl-unique-fk-and-alter-constraints-accdb-mdb");
         using var db = new WritableSqlFixture((byte[])snaps["accdb-empty"].Clone());
 
-        // 4 indexes (PK + 3 UNIQUEs) in CREATE TABLE stays refused by name.
+        // 6 indexes (PK + 5 UNIQUEs) in CREATE TABLE stays refused by name (PK + up to 4 UNIQUEs is now recorded in evidence/r-q128-ddl-targeted/create-ddl-targeted-* DropTarget).
         AssertDdlNotModelled(
             db,
-            "CREATE TABLE TooManyUq (ID LONG CONSTRAINT PK_T PRIMARY KEY, A LONG CONSTRAINT UQ1 UNIQUE, B LONG CONSTRAINT UQ2 UNIQUE, C LONG CONSTRAINT UQ3 UNIQUE)",
+            "CREATE TABLE TooManyUq (ID LONG CONSTRAINT PK_T PRIMARY KEY, A LONG CONSTRAINT UQ1 UNIQUE, B LONG CONSTRAINT UQ2 UNIQUE, C LONG CONSTRAINT UQ3 UNIQUE, D LONG CONSTRAINT UQ4 UNIQUE, E LONG CONSTRAINT UQ5 UNIQUE)",
             SchemaRoute.Sql);
 
         // Self-referencing UPDATE modifying PK ID (not MgrId) stays refused by name.
@@ -301,12 +301,12 @@ public sealed unsafe class Wave192R104DdlFkFieldTypeAndMdbInteriorTests
         Assert.False(selfPkUpdate.Succeeded);
         Assert.True(selfPkUpdate.Failure is { IsNotModelled: true }, $"Expected NotModelled on self-ref PK update, got {selfPkUpdate.Failure}");
 
-        // ADO ALTER TABLE ADD CONSTRAINT FOREIGN KEY without ON DELETE CASCADE stays refused by name.
+        // Unnamed ADO ALTER TABLE ADD FOREIGN KEY stays refused by name (named ADO ALTER FK without cascade is now recorded in evidence/r-q128-ddl-targeted/fk-create-and-alter-ado-*).
         ExecDdl(db, "CREATE TABLE PNeg (ID LONG CONSTRAINT PK_PN PRIMARY KEY)");
         ExecDdl(db, "CREATE TABLE CNeg (CID LONG CONSTRAINT PK_CN PRIMARY KEY, PID LONG)");
         AssertDdlNotModelled(
             db,
-            "ALTER TABLE CNeg ADD CONSTRAINT FK_CN FOREIGN KEY (PID) REFERENCES PNeg (ID)",
+            "ALTER TABLE CNeg ADD FOREIGN KEY (PID) REFERENCES PNeg (ID)",
             SchemaRoute.Ado);
     }
 
@@ -457,21 +457,39 @@ public sealed unsafe class Wave192R104DdlFkFieldTypeAndMdbInteriorTests
                 Assert.Equal(3000000001L, ReadInt64(cur, 5));
             }
 
-            // Negative boundaries: Null UNION col (distinct) over Dec18/B/G/Bin16 & D2 UNION Null stay refused.
-            AssertBindNotModelled(db, "SELECT Null AS Dec18 FROM FT WHERE ID = 1 UNION SELECT Dec18 FROM FT WHERE ID = 1", "NotModelled.UnionType");
-            AssertBindNotModelled(db, "SELECT Null AS B FROM FT WHERE ID = 1 UNION SELECT B FROM FT WHERE ID = 1", "NotModelled.UnionType");
+            // evidence/r-q126-order-agg-union/union-types-core (u39, u71, u73) & union-types-decimal (d24):
+            // Null UNION Dec18/BigInt -> Text (10, 255); Null UNION G stays NotModelled.UnionType (ACE u39 truncates to [Null]); D2 UNION Null -> ACE 3464.
+            using (BoundSelect pDecNull = Prepare(db, "SELECT Null AS Dec18 FROM FT WHERE ID = 1 UNION SELECT Dec18 FROM FT WHERE ID = 1"))
+            {
+                Assert.Equal(10, pDecNull.Columns[0].FieldType);
+                Assert.Equal(255, pDecNull.Columns[0].Size);
+            }
+            using (BoundSelect pBigNull = Prepare(db, "SELECT Null AS B FROM FT WHERE ID = 1 UNION SELECT B FROM FT WHERE ID = 1"))
+            {
+                Assert.Equal(10, pBigNull.Columns[0].FieldType);
+                Assert.Equal(255, pBigNull.Columns[0].Size);
+            }
             AssertBindNotModelled(db, "SELECT Null AS G FROM FT WHERE ID = 1 UNION SELECT G FROM FT WHERE ID = 1", "NotModelled.UnionType");
-            AssertBindNotModelled(db, "SELECT D2 FROM FT WHERE ID = 1 UNION SELECT Null FROM FT WHERE ID = 1", "NotModelled.UnionType");
+            Assert.Null(BoundSelect.Prepare("SELECT D2 FROM FT WHERE ID = 1 UNION SELECT Null FROM FT WHERE ID = 1", db, out SqlFailure? d2UnionFail));
+            Assert.Equal(3464, d2UnionFail?.Number);
 
             // COUNT(col) across all types (calls 413-462).
             List<object?[]> cntRows = ReadRows(db, "SELECT COUNT(*) AS CA, COUNT(G) AS CG, COUNT(Bin16) AS CB16, COUNT(VBin) AS CVB, COUNT(LBin) AS CLB, COUNT(M) AS CM, COUNT(Dec18) AS CDec, COUNT(B) AS CB, COUNT(D2) AS CD2 FROM FT");
             Assert.Single(cntRows);
             Assert.Equal(new object?[] { 3, 2, 2, 2, 2, 2, 2, 2, 2 }, cntRows[0]);
 
-            // Negative boundaries: unrecorded ConditionalPlan shapes & clauses stay refused by name (Gate 4 #1/#2).
-            AssertBindNotModelled(db, "SELECT ID, IIf(ID = 1, G, Null) AS IG FROM FT ORDER BY 2", "NotModelled.OrderByNumber");
+            // Sealed in r-q125-sql-clauses/groupby-having-orderby-{accdb,mdb} (o16_gid_iif_pos):
+            // positional ORDER BY 2 over a GUID IIf projection (Field.Type 15) is admitted and sorts NULL before GUIDs.
+            List<object?[]> ordGuidIif = ReadRows(db, "SELECT ID, IIf(ID = 1, G, Null) AS IG FROM FT ORDER BY 2, 1");
+            Assert.Equal(3, ordGuidIif.Count);
+            Assert.Null(ordGuidIif[0][1]);
+            Assert.Null(ordGuidIif[1][1]);
+            Assert.NotNull(ordGuidIif[2][1]);
             AssertBindNotModelled(db, "SELECT DISTINCT IIf(ID = 1, LBin, Null) AS ILB FROM FT", "NotModelled.FieldType");
-            AssertBindNotModelled(db, "SELECT ID, IIf(ID = 1, Bin16, G) AS Bad FROM FT", "NotModelled.FieldType");
+            using (BoundSelect pBinGuid = Prepare(db, "SELECT ID, IIf(ID = 1, Bin16, G) AS Mixed FROM FT"))
+            {
+                Assert.Equal(10, pBinGuid.Columns[1].FieldType);
+            }
             AssertBindNotModelled(db, "SELECT ID, IIf(IsNull(Bin16), Bin16, Null) AS Bad FROM FT", "NotModelled.FieldType");
 
             // Live W-14B planner must NOT emit a covering-only index scan for ConditionalPlan projections (Gate 4 #1).

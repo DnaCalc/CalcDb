@@ -574,9 +574,10 @@ public sealed partial class SchemaWriterTests
         Assert.Null(w.Check(new("T", [Long("a"), Long("b")], SchemaRoute.Sql, [new("UX_T2", ["a", "b"], PrimaryKey: false, Unique: true)])));
         Assert.NotNull(w.Check(new("T", [Long("a"), Long("b"), Long("c")], SchemaRoute.Sql, [new("UX_T3", ["a", "b", "c"], PrimaryKey: false, Unique: true)]))?.NotWritten);
         Assert.NotNull(w.Check(new("T", [Text("a"), Text("b")], SchemaRoute.Sql, [new("UX_T2S", ["a", "b"], PrimaryKey: false, Unique: true)]))?.NotWritten);
-        // 1-2 col Long/Text UNIQUE after PK is now recorded (evidence/r-q34-ddl-sweep/uq-*); keep 3-col, non-(Long/Text), and LVAL+2-col UNIQUE refused.
-        Assert.NotNull(w.Check(new("T", [Long("id"), Long("a"), Long("b"), Long("c")], SchemaRoute.Sql, [new("PK_T", ["id"], PrimaryKey: true), new("UX_3", ["a", "b", "c"], PrimaryKey: false, Unique: true)]))?.NotWritten);
-        Assert.NotNull(w.Check(new("T", [Long("id"), new("d", NewFieldType.Double)], SchemaRoute.Sql, [new("PK_T", ["id"], PrimaryKey: true), new("UX_D", ["d"], PrimaryKey: false, Unique: true)]))?.NotWritten);
+        // 1-3 col Long/Text/DateTime/Currency/Double/Guid UNIQUE after PK is now recorded (evidence/r-q34-ddl-sweep/uq-*,
+        // evidence/r-q128-ddl-targeted/unique-create-and-alter-*); keep 4-col, Single, LVAL+2-col, before-PK, and duplicate-name UNIQUE refused.
+        Assert.NotNull(w.Check(new("T", [Long("id"), Long("a"), Long("b"), Long("c"), Long("e")], SchemaRoute.Sql, [new("PK_T", ["id"], PrimaryKey: true), new("UX_4", ["a", "b", "c", "e"], PrimaryKey: false, Unique: true)]))?.NotWritten);
+        Assert.NotNull(w.Check(new("T", [Long("id"), new("s", NewFieldType.Single)], SchemaRoute.Sql, [new("PK_T", ["id"], PrimaryKey: true), new("UX_S", ["s"], PrimaryKey: false, Unique: true)]))?.NotWritten);
         Assert.NotNull(w.Check(new("T", [Long("id"), Long("a"), Text("b"), new("m", NewFieldType.Memo)], SchemaRoute.Sql, [new("PK_T", ["id"], PrimaryKey: true), new("UX_2", ["a", "b"], PrimaryKey: false, Unique: true)]))?.NotWritten);
         Assert.NotNull(w.Check(new("T", [Text("s"), Long("id")], SchemaRoute.Sql, [new("PK_T", ["id"], PrimaryKey: true), new("UX_T", ["s"], PrimaryKey: false, Unique: true)]))?.NotWritten);
         Assert.NotNull(w.Check(new("T", [Long("id"), Text("s")], SchemaRoute.Sql, [new("PK_T", ["id"], PrimaryKey: true), new("PK_T", ["s"], PrimaryKey: false, Unique: true)]))?.NotWritten);
@@ -2325,34 +2326,35 @@ public sealed partial class SchemaWriterTests
                 Assert.False(nonAdoCascade.PublishedAny);
                 Assert.NotNull(nonAdoCascade.Refused?.NotWritten);
             }
-            SchemaOutcome alterCascade = session.Writer().AddForeignKey(
+            // evidence/r-q128-ddl-targeted/fk-create-and-alter-ado-{accdb,mdb} now records ADO ALTER TABLE ON DELETE CASCADE,
+            // ADO CREATE TABLE self-ref ON DELETE CASCADE (TFkSelfDel), and SQL/ADO FKs targeting non-PK UNIQUE indexes;
+            // keep SQL ALTER TABLE ON DELETE CASCADE, ADO self-ref ON UPDATE CASCADE, and type-mismatched/Single FKs refused.
+            SchemaOutcome sqlAlterCascade = session.Writer().AddForeignKey(
                 session.Workspace,
-                new("T", new NewForeignKey("FK_TC", ["K"], "P", ["ID"], OnDeleteCascade: true), SchemaRoute.Ado),
+                new("T", new NewForeignKey("FK_TC", ["K"], "P", ["ID"], OnDeleteCascade: true), SchemaRoute.Sql),
                 2, 2);
-            Assert.False(alterCascade.Succeeded);
-            Assert.False(alterCascade.PublishedAny);
-            Assert.NotNull(alterCascade.Refused?.NotWritten);
+            Assert.False(sqlAlterCascade.Succeeded);
+            Assert.False(sqlAlterCascade.PublishedAny);
+            Assert.NotNull(sqlAlterCascade.Refused?.NotWritten);
 
-            // Self-reference on ADO CREATE TABLE is now recorded in evidence/r-q107-ready-gate/ddl-fk-multi-unnamed-and-notnull-accdb-mdb (193db78bf7.a1 C_Self_Ado);
-            // ADO self-reference with ON DELETE CASCADE remains unrecorded and refuses without writing.
-            SchemaOutcome selfCreateAdoCascade = session.Writer().CreateTable(
+            SchemaOutcome selfCreateAdoUpdCascade = session.Writer().CreateTable(
                 session.Workspace,
-                new("S1", [Long("ID"), Long("K")], SchemaRoute.Ado, [new("PK_S1", ["ID"], PrimaryKey: true)], new NewForeignKey("FK_S1", ["K"], "S1", ["ID"], OnDeleteCascade: true)),
+                new("S1", [Long("ID"), Long("K")], SchemaRoute.Ado, [new("PK_S1", ["ID"], PrimaryKey: true)], new NewForeignKey("FK_S1", ["K"], "S1", ["ID"], OnUpdateCascade: true)),
                 2, 2);
-            Assert.False(selfCreateAdoCascade.Succeeded);
-            Assert.False(selfCreateAdoCascade.PublishedAny);
+            Assert.False(selfCreateAdoUpdCascade.Succeeded);
+            Assert.False(selfCreateAdoUpdCascade.PublishedAny);
 
-            // Non-Long FK column, non-PK UNIQUE parent target, 0-PK child CREATE TABLE, and duplicate name on child refuse without writing.
+            // Type-mismatched FK column, 4-col FK, 0-PK child CREATE TABLE, and duplicate name on child refuse without writing.
             SchemaOutcome textFk = session.Writer().AddForeignKey(
                 session.Workspace,
                 new("T", new NewForeignKey("FK_TXT", ["S"], "P", ["ID"]), SchemaRoute.Sql),
                 2, 2);
             Assert.False(textFk.Succeeded);
-            SchemaOutcome nonPkTarget = session.Writer().AddForeignKey(
+            SchemaOutcome fourColFk = session.Writer().AddForeignKey(
                 session.Workspace,
-                new("T", new NewForeignKey("FK_UQ", ["K"], "P", ["U"]), SchemaRoute.Sql),
+                new("T", new NewForeignKey("FK_4C", ["ID", "K", "S", "K"], "P", ["ID", "U", "ID", "U"]), SchemaRoute.Sql),
                 2, 2);
-            Assert.False(nonPkTarget.Succeeded);
+            Assert.False(fourColFk.Succeeded);
             // evidence/r-q86-ready-gate/ddl-fk-unique-no-pk-empty-multidrop-accdb (p1 Dp2):
             // 1-col ACCDB SQL FK without PK is now admitted; ADO 0-PK child FK and 2-col 0-PK child FK stay refused without writing.
             SchemaOutcome noPkChildAdo = session.Writer().CreateTable(
@@ -2385,14 +2387,14 @@ public sealed partial class SchemaWriterTests
                 2, 2);
             Assert.False(selfOneToOneCreate.Succeeded);
             Assert.Contains("1-to-1", selfOneToOneCreate.Refused?.NotWritten);
-            // Plain ADO ALTER FK (without ON DELETE CASCADE) remains unrecorded; ADO ALTER FK with ON DELETE/UPDATE CASCADE on ACCDB TEXT
-            // is recorded in evidence/r-q81-ready-gate/alter-table-add-fk-text-column-accdb (032a4b69bb.a1 calls 44-45).
-            SchemaOutcome adoAlterFk = session.Writer().AddForeignKey(
+            // Plain ADO ALTER FK (without cascade) is now recorded in evidence/r-q128-ddl-targeted/fk-create-and-alter-ado-{accdb,mdb};
+            // ADO ALTER FK with DontEnforce remains unrecorded and refuses without writing.
+            SchemaOutcome adoAlterDontEnforce = session.Writer().AddForeignKey(
                 session.Workspace,
-                new("T", new NewForeignKey("FK_ADO", ["K"], "P", ["ID"]), SchemaRoute.Ado),
+                new("T", new NewForeignKey("FK_ADO", ["K"], "P", ["ID"], DontEnforce: true), SchemaRoute.Ado),
                 2, 2);
-            Assert.False(adoAlterFk.Succeeded);
-            Assert.Contains("ON DELETE CASCADE", adoAlterFk.Refused?.NotWritten);
+            Assert.False(adoAlterDontEnforce.Succeeded);
+            Assert.Contains("DontEnforce", adoAlterDontEnforce.Refused?.NotWritten);
 
             // Inside BeginTrans refuses without writing.
             Assert.Null(session.Workspace.BeginTrans());

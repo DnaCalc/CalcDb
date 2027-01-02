@@ -219,8 +219,6 @@ public sealed unsafe class BinaryProjectionTests
     [InlineData("SELECT -FBin FROM W", "NotModelled.FieldType")]
     [InlineData("SELECT ID FROM W ORDER BY FOle", "NotModelled.FieldType")]
     [InlineData("SELECT Sum(FOle) FROM W", "NotModelled.FieldType")]
-    [InlineData("SELECT FBin FROM W UNION SELECT FBin FROM W", "NotModelled.UnionType")]
-    [InlineData("SELECT FOle FROM W UNION ALL SELECT FOle FROM W", "NotModelled.UnionType")]
     [InlineData("SELECT FBin FROM (SELECT FBin FROM W) AS S", "NotModelled.FieldType")]
     [InlineData("SELECT FBin & 'x' FROM (SELECT FBin FROM W) AS S", "NotModelled.FieldType")]
     public void Expressions_and_unrecorded_clauses_over_binary_and_ole_stay_refused_by_name(string sql, string expectedNotModelled)
@@ -230,6 +228,23 @@ public sealed unsafe class BinaryProjectionTests
         Assert.Null(plan);
         Assert.NotNull(failure);
         Assert.Equal(expectedNotModelled, failure!.NotModelled);
+    }
+
+    [Fact]
+    public void Binary_and_ole_unions_bind_with_r_q126_qualified_types()
+    {
+        // evidence/r-q126-order-agg-union/union-types-core-{accdb,mdb} (u15, u20): Binary UNION -> Type 9, OLE UNION ALL -> Type 11.
+        var db = new SqlFixture(WireDaoSha);
+        using (BoundSelect? binUnion = BoundSelect.Prepare("SELECT FBin FROM W UNION SELECT FBin FROM W", db, out SqlFailure? bf1))
+        {
+            Assert.Null(bf1);
+            Assert.Equal(9, binUnion!.Columns[0].FieldType);
+        }
+        using (BoundSelect? oleUnion = BoundSelect.Prepare("SELECT FOle FROM W UNION ALL SELECT FOle FROM W", db, out SqlFailure? bf2))
+        {
+            Assert.Null(bf2);
+            Assert.Equal(11, oleUnion!.Columns[0].FieldType);
+        }
     }
 
     [Fact]

@@ -696,7 +696,7 @@ internal enum AggregateKind : byte
 }
 
 /// <summary>An aggregate occurrence: its function, its argument over the input row, and its result type.</summary>
-internal sealed class AggregateSpec(AggregateKind kind, SyntaxNode node, ExpressionProgram? argument, VarType result, int fieldType, ColumnDescriptor? sourceColumn = null, bool floatingInput = false, bool decimalSumToDouble = false)
+internal sealed class AggregateSpec(AggregateKind kind, SyntaxNode node, ExpressionProgram? argument, VarType result, int fieldType, ColumnDescriptor? sourceColumn = null, bool floatingInput = false, bool decimalSumToDouble = false, IIfProjectionPlan? conditionalPlan = null)
 {
     /// <summary>
     /// Whether a Sum, Avg, Var, VarP, StDev or StDevP adds floating values (a Double or Single field, a Double expression
@@ -722,6 +722,8 @@ internal sealed class AggregateSpec(AggregateKind kind, SyntaxNode node, Express
     public int FieldType { get; } = fieldType;
 
     public ColumnDescriptor? SourceColumn { get; } = sourceColumn;
+
+    public IIfProjectionPlan? ConditionalPlan { get; } = conditionalPlan;
 }
 
 /// <summary>
@@ -730,7 +732,7 @@ internal sealed class AggregateSpec(AggregateKind kind, SyntaxNode node, Express
 /// <see cref="BoundSelect.ColumnList"/>[<paramref name="OutputColumnIndex"/>] so positional <c>ORDER BY</c>
 /// does not duplicate embedded subqueries or double-dispose the program.
 /// </summary>
-internal sealed record OrderKey(ExpressionProgram Program, bool Descending, bool MemoPrefix = false, bool CoerceToText = false, bool IsGuid = false, int OutputColumnIndex = -1);
+internal sealed record OrderKey(ExpressionProgram Program, bool Descending, bool MemoPrefix = false, bool CoerceToText = false, bool IsGuid = false, int OutputColumnIndex = -1, IIfProjectionPlan? ConditionalPlan = null);
 
 /// <summary>The role of an embedded SQL subquery inside an expression (R-SQL-1 SQL-SUB-03/04).</summary>
 internal enum SubqueryKind : byte
@@ -1200,8 +1202,11 @@ public sealed partial class BoundSelect : IDisposable
     /// <summary>For each GROUP BY key, whether it is a Memo column (compared on the first 255 UTF-16 units, R-SORT-3 Length510).</summary>
     internal List<bool> KeyMemoPrefix { get; } = [];
 
-    /// <summary>For each GROUP BY key, whether mixed-type conditional runtime values coerce to text for grouping/projection (r-q108).</summary>
+    /// <summary>For each GROUP BY key, whether mixed-type conditional runtime values coerce to text for grouping/projection (r-q108, r-q126).</summary>
     internal List<bool> KeyCoerceToText { get; } = [];
+
+    /// <summary>For each GROUP BY key, optional <see cref="IIfProjectionPlan"/> when a Binary/GUID conditional cannot bind as a single bytecode expression (r-q126 m33).</summary>
+    internal List<IIfProjectionPlan?> KeyConditionalPlans { get; } = [];
     /// <summary>
     /// Recorded derived-table <c>SELECT DISTINCT M FROM (SELECT M FROM T [WHERE ...]) AS sub [ORDER BY M]</c> shape
     /// (<c>r-q76</c> call 172; <c>r-q94</c> calls 20, 24, 28, 36 ACCDB &amp; 109, 113, 117, 125 Jet 4 MDB).
@@ -1213,6 +1218,10 @@ public sealed partial class BoundSelect : IDisposable
     internal List<bool> KeyReferenced { get; } = [];
 
     internal List<AggregateSpec> Aggregates { get; } = [];
+
+    internal ExpressionProgram? HavingPreFilter { get; private set; }
+
+    internal SyntaxNode? HavingPreFilterSyntax { get; private set; }
 
     internal ExpressionProgram? Having { get; private set; }
 
@@ -1734,6 +1743,10 @@ public sealed partial class BoundSelect : IDisposable
         {
             acc = acc.Union(Where.Portability);
         }
+        if (HavingPreFilter is not null)
+        {
+            acc = acc.Union(HavingPreFilter.Portability);
+        }
         if (Having is not null)
         {
             acc = acc.Union(Having.Portability);
@@ -1783,7 +1796,10 @@ public sealed partial class BoundSelect : IDisposable
 
         static PortabilityRequirements TreePortability(SourceNode node) => node switch
         {
-            JoinNode j => TreePortability(j.Left).Union(TreePortability(j.Right)).Union(j.On?.Portability),
+            JoinNode j => TreePortability(j.Left).Union(TreePortability(j.Right))
+                .Union(j.On?.Portability)
+                .Union(j.PreservedOnFilter?.Portability)
+                .Union(j.CrossSideOn?.Portability),
             CrossNode c => PortabilityRequirements.UnionAll(c.Items.Select(TreePortability)),
             _ => PortabilityRequirements.Portable,
         };
@@ -1899,6 +1915,7 @@ public sealed partial class BoundSelect : IDisposable
             Tree = null;
         }
         ReleaseProgram(Where, ref firstEx);
+        ReleaseProgram(HavingPreFilter, ref firstEx);
         ReleaseProgram(Having, ref firstEx);
         foreach (ExpressionProgram k in Keys)
         {
@@ -1907,12 +1924,14 @@ public sealed partial class BoundSelect : IDisposable
         foreach (AggregateSpec a in Aggregates)
         {
             ReleaseProgram(a.Argument, ref firstEx);
+            try { a.ConditionalPlan?.Dispose(); } catch (Exception ex) { firstEx ??= ex; }
         }
         foreach (OrderKey o in Order)
         {
             if (o.OutputColumnIndex < 0)
             {
                 ReleaseProgram(o.Program, ref firstEx);
+                try { o.ConditionalPlan?.Dispose(); } catch (Exception ex) { firstEx ??= ex; }
             }
         }
         try { Crosstab?.Dispose(); } catch (Exception ex) { firstEx ??= ex; }
@@ -1929,12 +1948,17 @@ public sealed partial class BoundSelect : IDisposable
         {
             ReleaseProgram(exp.ValueReader, ref firstEx);
         }
+        foreach (IIfProjectionPlan? kp in KeyConditionalPlans)
+        {
+            kp?.Dispose();
+        }
         SourceList.Clear();
         Subqueries.Clear();
         ColumnList.Clear();
         Keys.Clear();
         KeyMemoPrefix.Clear();
         KeyCoerceToText.Clear();
+        KeyConditionalPlans.Clear();
         KeyReferenced.Clear();
         Aggregates.Clear();
         Order.Clear();
@@ -2055,6 +2079,12 @@ public sealed partial class BoundSelect : IDisposable
 
     internal void SetSingleWhereOrder(SingleTableWhereOrder order) => SingleWhereOrder = order;
 
+    internal void SetHavingPreFilter(ExpressionProgram filter, SyntaxNode? syntaxRoot = null)
+    {
+        HavingPreFilter = filter;
+        HavingPreFilterSyntax = syntaxRoot;
+    }
+
     internal void SetHaving(ExpressionProgram having) => Having = having;
 
     internal void SetGrouped() => Grouped = true;
@@ -2112,7 +2142,8 @@ public sealed partial class BoundSelect : IDisposable
         ExpressionProgram? criteriaProgram,
         List<BoundSubquery> subqueries,
         PortabilityRequirements portability,
-        int? exprFieldType = null) : IDisposable
+        int? exprFieldType = null,
+        bool exprCoerceToText = false) : IDisposable
     {
         public ExpressionProgram? ExprProgram { get; } = exprProgram;
 
@@ -2124,6 +2155,9 @@ public sealed partial class BoundSelect : IDisposable
 
         /// <summary>Static DAO <c>Field.Type</c> of the domain expression when statically known (e.g. 10 Text, 12 Memo, 15 GUID).</summary>
         public int? ExprFieldType { get; } = exprFieldType;
+
+        /// <summary>Whether mixed-Text conditional expression arms should coerce to Text for DMin/DMax (r-q126 m39).</summary>
+        public bool ExprCoerceToText { get; } = exprCoerceToText;
 
         public void Dispose()
         {

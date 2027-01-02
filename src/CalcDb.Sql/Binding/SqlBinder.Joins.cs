@@ -66,15 +66,9 @@ public sealed partial class BoundSelect
                 items.Add(node!);
             }
             // evidence/r-q75-lab-ready-gate/maketable-computed-join-aggs-and-derived-join-accdb (f3a72f48de.a1 calls 61-66),
-            // evidence/r-q106-ready-gate/sql-derived-tables-and-action-subqueries-accdb-mdb (a3cf534d2f.a1 calls 28-68, 133-152):
-            // admit explicit JOIN trees and aliased comma-FROM lists containing derived subqueries; unaliased derived
-            // tables in multi-source comma FROM stay refused by name.
-            if (bound.SourceList.Count > 1
-                && syntax.From.Count > 1
-                && bound.SourceList.Any(static s => s.Subquery is not null && s.ScopeName.Length == 0))
-            {
-                return Open("NotModelled.Subquery", "an unaliased derived table combined with another FROM source");
-            }
+            // evidence/r-q106-ready-gate/sql-derived-tables-and-action-subqueries-accdb-mdb (a3cf534d2f.a1 calls 28-68, 133-152),
+            // evidence/r-q125-sql-clauses/groupby-having-orderby-{accdb,mdb} (o17_der_alias_c, o18_der_unali_c):
+            // admit explicit JOIN trees and both aliased and unaliased comma-FROM lists containing derived subqueries.
             if (bound.SourceList.Count > 32)
             {
                 // r-fix-expr-sql/join-limit-comma-tables calls 18 (33), 29 (34), 40 (50): > 32 comma-joined tables fail 3360.
@@ -980,13 +974,35 @@ public sealed partial class BoundSelect
         private static bool Has(SourceNode node, Func<JoinNode, bool> test) =>
             node is JoinNode j && (test(j) || Has(j.Left, test) || Has(j.Right, test));
 
-        /// <summary>The slots an outer join of <paramref name="node"/> (a direct join operand) can Null-extend.</summary>
-        private static List<int> NullSide(SourceNode node) => node switch
+        /// <summary>Collects all source slots that can be Null-extended anywhere inside <paramref name="node"/>.</summary>
+        private static void CollectNullExtendedSlots(SourceNode node, HashSet<int> into)
         {
-            JoinNode { Kind: JoinKind.Left } j => j.Right.Slots,
-            JoinNode { Kind: JoinKind.Right } j => j.Left.Slots,
-            _ => [],
-        };
+            if (node is not JoinNode j)
+            {
+                return;
+            }
+            if (j.Kind == JoinKind.Left)
+            {
+                foreach (int s in j.Right.Slots)
+                {
+                    into.Add(s);
+                }
+                CollectNullExtendedSlots(j.Left, into);
+            }
+            else if (j.Kind == JoinKind.Right)
+            {
+                foreach (int s in j.Left.Slots)
+                {
+                    into.Add(s);
+                }
+                CollectNullExtendedSlots(j.Right, into);
+            }
+            else
+            {
+                CollectNullExtendedSlots(j.Left, into);
+                CollectNullExtendedSlots(j.Right, into);
+            }
+        }
 
         private bool IsLaterBareAliasedSelectItem(Fragment f, int aliasItemIndex, string alias)
         {
@@ -1040,29 +1056,17 @@ public sealed partial class BoundSelect
                 return bindFailure;
             }
             join.On = program;
-            bool left = Has(join, j => j.Kind == JoinKind.Left), right = Has(join, j => j.Kind == JoinKind.Right);
-            if (left && right)
-            {
-                return Open("NotModelled.JoinNesting", "left and right joins in one tree (ACE's answer not recorded)");
-            }
-            SourceNode outerSide = join.Kind switch { JoinKind.Left => join.Right, JoinKind.Right => join.Left, _ => join.Left };
             if (join.Kind != JoinKind.Inner)
             {
-                // r-sql-1/b-join-nesting, r-sql-13b/join-nesting-four-tables: an inner join as the Null-extended operand of a
-                // left join is 3296; as its preserved operand it opens (r-def-expr-sql/sql-join-syntax-forms).
-                if (outerSide is JoinNode { Kind: JoinKind.Inner })
+                // r-sql-1/b-join-nesting, r-sql-13b/join-nesting-four-tables,
+                // r-q125-sql-clauses/join-nesting-{accdb,mdb} (j05, j06, j07, j16, j22):
+                // any INNER JOIN anywhere inside the Null-extended operand of a LEFT or RIGHT JOIN fails ACE 3296;
+                // an INNER JOIN on the preserved operand opens.
+                SourceNode nullExtendedOperand = join.Kind == JoinKind.Left ? join.Right : join.Left;
+                if (Has(nullExtendedOperand, static j => j.Kind == JoinKind.Inner))
                 {
-                    return join.Kind == JoinKind.Left ? unsupported : Open("NotModelled.JoinNesting", "an inner join as the Null-extended operand of a right join");
+                    return unsupported;
                 }
-                if (Has(outerSide, j => j.Kind == JoinKind.Inner))
-                {
-                    return Open("NotModelled.JoinNesting", "an inner join nested deeper in the Null-extended side of an outer join");
-                }
-            }
-            if (join.Kind == JoinKind.Inner && (Has(join.Left, j => j.Kind != JoinKind.Inner && !ReferenceEquals(j, join.Left))
-                || Has(join.Right, j => j.Kind != JoinKind.Inner && !ReferenceEquals(j, join.Right))))
-            {
-                return Open("NotModelled.JoinNesting", "an inner join over an outer join that is not its direct operand");
             }
             SyntaxNode on = join.OnSyntax.Syntax.Root!;
             List<ComplexValueExpansion> mvfRefs = [];
@@ -1103,21 +1107,24 @@ public sealed partial class BoundSelect
             {
                 foreach (SyntaxNode c in conjuncts)
                 {
-                    if (Sides(c, join, out bool inLeft, out bool inRight, out int fields, out bool nullSide) is { } sideFailure)
+                    if (Sides(c, join, out bool inLeft, out bool inRight, out int fields, out bool forbiddenNullSide) is { } sideFailure)
                     {
                         return sideFailure;
                     }
-                    if (join.Kind == JoinKind.Inner && nullSide)
+                    if (forbiddenNullSide)
                     {
-                        // r-sql-1/b-join-nesting: (L LEFT JOIN R) INNER JOIN RX ON R.lid = RX.lid is 3296; on the preserved
-                        // side it opens (r-def-expr-sql/sql-join-syntax-forms, r-sql-13b/join-nesting-four-tables).
+                        // r-sql-1/b-join-nesting, r-def-expr-sql/sql-join-syntax-forms, r-sql-13b/join-nesting-four-tables,
+                        // r-q125-sql-clauses/join-nesting-{accdb,mdb} (j02, j04, j08, j13, j19 vs j01, j03, j09..j12, j14, j15, j17, j18, j20, j21):
+                        // INNER JOIN referencing any nested Null-extended slot, or outer JOIN referencing a slot Null-extended inside
+                        // its own Null-extended operand, fails ACE 3296; referencing a slot Null-extended inside the preserved operand opens.
                         return unsupported;
                     }
                     if (!(inLeft && inRight))
                     {
-                        // r-sql-1/j-on-variants, r-sql-13b/join-on-predicate-forms, r-def-expr-sql/sql-join-syntax-forms: a
-                        // conjunct without a field of each side is 3296 (ON a = 1, ON 1 = 1, ON a In (1, 2), … AND R.qty < 0).
-                        if (fields > 1)
+                        // r-sql-1/j-on-variants, r-sql-13b/join-on-predicate-forms, r-def-expr-sql/sql-join-syntax-forms,
+                        // r-q125-sql-clauses/outer-join-preserved-on-{accdb,mdb} (p01..p05 including p04 A.Val = A.Val2):
+                        // an unparenthesized ON conjunct without a field of each side is 3296.
+                        if (fields > 1 && join.Kind == JoinKind.Inner)
                         {
                             return Open("NotModelled.OnOneSide", "an ON conjunct comparing fields of one side only (ACE's answer not recorded)");
                         }
@@ -1131,11 +1138,11 @@ public sealed partial class BoundSelect
             }
             else
             {
-                if (Sides(on, join, out bool wholeLeft, out bool wholeRight, out int wholeFields, out bool wholeNullSide) is { } wholeFailure)
+                if (Sides(on, join, out bool wholeLeft, out bool wholeRight, out int wholeFields, out bool wholeForbiddenNullSide) is { } wholeFailure)
                 {
                     return wholeFailure;
                 }
-                if (join.Kind == JoinKind.Inner && wholeNullSide)
+                if (wholeForbiddenNullSide)
                 {
                     return unsupported;
                 }
@@ -1150,8 +1157,7 @@ public sealed partial class BoundSelect
                 if (join.Kind != JoinKind.Inner)
                 {
                     var preservedOnlyNodes = new List<SyntaxNode>();
-                    var crossSideNodes = new List<SyntaxNode>();
-                    bool hasNonPreservedOnly = false;
+                    var innerMatchNodes = new List<SyntaxNode>();
                     foreach (SyntaxNode c in conjuncts)
                     {
                         if (Sides(c, join, out bool cLeft, out bool cRight, out _, out _) is { } cFailure)
@@ -1164,7 +1170,7 @@ public sealed partial class BoundSelect
                         }
                         if (cLeft && cRight)
                         {
-                            crossSideNodes.Add(c);
+                            innerMatchNodes.Add(c);
                             continue;
                         }
                         bool preservedOnly = join.Kind == JoinKind.Left ? (cLeft && !cRight) : (cRight && !cLeft);
@@ -1174,61 +1180,42 @@ public sealed partial class BoundSelect
                         }
                         else
                         {
-                            hasNonPreservedOnly = true;
+                            // r-q125-sql-clauses/outer-join-preserved-on-{accdb,mdb} (p16_par_both):
+                            // non-preserved-side conjuncts (e.g. B.Tag = 'Y' on LEFT JOIN) stay on the inner match predicate.
+                            innerMatchNodes.Add(c);
                         }
                     }
                     if (preservedOnlyNodes.Count > 0)
                     {
-                        // evidence/r-q76-lab-ready-gate/having-without-groupby-and-join-on-conjuncts (60c3603df0.a1 calls 47-48):
-                        // parenthesized two-table base-table LEFT JOIN ... ON (c.CustomerID = o.CustomerID AND c.City = 'Paris') ORDER BY ...
-                        // drops preserved-side rows failing the preserved-side conjunct (Bob, City='Lyon') and emits matched rows for rows passing it;
-                        // SelectCursor refuses at runtime if a row passing PreservedOnFilter has zero inner matches (pre-filter vs inner-join demotion undecided).
-                        bool canBindPreservedFilter = join.Kind == JoinKind.Left
-                            && ReferenceEquals(join, bound.Tree)
-                            && join.Left is TableNode { Slots: [int leftSlot] }
-                            && join.Right is TableNode { Slots: [int rightSlot] }
-                            && bound.SourceList[leftSlot].Subquery is null
-                            && bound.SourceList[rightSlot].Subquery is null
-                            && crossSideNodes.Count > 0
-                            && !hasNonPreservedOnly
-                            && bound.ComplexExpansionList.Count == 0
-                            && syntax.Items.Count > 0
-                            && !isActionSelect
-                            && !allowDuplicateOutputNames
-                            && !allowRepeatedSingleSourceColumn
-                            && syntax.Predicate == SelectPredicate.All
-                            && syntax.Top is null
-                            && syntax.Where is null
-                            && !syntax.IsCrosstab
-                            && syntax.GroupBy.Count == 0
-                            && syntax.Having is null
-                            && syntax.IntoTarget is null
-                            && syntax.OrderBy.Count > 0
-                            && !isUnionArm
-                            && outerChain is null
-                            && _bindContext.RecursionDepth == 0
-                            && !join.On!.UsesSubqueries
-                            && !Expressions().Any(f => Walk(f.Syntax.Root!).Any(n => AggregateOf(n) is not null))
-                            && !conjuncts.Any(p => Walk(p).Any(n => n.Kind is SyntaxKind.Subquery or SyntaxKind.Exists or SyntaxKind.InSubquery or SyntaxKind.QuantifiedComparison));
-                        if (!canBindPreservedFilter)
+                        // evidence/r-q125-sql-clauses/outer-join-preserved-on-{accdb,mdb} (p15_par_where):
+                        // parenthesized outer-join preserved-side ON predicate combined with a WHERE clause fails ACE 3072.
+                        if (syntax.Where is not null)
                         {
-                            return Open("NotModelled.OuterJoinPreservedSideOnPredicate", "an outer join ON predicate restricted to the preserved side outside the recorded ordered two-table base LEFT JOIN shape (ACE's answer not recorded)");
+                            return SqlFailure.Ace(SqlPhase.Bind, 3072, "Invalid argument to function.");
                         }
+                        if (program!.UsesSubqueries)
+                        {
+                            return Open("NotModelled.OuterJoinPreservedOnSubquery", "a parenthesized outer-join preserved-side ON predicate containing a subquery (ACE's answer not recorded)");
+                        }
+                        // evidence/r-q76-lab-ready-gate/having-without-groupby-and-join-on-conjuncts (60c3603df0.a1 calls 47-48),
+                        // evidence/r-q125-sql-clauses/outer-join-preserved-on-{accdb,mdb} (p06..p14, p16, p19, p20):
+                        // parenthesized preserved-side ON conjuncts act as a pre-filter on the preserved side of LEFT/RIGHT joins
+                        // (dropping preserved-side rows failing the predicate, while unmatched preserved-side rows passing it emit NULLs).
                         SyntaxNode preservedRoot = Conjoin(preservedOnlyNodes);
                         ExpressionProgram? preservedProgram = ExpressionProgram.Bind(preservedRoot, _scope, bound.Context, bound.HostContext, out ExpressionFailure? pf);
                         if (preservedProgram is null)
                         {
                             return SqlFailure.Of(pf!, SqlPhase.Bind, syntax.Source, join.OnSyntax.Start, join.OnSyntax.End);
                         }
-                        SyntaxNode crossSideRoot = Conjoin(crossSideNodes);
-                        ExpressionProgram? crossSideProgram = ExpressionProgram.Bind(crossSideRoot, _scope, bound.Context, bound.HostContext, out ExpressionFailure? cf);
-                        if (crossSideProgram is null)
+                        SyntaxNode innerMatchRoot = Conjoin(innerMatchNodes);
+                        ExpressionProgram? innerMatchProgram = ExpressionProgram.Bind(innerMatchRoot, _scope, bound.Context, bound.HostContext, out ExpressionFailure? cf);
+                        if (innerMatchProgram is null)
                         {
                             _ = preservedProgram.ReleaseHostFunctions();
                             return SqlFailure.Of(cf!, SqlPhase.Bind, syntax.Source, join.OnSyntax.Start, join.OnSyntax.End);
                         }
                         join.PreservedOnFilter = preservedProgram;
-                        join.CrossSideOn = crossSideProgram;
+                        join.CrossSideOn = innerMatchProgram;
                     }
                 }
             }
@@ -1314,12 +1301,28 @@ public sealed partial class BoundSelect
             into.Add(node);
         }
 
-        /// <summary>Which sides of <paramref name="join"/> a conjunct reads, and whether it reads a slot a nested outer join Null-extends.</summary>
-        private SqlFailure? Sides(SyntaxNode conjunct, JoinNode join, out bool inLeft, out bool inRight, out int fields, out bool nullSide)
+        /// <summary>
+        /// Which sides of <paramref name="join"/> a conjunct reads, and whether it reads a slot Null-extended inside
+        /// a forbidden operand (either operand of an INNER JOIN, or the Null-extended operand of a LEFT/RIGHT JOIN).
+        /// </summary>
+        private SqlFailure? Sides(SyntaxNode conjunct, JoinNode join, out bool inLeft, out bool inRight, out int fields, out bool forbiddenNullSide)
         {
-            inLeft = inRight = nullSide = false;
+            inLeft = inRight = forbiddenNullSide = false;
             fields = 0;
-            List<int> nullable = [.. NullSide(join.Left), .. NullSide(join.Right)];
+            HashSet<int> forbiddenNullSlots = [];
+            if (join.Kind == JoinKind.Inner)
+            {
+                CollectNullExtendedSlots(join.Left, forbiddenNullSlots);
+                CollectNullExtendedSlots(join.Right, forbiddenNullSlots);
+            }
+            else if (join.Kind == JoinKind.Left)
+            {
+                CollectNullExtendedSlots(join.Right, forbiddenNullSlots);
+            }
+            else
+            {
+                CollectNullExtendedSlots(join.Left, forbiddenNullSlots);
+            }
             foreach (SyntaxNode n in Walk(conjunct))
             {
                 if (n.Kind != SyntaxKind.Name || n.Text is not { } name)
@@ -1343,7 +1346,7 @@ public sealed partial class BoundSelect
                 fields++;
                 inLeft |= join.Left.Slots.Contains(slot.Value);
                 inRight |= join.Right.Slots.Contains(slot.Value);
-                nullSide |= nullable.Contains(slot.Value);
+                forbiddenNullSide |= forbiddenNullSlots.Contains(slot.Value);
                 if (!join.Slots.Contains(slot.Value))
                 {
                     return Open("NotModelled.OnScope", $"'{name}' in an ON clause is outside the join's operands");

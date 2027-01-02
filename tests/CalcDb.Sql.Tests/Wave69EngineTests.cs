@@ -82,16 +82,14 @@ public sealed unsafe class Wave69EngineTests
         Assert.Equal(["1", "Alice", "102"], [rj3[1][0].Integer!, rj3[1][1].Text!, rj3[1][2].Integer!]);
         Assert.Equal(["3", "Cara", "104"], [rj3[2][0].Integer!, rj3[2][1].Text!, rj3[2][2].Integer!]);
 
-        // Unrecorded neighbours of preserved-side outer ON (RIGHT JOIN, unordered LEFT JOIN) stay refused by name.
-        using (BoundSelect? refusedRight = BoundSelect.Prepare(
-            "SELECT c.CustomerID, c.CustName, o.OrderID FROM Orders AS o RIGHT JOIN Customers AS c ON (c.CustomerID = o.CustomerID AND c.City = 'Paris') ORDER BY c.CustomerID, o.OrderID",
-            db,
-            out SqlFailure? rightPreservedFail))
-        {
-            Assert.Null(refusedRight);
-            Assert.NotNull(rightPreservedFail);
-            Assert.Equal("NotModelled.OuterJoinPreservedSideOnPredicate", rightPreservedFail!.NotModelled);
-        }
+        // Sealed in r-q125-sql-clauses/outer-join-preserved-on-{accdb,mdb} (p14_par_right):
+        // RIGHT JOIN with parenthesized preserved-side ON predicate matches LEFT JOIN semantics.
+        var rj3Right = db.ReadSelect(
+            "SELECT c.CustomerID, c.CustName, o.OrderID FROM Orders AS o RIGHT JOIN Customers AS c ON (c.CustomerID = o.CustomerID AND c.City = 'Paris') ORDER BY c.CustomerID, o.OrderID");
+        Assert.Equal(3, rj3Right.Count);
+        Assert.Equal(["1", "Alice", "101"], [rj3Right[0][0].Integer!, rj3Right[0][1].Text!, rj3Right[0][2].Integer!]);
+        Assert.Equal(["1", "Alice", "102"], [rj3Right[1][0].Integer!, rj3Right[1][1].Text!, rj3Right[1][2].Integer!]);
+        Assert.Equal(["3", "Cara", "104"], [rj3Right[2][0].Integer!, rj3Right[2][1].Text!, rj3Right[2][2].Integer!]);
 
         // Call 51-52: INNER JOIN ... ON (c.CustomerID = o.CustomerID AND o.Shipped = True)
         var rj4 = db.ReadSelect(
@@ -478,21 +476,23 @@ public sealed unsafe class Wave69EngineTests
             "SELECT X FROM (SELECT ID, V AS X FROM T) AS A INNER JOIN (SELECT ID, W AS X FROM U) AS B ON A.ID = B.ID",
             3079);
 
-        // 3. Joined UPDATE involving a derived subquery source -> NotModelled.JoinedAction (qualified or unqualified SET).
+        // 3. Sealed in r-q125-sql-clauses/action-joined-update-{accdb,mdb} (u07-join-der, u08-join-der-agg, u10-join-set-der):
+        // ungrouped single-table derived subquery in joined UPDATE succeeds (writing through to underlying base table),
+        // unknown column on derived target stays NotModelled.UnknownUpdateColumn, and grouped derived subquery fails ACE 3073.
         ActionOutcome updDerivedQual = ActionExecutor.Execute(
             "UPDATE T INNER JOIN (SELECT ID, W FROM U) AS S ON T.ID = S.ID SET S.W = 99",
             db, options: 128);
-        Assert.False(updDerivedQual.Succeeded);
-        Assert.Equal("NotModelled.JoinedAction", updDerivedQual.Failure?.NotModelled);
+        Assert.True(updDerivedQual.Succeeded, updDerivedQual.Failure?.ToString());
+        Assert.Equal(1, updDerivedQual.RecordsAffected);
+        Assert.Equal("99", db.ReadSelect("SELECT W FROM U WHERE ID = 1")[0][0].Integer);
 
         ActionOutcome updDerivedTargetUnknown = ActionExecutor.Execute(
             "UPDATE T INNER JOIN (SELECT ID, W FROM U) AS S ON T.ID = S.ID SET S.NoCol = 99",
             db, options: 128);
         Assert.False(updDerivedTargetUnknown.Succeeded);
-        Assert.Equal("NotModelled.JoinedAction", updDerivedTargetUnknown.Failure?.NotModelled);
+        Assert.Equal("NotModelled.UnknownUpdateColumn", updDerivedTargetUnknown.Failure?.NotModelled);
 
-        // evidence/r-q77-lab-ready-gate/sql-replace-default-dt2-forms-and-guid-where (c92cc58be8.a1 call 184):
-        // INNER JOIN UPDATE with a grouped derived subquery fails DAO 3073 ("Operation must use an updateable query.").
+        // INNER JOIN / LEFT JOIN UPDATE with a grouped derived subquery fails ACE 3073 ("Operation must use an updateable query.").
         ActionOutcome updJoinedAgg = ActionExecutor.Execute(
             "UPDATE T INNER JOIN (SELECT ID, SUM(W) AS SW FROM U GROUP BY ID) AS S ON T.ID = S.ID SET T.V = S.SW",
             db, options: 128);
@@ -500,18 +500,18 @@ public sealed unsafe class Wave69EngineTests
         Assert.Equal(3073, updJoinedAgg.Failure?.Number);
         Assert.Equal(SqlMessages.NotUpdateable, updJoinedAgg.Failure?.Message);
 
-        // Unrecorded non-grouped derived subquery in joined UPDATE and LEFT JOIN with grouped derived subquery stay refused.
         ActionOutcome updJoinedPlainDerived = ActionExecutor.Execute(
             "UPDATE T INNER JOIN (SELECT ID, W FROM U) AS S ON T.ID = S.ID SET T.V = S.W",
             db, options: 128);
-        Assert.False(updJoinedPlainDerived.Succeeded);
-        Assert.Equal("NotModelled.JoinedAction", updJoinedPlainDerived.Failure?.NotModelled);
+        Assert.True(updJoinedPlainDerived.Succeeded, updJoinedPlainDerived.Failure?.ToString());
+        Assert.Equal(1, updJoinedPlainDerived.RecordsAffected);
+        Assert.Equal("99", db.ReadSelect("SELECT V FROM T WHERE ID = 1")[0][0].Integer);
 
         ActionOutcome updLeftJoinAgg = ActionExecutor.Execute(
             "UPDATE T LEFT JOIN (SELECT ID, SUM(W) AS SW FROM U GROUP BY ID) AS S ON T.ID = S.ID SET T.V = S.SW",
             db, options: 128);
         Assert.False(updLeftJoinAgg.Succeeded);
-        Assert.Equal("NotModelled.JoinedAction", updLeftJoinAgg.Failure?.NotModelled);
+        Assert.Equal(3073, updLeftJoinAgg.Failure?.Number);
 
         // 4. Unqualified SET target matching both base table and derived subquery -> 3079.
         ActionOutcome updUnqualAmb = ActionExecutor.Execute(

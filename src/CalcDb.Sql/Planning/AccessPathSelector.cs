@@ -463,6 +463,7 @@ public sealed class AccessPathSelector
     {
         if (agg.HasExplicitGroupBy
             || bound.Having is not null
+            || bound.HavingPreFilter is not null
             || agg.Aggregates.Length != 1
             || agg.Contract.Provenance.RequiresBaseRowIds
             || bound.Sources.Count != 1
@@ -893,7 +894,7 @@ public sealed class AccessPathSelector
                 {
                     PhysicalPlanNode child;
                     IReadOnlyList<LogicalPredicate> residualForSelectivity = filter.Predicates;
-                    if (!filter.IsHaving && filter.Child is LogicalScan directScan && !filter.Predicates.IsDefaultOrEmpty)
+                    if (!filter.IsHaving && !filter.IsHavingPreFilter && filter.Child is LogicalScan directScan && !filter.Predicates.IsDefaultOrEmpty)
                     {
                         ImmutableArray<LogicalPredicate> leadingSargable = ExtractLeadingSargableScanPredicates(
                             filter.Predicates, directScan.SourceSlot, directScan.Table, bound, out bool[] absorbedMask);
@@ -939,6 +940,10 @@ public sealed class AccessPathSelector
                     if (filter.IsHaving)
                     {
                         filterProgram = bound.Having;
+                    }
+                    else if (filter.IsHavingPreFilter)
+                    {
+                        filterProgram = bound.HavingPreFilter;
                     }
                     else if (bound.Sources.Count == 1)
                     {

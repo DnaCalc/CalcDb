@@ -415,12 +415,14 @@ public sealed unsafe class Wave75SqlCatalogFixesTests
         Assert.Equal(1, domFromless.RecordsAffected);
         Assert.Equal("115", db.ReadSelect("SELECT V FROM Dest WHERE ID = 1")[0][0].Integer);
 
-        // 2. Unrecorded scalar subquery in FROM-less INSERT INTO ... SELECT stays honestly refused as NotModelled.Subquery.
+        // 2. Scalar subquery in FROM-less INSERT INTO ... SELECT fails ACE 3067
+        // (evidence/r-q125-sql-clauses/action-subqueries-{accdb,mdb} ins-const-sel).
         ActionOutcome unrecordedSub = ActionExecutor.Execute(
             "INSERT INTO Dest (ID, V) SELECT 2, (SELECT Max(V) FROM Ref)",
             db,
             options: 128);
         Assert.False(unrecordedSub.Succeeded);
-        Assert.Equal("NotModelled.Subquery", unrecordedSub.Failure?.NotModelled);
+        Assert.False(unrecordedSub.Failure!.IsNotModelled);
+        Assert.Equal(3067, unrecordedSub.Failure.Number);
     }
 }

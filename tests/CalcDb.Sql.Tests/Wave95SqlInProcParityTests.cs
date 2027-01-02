@@ -78,15 +78,23 @@ public sealed unsafe class Wave95SqlInProcParityTests
             }
         }
 
-        // Unprobed neighbours stay refused by name:
-        // (1) AVG / VAR / SUM(FDec * 1) over Precision-38 Scale-0 Decimal -> NotModelled.AggregateArgumentType at bind.
+        // Unprobed neighbours: AVG / VAR over Precision-38 Scale-0 Decimal still stay NotModelled.AggregateArgumentType at bind;
+        // evidence/r-q126-order-agg-union/agg-mixed-and-edge-types (a42..a45): MAX(FDec) and SUM(FDec) on Null rows open cleanly.
         AssertBindNotModelled(db, "SELECT AVG(FDec) AS A FROM T WHERE ID >= 3", "NotModelled.AggregateArgumentType");
         AssertBindNotModelled(db, "SELECT VAR(FDec) AS V FROM T WHERE ID >= 3", "NotModelled.AggregateArgumentType");
-        AssertBindNotModelled(db, "SELECT SUM(FDec * 1) AS S FROM T WHERE ID >= 3", "NotModelled.AggregateArgumentType");
-        // (2) Isolated MAX(FDec) without preceding SUM on non-null rows -> NotModelled.AggregateArgumentType at open.
-        AssertOpenNotModelled(db, "SELECT MAX(FDec) AS MN FROM T WHERE ID >= 3", "NotModelled.AggregateArgumentType");
-        // (3) Rows where FDec IS NULL -> NotModelled.AggregateArgumentType at open.
-        AssertOpenNotModelled(db, "SELECT SUM(FDec) AS SN FROM T WHERE ID = 1", "NotModelled.AggregateArgumentType");
+        using (BoundSelect maxPlan = Prepare(db, "SELECT MAX(FDec) AS MN FROM T WHERE ID >= 3"))
+        using (SelectCursor? maxCur = SelectCursor.Open(maxPlan, db, ResultKind.Snapshot, out SqlFailure? maxOpen))
+        {
+            Assert.Null(maxOpen);
+            Assert.NotNull(maxCur);
+        }
+        using (BoundSelect sumNullPlan = Prepare(db, "SELECT SUM(FDec) AS SN FROM T WHERE ID = 1"))
+        using (SelectCursor? sumNullCur = SelectCursor.Open(sumNullPlan, db, ResultKind.Snapshot, out SqlFailure? snOpen))
+        {
+            Assert.Null(snOpen);
+            Assert.True(sumNullCur!.Read(0, out NativeVariant vNull, out _));
+            Assert.Equal((ushort)VarType.Null, vNull.Vt);
+        }
     }
 
     // ---- Cluster 2: Exact SQL error codes & syntax descriptions -----------------------------------------------------
@@ -501,7 +509,12 @@ public sealed unsafe class Wave95SqlInProcParityTests
             Assert.Null(fail);
             Assert.Equal(MoveOutcome.Moved, cur!.MoveFirst());
         }
-        AssertBindNotModelled(fixSql1, "SELECT v FROM NB UNION SELECT d FROM N", "NotModelled.UnionType");
+        // evidence/r-q126-order-agg-union/union-types-core-accdb (u64): BigInt UNION Double widens to Double (7, Size 8).
+        using (BoundSelect biDblDistinct = Prepare(fixSql1, "SELECT v FROM NB UNION SELECT d FROM N"))
+        {
+            Assert.Equal(7, biDblDistinct.Columns[0].FieldType);
+            Assert.Equal(8, biDblDistinct.Columns[0].Size);
+        }
     }
 
     private static BoundSelect Prepare(ISqlDatabase db, string sql)

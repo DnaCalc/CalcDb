@@ -2084,6 +2084,7 @@ public sealed class IndexOnlyExtremaOp : IPhysicalOperator
         if (!plan.Grouped
             || plan.HasGroupBy
             || plan.Having is not null
+            || plan.HavingPreFilter is not null
             || plan.Tree is not null
             || plan.IsUnion
             || plan.IsCrosstab

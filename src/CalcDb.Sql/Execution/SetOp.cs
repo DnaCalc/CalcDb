@@ -1,3 +1,5 @@
+using System.Buffers.Binary;
+using System.Globalization;
 using System.Runtime.InteropServices;
 
 using CalcDb.Expressions;
@@ -17,11 +19,28 @@ namespace CalcDb.Sql.Execution;
 /// (<c>UNION</c>/<c>UNION ALL</c>, <c>TRANSFORM ... PIVOT</c>, and subquery evaluation) to live
 /// <see cref="IPhysicalOperator"/>s under <c>src/CalcDb.Sql/Execution/</c> (Master Plan §§5.3–5.4, Wave R8).
 /// </summary>
+internal sealed class UnionRowFailureDetail(SqlFailure underlying, NativeVariant[] survivingValues, bool[] columnFailed) : IDisposable
+{
+    public SqlFailure Underlying { get; } = underlying;
+    public NativeVariant[] SurvivingValues { get; } = survivingValues;
+    public bool[] ColumnFailed { get; } = columnFailed;
+
+    public void Dispose()
+    {
+        for (int i = 0; i < SurvivingValues.Length; i++)
+        {
+            SelectValues.Clear(ref SurvivingValues[i]);
+        }
+    }
+}
+
 internal interface IFamily4ExecutionHost : IFamily3ExecutionHost
 {
     bool[]? ObservableColumns { get; }
     int? DerivedRowLimit { get; }
     Dictionary<int, SqlFailure>? UnionRowMoveFailures { get; set; }
+    Dictionary<int, UnionRowFailureDetail>? UnionRowFailureDetails { get; set; }
+    Dictionary<(int Row, int Col), SqlFailure>? UnionCellReadFailures { get; set; }
 
     IReadOnlyList<ResultColumn> RuntimeColumns { get; set; }
     NativeVariant[]? PivotCells { get; set; }
@@ -270,36 +289,19 @@ public sealed unsafe class SetOp : IPhysicalOperator
         BoundSelect plan = host.Plan;
         if (plan.Order.Count > 0 && plan.ColumnList.Any(static c => c.Union.RawBytesSource != VarType.Empty))
         {
-            failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.UnionType", "ORDER BY on a Null-first distinct UNION over a non-text type is not recorded");
+            // evidence/r-q126-order-agg-union/union-types-core-{accdb,mdb} (u44..u48):
+            // ORDER BY on a Null-first distinct UNION over non-text types fails ACE 3464.
+            failure = SqlFailure.Ace(SqlPhase.Open, 3464, SqlMessages.DataTypeMismatch);
             return null;
         }
         List<BoundSelect> arms = plan.Arms!;
         int width = plan.ColumnList.Count;
         host.SlotWidth = width;
-        // evidence/r-q83-ready-gate/sql-union-dup-name-null-text-and-yesno-null-accdb (7fd8c95899.a1 calls 38-42):
-        // single-column ordered (ASC) distinct UNION over Yes/No + Null keeps Null distinct from False through
-        // dedup and ORDER BY (Null < True (-1) < False (0)), then projects surviving Null cells as VT_BOOL 0 (False).
-        // Unrecorded ordered Yes/No + Null shapes (multi-column, DESC, expression ORDER BY, TOP) stay refused;
-        // unordered distinct UNION (r-q-expr-sql/union-null-first rs17 calls 262-270) keeps eager Null->False.
+        // evidence/r-q83-ready-gate & evidence/r-q126-order-agg-union/union-types-core-{accdb,mdb} (u49..u52):
+        // ordered distinct/mixed UNION over Yes/No + Null keeps Null distinct from False through dedup and ORDER BY
+        // (ASC: Null < True < False; DESC: False > True > Null), then projects surviving Null cells as VT_BOOL 0 (False).
         bool hasNullToFalse = plan.ColumnList.Any(static c => c.Union.NullToFalse);
-        bool deferNullToFalse = false;
-        if (hasNullToFalse && plan.Order.Count > 0)
-        {
-            bool recordedOrderedShape = width == 1
-                && plan.Order.Count == 1
-                && !plan.Order[0].Descending
-                && plan.Order[0].Program.BareSlot == 0
-                && plan.Top is null;
-            if (!recordedOrderedShape)
-            {
-                failure = SqlFailure.Open(
-                    SqlPhase.Open,
-                    "NotModelled.UnionType",
-                    "ordered distinct UNION over Yes/No + Null other than single-column ascending ORDER BY is not recorded (only single-column ORDER BY 1 ASC is recorded in evidence/r-q83-ready-gate/sql-union-dup-name-null-text-and-yesno-null-accdb)");
-                return null;
-            }
-            deferNullToFalse = true;
-        }
+        bool deferNullToFalse = hasNullToFalse && plan.Order.Count > 0;
 
         IReadOnlyList<NativeVariant?>? values = host.CopyNullableParameters();
         List<NativeVariant> slots = host.Slots;
@@ -349,6 +351,8 @@ public sealed unsafe class SetOp : IPhysicalOperator
                     int row = slots.Count / width;
                     int slotsBefore = slots.Count;
                     bool rowDeleted = false;
+                    bool inDistinctSection = (a > 0 && !plan.ArmAll[a - 1])
+                        || plan.ArmAll.Skip(a).Any(static all => !all);
                     for (int c = 0; c < width; c++)
                     {
                         if (!cursor.Read(c, out NativeVariant value, out SqlFailure? read, anyOrder: true, out bool rowUnordered))
@@ -358,49 +362,82 @@ public sealed unsafe class SetOp : IPhysicalOperator
                                 rowDeleted = true;
                                 break;
                             }
-                            if (!read!.IsNotModelled
-                                && read.Number == AceError.TypeMismatch
-                                && host.Kind == ResultKind.Snapshot
-                                && host.ObservableColumns is null
-                                && !host.IsDerivedTable
-                                && !host.IsSubquery
-                                && plan.ArmAll.All(static all => all)
-                                && plan.Order.Count == 0
-                                && width == 1
-                                && current.Count > 0)
+                            if (read!.IsNotModelled)
                             {
-                                // r-sql-1/union-error-order (706a77244a.a1 ue2 #16..#24, ue3 #26..#34):
-                                // a top-level pure UNION ALL (no ORDER BY) opens when a non-first row fails evaluation;
-                                // MoveNext into that row raises ACE 3071 (DAO.Recordset), then Value reads Null.
-                                // Derived-table / subquery UNION ALL keeps NotModelled.UnionAllRowFailure when a failing
-                                // row is actually reached (outer non-percent TOP N stops before unreached late arms via derivedRowLimit).
-                                host.UnionRowMoveFailures ??= [];
-                                host.UnionRowMoveFailures[current.Count] = SqlFailure.Ace(SqlPhase.Fetch, AceError.ExpressionTooComplex, AceError.Describe(AceError.ExpressionTooComplex));
-                                slots.Add(new NativeVariant { Vt = (ushort)VarType.Null });
-                                continue;
-                            }
-                            if (!read.IsNotModelled
-                                && read.Number == AceError.TypeMismatch
-                                && host.Kind == ResultKind.Snapshot
-                                && host.ObservableColumns is null
-                                && !host.IsDerivedTable
-                                && !host.IsSubquery
-                                && plan.ArmAll.All(static all => all)
-                                && plan.Order.Count > 0
-                                && width == 1)
-                            {
-                                // r-par-1/err-union-bad-late-arm (#71): top-level UNION ALL with ORDER BY materializes
-                                // all arms eagerly at OpenRecordset and surfaces ACE 3464 ("Data type mismatch in criteria expression.").
                                 failure = read with { Phase = SqlPhase.Open };
                                 return null;
                             }
-                            // Mixed UNION / UNION ALL failing arms have no retained oracle record (evidence/r-sql-1/union-error-order
-                            // and evidence/r-par-1/err-union-bad-late-arm cover pure UNION and pure UNION ALL only), so any
-                            // statement containing UNION ALL outside those recorded shapes stays refused as NotModelled.UnionAllRowFailure.
-                            failure = read.IsNotModelled ? read with { Phase = SqlPhase.Open }
-                                : plan.ArmAll.Any(all => all) ? SqlFailure.Open(SqlPhase.Open, "NotModelled.UnionAllRowFailure", $"a failing value in a UNION ALL arm ({read}): ACE raises 3071 at MoveNext and reads Null")
-                                : read with { Phase = SqlPhase.Open };
-                            return null;
+                            // evidence/r-q126-order-agg-union/union-all-row-failures-{accdb,mdb} (f01..f39),
+                            // r-sql-1/union-error-order, r-par-1/err-union-bad-late-arm:
+                            // (1) Distinct UNION, mixed UNION prefix (f21, f23), or UNION ALL with ORDER BY (f18..f20)
+                            //     materializes eagerly and fails Open with the underlying error (3464 / 11 / etc.).
+                            if (inDistinctSection || plan.Order.Count > 0)
+                            {
+                                failure = read with { Phase = SqlPhase.Open };
+                                return null;
+                            }
+                            // (2) ForwardOnly UNION ALL (f04, f08, f12, f17, f38, f39): Open succeeds even on row 0;
+                            //     MoveNext succeeds without 3071; reading the failing column raises the exact cell error
+                            //     while non-failing columns on the same row remain readable.
+                            if (host.Kind == ResultKind.ForwardOnly && !host.IsSubquery)
+                            {
+                                host.UnionCellReadFailures ??= [];
+                                host.UnionCellReadFailures[(current.Count, c)] = read with { Phase = SqlPhase.Read };
+                                slots.Add(ScalarLiterals.Null);
+                                continue;
+                            }
+                            // (3) Snapshot / Dynaset UNION ALL (top-level or derived, single or multi-column, trailing
+                            //     UNION ALL after UNION): row 0 failure fails Open eagerly (f01..f03); any later row
+                            //     (current.Count > 0) defers ACE 3071 to MoveNext/MoveLast/Move and nulls all columns of that row.
+                            if (current.Count == 0 || host.IsSubquery)
+                            {
+                                failure = read with { Phase = SqlPhase.Open };
+                                return null;
+                            }
+                            if (host.IsDerivedTable)
+                            {
+                                var surviving = new NativeVariant[width];
+                                var colFailed = new bool[width];
+                                for (int prev = 0; prev < c; prev++)
+                                {
+                                    surviving[prev] = slots[slotsBefore + prev];
+                                }
+                                slots.RemoveRange(slotsBefore, c);
+                                colFailed[c] = true;
+                                surviving[c] = ScalarLiterals.Null;
+                                for (int rem = c + 1; rem < width; rem++)
+                                {
+                                    if (cursor.Read(rem, out NativeVariant remVal, out _, anyOrder: true, out _)
+                                        && ToUnion(host, remVal, plan.ColumnList[rem].Union, out NativeVariant remConv, deferNullToFalse) is null)
+                                    {
+                                        surviving[rem] = remConv;
+                                    }
+                                    else
+                                    {
+                                        colFailed[rem] = true;
+                                        surviving[rem] = ScalarLiterals.Null;
+                                    }
+                                }
+                                host.UnionRowFailureDetails ??= [];
+                                host.UnionRowFailureDetails[current.Count] = new UnionRowFailureDetail(read, surviving, colFailed);
+                            }
+                            else
+                            {
+                                while (slots.Count > slotsBefore)
+                                {
+                                    int at = slots.Count - 1;
+                                    NativeVariant tmp = slots[at];
+                                    SelectValues.Clear(ref tmp);
+                                    slots.RemoveAt(at);
+                                }
+                            }
+                            for (int fill = 0; fill < width; fill++)
+                            {
+                                slots.Add(ScalarLiterals.Null);
+                            }
+                            host.UnionRowMoveFailures ??= [];
+                            host.UnionRowMoveFailures[current.Count] = SqlFailure.Ace(SqlPhase.Fetch, AceError.ExpressionTooComplex, AceError.Describe(AceError.ExpressionTooComplex));
+                            break;
                         }
                         armUnordered |= rowUnordered;
                         if (ToUnion(host, value, plan.ColumnList[c].Union, out NativeVariant converted, deferNullToFalse) is { } conversion)
@@ -515,29 +552,9 @@ public sealed unsafe class SetOp : IPhysicalOperator
 
     internal static SqlFailure? ConvertUnionColumnToRawBytesText(List<NativeVariant> slots, List<int> rows, int width, int column, VarType rawSource)
     {
-        int nonNullCount = 0;
-        bool hasNegative = false;
-        for (int i = 0; i < rows.Count; i++)
-        {
-            NativeVariant v = slots[(rows[i] * width) + column];
-            if (v.Vt == (ushort)VarType.Null)
-            {
-                continue;
-            }
-            nonNullCount++;
-            if ((rawSource == VarType.I4 && (int)v.Int64 < 0)
-                || (rawSource == VarType.Currency && v.Int64 < 0))
-            {
-                hasNegative = true;
-            }
-        }
-        if (nonNullCount >= 2 && (hasNegative || rawSource is VarType.R8 or VarType.Date || (rawSource == VarType.Bool && width > 1)))
-        {
-            return SqlFailure.Open(
-                SqlPhase.Open,
-                "NotModelled.UnionType",
-                $"a Null first arm of a distinct UNION over {rawSource} with multiple {(hasNegative ? "including negative " : "")}values: order is not recorded");
-        }
+        // evidence/r-q126-order-agg-union/union-types-core-{accdb,mdb} (u40..u42, u71) & union-types-decimal (d24),
+        // r-q-expr-sql/union-null-first, r-sql-1/union-binding, r-sql-1/union-types:
+        // rows were already deduplicated and ordered on the typed values; emit each non-Null value's raw LE bytes as UTF-16 code units.
         for (int i = 0; i < rows.Count; i++)
         {
             int slotIdx = (rows[i] * width) + column;
@@ -548,25 +565,39 @@ public sealed unsafe class SetOp : IPhysicalOperator
             }
             nint bstr = rawSource switch
             {
-                VarType.Bool => Bstrs.FromUnits(0, 0, static (_, _) => { }),
-                VarType.I4 => Bstrs.FromUnits(2, (uint)(int)v.Int64, static (dest, bits) =>
+                VarType.Bool or VarType.UI1 => Bstrs.FromUnits(0, 0, static (_, _) => { }),
+                VarType.I2 => Bstrs.FromUnits(1, (ushort)(short)v.Int64, static (dest, bits) => dest[0] = (char)bits),
+                VarType.I4 or VarType.R4 => Bstrs.FromUnits(2, (uint)(int)v.Int64, static (dest, bits) =>
                 {
                     dest[0] = (char)(bits & 0xFFFF);
                     dest[1] = (char)((bits >> 16) & 0xFFFF);
                 }),
-                VarType.Currency or VarType.R8 or VarType.Date => Bstrs.FromUnits(4, (ulong)v.Int64, static (dest, bits) =>
+                VarType.Currency or VarType.R8 or VarType.Date or VarType.I8 => Bstrs.FromUnits(4, (ulong)v.Int64, static (dest, bits) =>
                 {
                     dest[0] = (char)(bits & 0xFFFF);
                     dest[1] = (char)((bits >> 16) & 0xFFFF);
                     dest[2] = (char)((bits >> 32) & 0xFFFF);
                     dest[3] = (char)((bits >> 48) & 0xFFFF);
                 }),
+                VarType.Decimal => FormatDecimalRawBytesBstr(OwnedVariant.ReadDecimal(v)),
                 _ => 0,
             };
             SelectValues.Clear(ref v);
             slots[slotIdx] = new NativeVariant { Vt = (ushort)VarType.Bstr, Pointer = bstr };
         }
         return null;
+
+        static nint FormatDecimalRawBytesBstr(DecimalValue dv)
+        {
+            Span<byte> raw = stackalloc byte[16];
+            raw[0] = 0;
+            raw[1] = 0;
+            raw[2] = dv.Scale;
+            raw[3] = dv.Negative ? (byte)0x80 : (byte)0x00;
+            BinaryPrimitives.WriteUInt32LittleEndian(raw[4..], dv.High32);
+            BinaryPrimitives.WriteUInt64LittleEndian(raw[8..], dv.Low64);
+            return Bstrs.FromBytes(raw);
+        }
     }
 
     /// <summary>
@@ -749,9 +780,9 @@ public sealed unsafe class SetOp : IPhysicalOperator
         }
         if (to.Target == VarType.Decimal)
         {
-            // r-fix-expr-sql/union-types-decimal (#25, #61) & r-fix-expr-sql/eq-decimal-bigint-groups (#94):
-            // DECIMAL(18,4) first + Currency converts Currency to VT_DECIMAL and rescales to scale 4 (distinct UNION
-            // or derived UNION ALL) or scale 10 (top-level pure UNION ALL).
+            // r-fix-expr-sql/union-types-decimal & r-q126-order-agg-union/union-types-decimal (d01..d29):
+            // Convert Decimal/Currency/Bool/Byte/Int/Long/BigInt to 96-bit Decimal and rescale to target scale;
+            // precision/scale overflow fails ACE 3761.
             DecimalValue dv;
             if (vt == VarType.Decimal)
             {
@@ -764,6 +795,12 @@ public sealed unsafe class SetOp : IPhysicalOperator
                 ulong absCy = neg ? unchecked((ulong)(-rawCy)) : (ulong)rawCy;
                 dv = new DecimalValue(Scale: 4, Negative: neg, High32: 0, Low64: absCy);
             }
+            else if (RelationalOrder.Integral(value, out long intVal))
+            {
+                bool neg = intVal < 0;
+                ulong absVal = neg ? unchecked((ulong)(-intVal)) : (ulong)intVal;
+                dv = new DecimalValue(Scale: 0, Negative: neg, High32: 0, Low64: absVal);
+            }
             else
             {
                 return SqlFailure.Open(SqlPhase.Open, "NotModelled.UnionConversion", $"a {vt} value to the union column's Decimal");
@@ -771,26 +808,107 @@ public sealed unsafe class SetOp : IPhysicalOperator
             byte? targetScale = !host.Derived && !host.IsDerivedTable && !host.IsSubquery && plan.ArmAll.All(static all => all)
                 ? to.TopLevelUnionAllDecimalScale ?? to.DecimalScale
                 : to.DecimalScale;
-            if (targetScale is byte ts && dv.Scale != ts)
+            if (to.DecimalScale is byte logicalScale)
             {
-                if (!TryRescaleDecimalExact(dv, ts, out dv))
+                // evidence/r-q126-order-agg-union/union-types-decimal (d13):
+                // Currency carries 4 fractional digits (e.g. 1.2345); do not force exact down-scaling to a smaller
+                // logical Decimal scale (such as scale 2) when converting a Currency arm into Decimal(p, s) UNION ALL.
+                byte checkScale = vt == VarType.Currency ? Math.Max(logicalScale, (byte)4) : logicalScale;
+                DecimalValue logicalDv = dv;
+                if (logicalDv.Scale != checkScale)
                 {
-                    return SqlFailure.Open(SqlPhase.Open, "NotModelled.UnionConversion", $"rescaling Decimal(scale={dv.Scale}) to scale {ts} in UNION");
+                    if (!TryRescaleDecimalExact(logicalDv, checkScale, out logicalDv))
+                    {
+                        return SqlFailure.Ace(SqlPhase.Open, 3761, SqlMessages.DecimalPrecisionTooSmall);
+                    }
+                }
+                if (to.DecimalPrecision is byte maxPrec)
+                {
+                    byte checkPrec = vt == VarType.Currency && checkScale > logicalScale
+                        ? (byte)Math.Min(28, maxPrec + (checkScale - logicalScale))
+                        : maxPrec;
+                    if (ExceedsDecimalDigits(logicalDv, checkPrec))
+                    {
+                        return SqlFailure.Ace(SqlPhase.Open, 3761, SqlMessages.DecimalPrecisionTooSmall);
+                    }
+                }
+            }
+            if (targetScale is byte ts)
+            {
+                byte effectiveTargetScale = vt == VarType.Currency && ts < 4 ? (byte)4 : ts;
+                if (dv.Scale != effectiveTargetScale && !TryRescaleDecimalExact(dv, effectiveTargetScale, out dv))
+                {
+                    return SqlFailure.Ace(SqlPhase.Open, 3761, SqlMessages.DecimalPrecisionTooSmall);
                 }
             }
             result = OwnedVariant.DecimalCell(dv);
             return null;
+        }
+        if (to.Target == (VarType.Array | VarType.UI1))
+        {
+            // evidence/r-q126-order-agg-union/union-types-core-{accdb,mdb} (u13..u25, u69..u70) & union-types-decimal (d20..d21):
+            // Convert non-Binary values to raw bytes for Binary (9) / LongBinary (11) union columns.
+            if (vt == (VarType.Array | VarType.UI1))
+            {
+                result = SelectValues.Copy(value);
+                return null;
+            }
+            if (TryConvertToUnionBinaryBytes(value, plan.Context, to.BinaryMaxBytes, out result))
+            {
+                return null;
+            }
+            return SqlFailure.Open(SqlPhase.Open, "NotModelled.UnionConversion", $"a {vt} value to the union column's Binary");
         }
         if (vt == to.Target)
         {
             result = SelectValues.Copy(value);
             return null;
         }
+        if (to.Target == VarType.I8 && RelationalOrder.Integral(value, out long asBigInt))
+        {
+            // evidence/r-q126-order-agg-union/union-types-core-accdb (u60..u62, u65): Bool/Byte/Int/Long -> BigInt (VT_I8).
+            result = new NativeVariant { Vt = (ushort)VarType.I8, Int64 = asBigInt };
+            return null;
+        }
+        if (to.Target == VarType.R4 && RelationalOrder.Integral(value, out long asSingleInt))
+        {
+            // evidence/r-q126-order-agg-union/union-types-core-{accdb,mdb} (u01..u03): Bool/Byte/Int -> Single (VT_R4).
+            result = new NativeVariant { Vt = (ushort)VarType.R4, Int64 = (uint)BitConverter.SingleToInt32Bits(asSingleInt) };
+            return null;
+        }
         if (vt == VarType.I8 && to.Target == VarType.R8)
         {
-            // r-fix-expr-sql/eq-decimal-bigint-groups (#112, #130): BigInt UNION ALL Double converts VT_I8 to VT_R8.
+            // r-fix-expr-sql/eq-decimal-bigint-groups (#112, #130) & r-q126 (u63..u64): BigInt -> Double (VT_R8).
             result = new NativeVariant { Vt = (ushort)VarType.R8, Double = (double)value.Int64 };
             return null;
+        }
+        if (vt == VarType.I8 && to.Target == VarType.Bstr)
+        {
+            // evidence/r-q126-order-agg-union/union-types-core-accdb (u66..u68): BigInt -> Text/Memo.
+            string text = value.Int64.ToString(CultureInfo.InvariantCulture);
+            nint bstr = Bstrs.FromUnits(text.Length, text, static (dest, s) => s.AsSpan().CopyTo(dest));
+            result = new NativeVariant { Vt = (ushort)VarType.Bstr, Pointer = bstr };
+            return null;
+        }
+        if (vt == VarType.Decimal && to.Target == VarType.R8)
+        {
+            // evidence/r-q126-order-agg-union/union-types-decimal-{accdb,mdb} (d10..d12): Decimal -> Double (VT_R8).
+            result = new NativeVariant { Vt = (ushort)VarType.R8, Double = (double)OwnedVariant.ReadDecimal(value).ToDecimal() };
+            return null;
+        }
+        if (vt == VarType.Decimal && to.Target == VarType.Currency)
+        {
+            // evidence/r-q126-order-agg-union/union-types-decimal-{accdb,mdb} (d14): Currency first + Decimal -> Currency (VT_CY).
+            try
+            {
+                long cy = decimal.ToOACurrency(OwnedVariant.ReadDecimal(value).ToDecimal());
+                result = new NativeVariant { Vt = (ushort)VarType.Currency, Int64 = cy };
+                return null;
+            }
+            catch (OverflowException)
+            {
+                return SqlFailure.Ace(SqlPhase.Open, AceError.Overflow, AceError.Describe(AceError.Overflow));
+            }
         }
         NativeVariant source = value;
         NativeVariant widened = default;
@@ -816,6 +934,111 @@ public sealed unsafe class SetOp : IPhysicalOperator
         bool ok = (VarType)source.Vt == to.Target ? (result = SelectValues.Copy(source)).Vt != 0 : SqlParameters.Convert(source, op, plan.Context, out result);
         SelectValues.Clear(ref widened);
         return ok ? null : SqlFailure.Open(SqlPhase.Open, "NotModelled.UnionConversion", $"a {vt} value to the union column's {to.Target}");
+    }
+
+    private static bool ExceedsDecimalDigits(DecimalValue dv, byte maxDigits)
+    {
+        if (maxDigits >= 29)
+        {
+            return false;
+        }
+        UInt128 mag = ((UInt128)dv.High32 << 64) | dv.Low64;
+        UInt128 limit = 1;
+        for (int i = 0; i < maxDigits; i++)
+        {
+            limit *= 10;
+        }
+        return mag >= limit;
+    }
+
+    private static bool TryConvertToUnionBinaryBytes(
+        in NativeVariant value,
+        ExpressionContext context,
+        int? binaryMaxBytes,
+        out NativeVariant result)
+    {
+        result = default;
+        Span<byte> stackBuf = stackalloc byte[16];
+        ReadOnlySpan<byte> bytes = stackBuf;
+        NativeVariant ownedBstr = default;
+        bool allowTruncate = true;
+        try
+        {
+            switch ((VarType)value.Vt)
+            {
+                case VarType.UI1:
+                    stackBuf[0] = (byte)value.Int64;
+                    bytes = stackBuf[..1];
+                    break;
+                case VarType.Bool or VarType.I2:
+                    BinaryPrimitives.WriteInt16LittleEndian(stackBuf, (short)value.Int64);
+                    bytes = stackBuf[..2];
+                    break;
+                case VarType.I4 or VarType.R4:
+                    BinaryPrimitives.WriteInt32LittleEndian(stackBuf, (int)value.Int64);
+                    bytes = stackBuf[..4];
+                    break;
+                case VarType.Currency or VarType.R8 or VarType.Date:
+                    BinaryPrimitives.WriteInt64LittleEndian(stackBuf, value.Int64);
+                    bytes = stackBuf[..8];
+                    break;
+                case VarType.I8:
+                    {
+                        // u69, u70: BigInt -> UTF-16LE bytes of CStr(BigInt).
+                        string s = value.Int64.ToString(CultureInfo.InvariantCulture);
+                        nint ptr = Bstrs.FromUnits(s.Length, s, static (dest, str) => str.AsSpan().CopyTo(dest));
+                        ownedBstr = new NativeVariant { Vt = (ushort)VarType.Bstr, Pointer = ptr };
+                        bytes = Bstrs.Bytes(ptr);
+                        break;
+                    }
+                case VarType.Decimal:
+                    {
+                        // d20, d21: Decimal -> UTF-16LE bytes of CStr(Decimal) (truncated to Binary arm width if present).
+                        ScalarOutcome asStr = ScalarKernel.Apply(ScalarDescriptor.Unary(ScalarOperation.CStr, 0, OperandContract.Expression), value, context);
+                        if (!asStr.Succeeded || asStr.Value.Vt != (ushort)VarType.Bstr)
+                        {
+                            return false;
+                        }
+                        ownedBstr = asStr.Value;
+                        bytes = Bstrs.Bytes(ownedBstr.Pointer);
+                        break;
+                    }
+                case VarType.Bstr:
+                    {
+                        ReadOnlySpan<char> chars = Bstrs.Chars(value.Pointer);
+                        if (RelationalOrder.TryParseGuidBstr(chars, out Guid g))
+                        {
+                            // u14, u21, u23..u25, u70, d21: GUID -> 16 raw GUID bytes (truncated to Binary arm width if present, e.g. u21).
+                            _ = g.TryWriteBytes(stackBuf);
+                            bytes = stackBuf[..16];
+                        }
+                        else
+                        {
+                            // u19, u20, u24, u25: Text/Memo -> full UTF-16LE bytes without truncation.
+                            bytes = Bstrs.Bytes(value.Pointer);
+                            allowTruncate = false;
+                        }
+                        break;
+                    }
+                default:
+                    return false;
+            }
+            if (allowTruncate && binaryMaxBytes is int maxLen && maxLen > 0 && bytes.Length > maxLen)
+            {
+                bytes = bytes[..maxLen];
+            }
+            nint arr = SafeArrays.Create(VarType.UI1, (0, bytes.Length));
+            if (bytes.Length > 0)
+            {
+                bytes.CopyTo(new Span<byte>((byte*)SafeArrays.ElementPointer(arr, 0), bytes.Length));
+            }
+            result = new NativeVariant { Vt = (ushort)(VarType.Array | VarType.UI1), Pointer = arr };
+            return true;
+        }
+        finally
+        {
+            SelectValues.Clear(ref ownedBstr);
+        }
     }
 
     internal static bool TryRescaleDecimalExact(DecimalValue dv, byte targetScale, out DecimalValue rescaled)

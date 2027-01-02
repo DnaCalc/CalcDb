@@ -90,7 +90,21 @@ public sealed class ExpressionRuleBinder(ExpressionContext query) : IMutationRul
 
     public IFieldDefault? BindDefault(TableDefinition table, ColumnDescriptor column, string text, out string? notAdmitted)
     {
+        IFieldDefault? bound = BindDefault(table, column, text, out notAdmitted, out ExpressionFailure? bindFailure);
+        notAdmitted ??= bindFailure?.ToString();
+        return bound;
+    }
+
+    public IFieldDefault? BindDefault(
+        TableDefinition table,
+        ColumnDescriptor column,
+        string text,
+        out string? notAdmitted,
+        out ExpressionFailure? bindFailure)
+    {
+        bindFailure = null;
         string trimmed = text.TrimEnd('\0');
+        string compileSource = trimmed;
         bool isHostClock = false;
         using (ExpressionSyntax syntax = ExpressionSyntax.Parse(trimmed))
         {
@@ -98,31 +112,96 @@ public sealed class ExpressionRuleBinder(ExpressionContext query) : IMutationRul
             {
                 if (hostFn.Parenless)
                 {
-                    notAdmitted = column.TypeCode == NativeTypes.ExtendedDateTime
-                        ? $"NotModelled.ExtendedDateTimeClockDefault: paren-less host-clock function {hostFn.Name} in DefaultValue on DATETIME2 column '{column.Name}'"
-                        : $"NotModelled.DefaultHostFunction: paren-less host-clock function {hostFn.Name} in DefaultValue on column '{column.Name}'";
-                    return null;
+                    // evidence/r-q129-expr-funcs/func-availability-contexts-{accdb,mdb} (clk_dt_bare_d, clk_dt_bare_n,
+                    // clk_txt_bare_t, after_dt2_bare_date_def, tval_row2):
+                    // bare unbracketed Now evaluates as Now(); bare Date/Time are literal strings on Text/Memo ("Time")
+                    // and fail ACE 13 ("Type mismatch") on non-text columns (DateTime, ExtendedDateTime, etc.);
+                    // unprobed bare Timer stays refused by name.
+                    if (syntax.Root is { Kind: SyntaxKind.Name, Bracketed: false, Text: { } bareName })
+                    {
+                        if (string.Equals(bareName, "Now", StringComparison.OrdinalIgnoreCase))
+                        {
+                            compileSource = "Now()";
+                            isHostClock = true;
+                        }
+                        else if (string.Equals(bareName, "Date", StringComparison.OrdinalIgnoreCase)
+                            || string.Equals(bareName, "Time", StringComparison.OrdinalIgnoreCase))
+                        {
+                            if (column.TypeCode is NativeTypes.Text or NativeTypes.Memo)
+                            {
+                                compileSource = "\"" + bareName + "\"";
+                            }
+                            else
+                            {
+                                bindFailure = ExpressionFailure.Ace(ExpressionPhase.Bind, 13, "Type mismatch");
+                                notAdmitted = null;
+                                return null;
+                            }
+                        }
+                        else
+                        {
+                            notAdmitted = column.TypeCode == NativeTypes.ExtendedDateTime
+                                ? $"NotModelled.ExtendedDateTimeClockDefault: paren-less host-clock function {hostFn.Name} in DefaultValue on DATETIME2 column '{column.Name}'"
+                                : $"NotModelled.DefaultHostFunction: paren-less host-clock function {hostFn.Name} in DefaultValue on column '{column.Name}'";
+                            return null;
+                        }
+                    }
+                    else
+                    {
+                        notAdmitted = column.TypeCode == NativeTypes.ExtendedDateTime
+                            ? $"NotModelled.ExtendedDateTimeClockDefault: paren-less host-clock function {hostFn.Name} in DefaultValue on DATETIME2 column '{column.Name}'"
+                            : $"NotModelled.DefaultHostFunction: paren-less host-clock function {hostFn.Name} in DefaultValue on column '{column.Name}'";
+                        return null;
+                    }
                 }
-                isHostClock = true;
-                // evidence/r-q95-ready-gate/calcvba-shared-values-format-coercion-and-errors-accdb (bf094a5daa.a1 calls 153..277) &
-                // evidence/r-q99-ready-gate/expr-clock-default-and-find-accdb (c68b9d07f5.a1 calls 18..317, 371..570):
-                // paren-full Date()/Now()/Time()/Timer() are recorded on DateTime, Text, Memo, Long, Integer, Double,
-                // Currency, Byte, Boolean (YesNo), Single, Numeric (Decimal), and BigInt; unrecorded column types
-                // (ExtendedDateTime, Guid, Binary, Ole, Complex) stay refused by name.
-                if (column.TypeCode is not (NativeTypes.DateTime or NativeTypes.Text or NativeTypes.Memo or NativeTypes.Long
-                    or NativeTypes.Integer or NativeTypes.Double or NativeTypes.Currency
-                    or NativeTypes.Byte or NativeTypes.Boolean or NativeTypes.Single or NativeTypes.Numeric or NativeTypes.BigInt))
+                else
                 {
-                    notAdmitted = column.TypeCode == NativeTypes.ExtendedDateTime
-                        ? $"NotModelled.ExtendedDateTimeClockDefault: host-clock function {hostFn.Name}() in DefaultValue on DATETIME2 column '{column.Name}'"
-                        : $"NotModelled.Function: host-clock function {hostFn.Name}() in DefaultValue on unrecorded column type 0x{column.TypeCode:X2} '{column.Name}'";
-                    return null;
+                    isHostClock = true;
+                }
+
+                if (isHostClock)
+                {
+                    if (column.TypeCode == NativeTypes.Guid)
+                    {
+                        // evidence/r-q129-expr-funcs/func-availability-contexts-{accdb,mdb} (clk_guid_date):
+                        // Date() on GUID fails ACE 13 ("Type mismatch").
+                        bindFailure = ExpressionFailure.Ace(ExpressionPhase.Bind, 13, "Type mismatch");
+                        notAdmitted = null;
+                        return null;
+                    }
+                    // evidence/r-q95-ready-gate, evidence/r-q99-ready-gate, &
+                    // evidence/r-q129-expr-funcs/func-availability-contexts-{accdb,mdb} (clk_bin_date, clk_bin_timer,
+                    // clk_ole_now, after_dt2_now_def, tval_row2):
+                    // paren-full Date()/Now()/Time()/Timer() (and bare Now) are admitted on DateTime, ExtendedDateTime,
+                    // Binary, Ole, Text, Memo, Long, Integer, Double, Currency, Byte, Boolean (YesNo), Single, Numeric, and BigInt;
+                    // unrecorded column types (Complex) stay refused by name.
+                    if (column.TypeCode is not (NativeTypes.DateTime or NativeTypes.ExtendedDateTime
+                        or NativeTypes.Binary or NativeTypes.Ole or NativeTypes.Text or NativeTypes.Memo
+                        or NativeTypes.Long or NativeTypes.Integer or NativeTypes.Double or NativeTypes.Currency
+                        or NativeTypes.Byte or NativeTypes.Boolean or NativeTypes.Single or NativeTypes.Numeric or NativeTypes.BigInt))
+                    {
+                        notAdmitted = $"NotModelled.Function: host-clock function {hostFn.Name}() in DefaultValue on unrecorded column type 0x{column.TypeCode:X2} '{column.Name}'";
+                        return null;
+                    }
                 }
             }
         }
-        ExpressionProgram? program = ExpressionProgram.Compile(trimmed, new NoFields(), _default, out ExpressionFailure? failure);
-        notAdmitted = failure?.ToString();
-        return program is null ? null : new Default(program.CreateEvaluator(), column, _default.Lcid, isHostClock);
+        ExpressionProgram? program = ExpressionProgram.Compile(compileSource, new NoFields(), _default, out ExpressionFailure? failure);
+        if (program is null)
+        {
+            if (failure is { IsNotModelled: false })
+            {
+                bindFailure = failure;
+                notAdmitted = null;
+            }
+            else
+            {
+                notAdmitted = failure?.ToString();
+            }
+            return null;
+        }
+        notAdmitted = null;
+        return new Default(program.CreateEvaluator(), column, _default.Lcid, isHostClock);
     }
 
     private static (string Name, bool Parenless)? FindHostClockFunction(SyntaxNode? node)
@@ -608,6 +687,34 @@ public sealed class ExpressionRuleBinder(ExpressionContext query) : IMutationRul
                 }
                 _formattedBstr?.Dispose();
                 _formattedBstr = owned;
+                value = *_formattedBstr.Pointer;
+                failure = null;
+                return true;
+            }
+            // evidence/r-q129-expr-funcs/func-availability-contexts-{accdb,mdb} (clk_bin_timer, clk_ole_now, tval_row2):
+            // host-clock defaults on Binary / Ole store the raw little-endian IEEE 754 bytes of Timer() (VT_R4, 4 bytes)
+            // or Date()/Now()/Time() (VT_DATE, 8 bytes) as VT_ARRAY|VT_UI1.
+            if (isHostClock
+                && column.TypeCode is NativeTypes.Binary or NativeTypes.Ole
+                && evaluated.Vt is (ushort)VarType.R4 or (ushort)VarType.Date or (ushort)VarType.R8)
+            {
+                Span<byte> raw = stackalloc byte[8];
+                int rawLen;
+                if (evaluated.Vt == (ushort)VarType.R4)
+                {
+                    System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(raw, (uint)evaluated.Int64);
+                    rawLen = 4;
+                }
+                else
+                {
+                    System.Buffers.Binary.BinaryPrimitives.WriteInt64LittleEndian(raw, evaluated.Int64);
+                    rawLen = 8;
+                }
+                nint psa = SafeArrays.Create(VarType.UI1, (0, rawLen));
+                raw[..rawLen].CopyTo(new Span<byte>((void*)SafeArrays.ElementPointer(psa, 0), rawLen));
+                OwnedVariant ownedBytes = OwnedVariant.TakeArray(psa, VarType.UI1);
+                _formattedBstr?.Dispose();
+                _formattedBstr = ownedBytes;
                 value = *_formattedBstr.Pointer;
                 failure = null;
                 return true;

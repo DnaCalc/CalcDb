@@ -981,25 +981,24 @@ public sealed partial class SchemaWriter
                 }
             }
             else if (request.Route is not (SchemaRoute.Sql or SchemaRoute.Ado)
-                || request.AllIndexes.Count > 3
-                || (request.AllIndexes.Count == 3
-                    && (request.Route != SchemaRoute.Sql
-                        || request.HasForeignKeys
+                || request.AllIndexes.Count > 5
+                || (request.AllIndexes.Count >= 3
+                    && (request.HasForeignKeys
                         || request.CheckConstraint is not null
                         || firstLvalIdx >= 0
                         || requiredFields.Count > 0)))
             {
-                return new SchemaRefusal(null, "CREATE TABLE with indexes other than one SQL/ADO PRIMARY KEY (optionally followed by 1–2 ascending UNIQUE constraints on SQL, or one named UNIQUE on ADO) is not recorded (r-q11 create-primary-key, r-q34-ddl-sweep, evidence/r-q104-ready-gate/ddl-unique-fk-and-alter-constraints-accdb-mdb)");
+                return new SchemaRefusal(null, "CREATE TABLE with indexes other than one SQL/ADO PRIMARY KEY (optionally followed by 1–4 ascending UNIQUE constraints without LVAL/FK/NOT NULL/CHECK, or one named UNIQUE with LVAL/FK/NOT NULL) is not recorded (r-q11 create-primary-key, r-q34-ddl-sweep, r-q104, r-q128-ddl-targeted)");
             }
             NewIndex pk = request.AllIndexes[0];
             // evidence/r-q86-ready-gate/ddl-fk-unique-no-pk-empty-multidrop-accdb (fe54e1aabd.a1 p2 UqAnon, p3 UqNamed),
             // evidence/r-q87-ready-gate/ddl-multi-add-col-and-2col-unique-accdb (ce8b1c4425.a1 p2 Cc9),
             // evidence/r-q88-ready-gate/ddl-add-counter-notnull-uq-tilde-numeric-accdb-mdb (6b9988aeca.a1 p3 Cc11),
-            // evidence/r-q122-standalone-unique-ddl/text-unique-ddl-dao-accdb, text-unique-ddl-dao-mdb,
-            // text-unique-ddl-ado-accdb, text-unique-ddl-ado-mdb, long-unique-ddl-dao-accdb, long-unique-ddl-dao-mdb,
-            // long-unique-ddl-ado-accdb, long-unique-ddl-ado-mdb:
+            // evidence/r-q122-standalone-unique-ddl/text-unique-ddl-*, long-unique-ddl-*,
+            // evidence/r-q128-ddl-targeted/unique-create-and-alter-{dao,ado}-{accdb,mdb} (TUqSaDate, TUqSaCur, TUqSaDbl, TUqSaGuid):
             // shared ACCDB & Jet 4 MDB SQL/ADO CREATE TABLE with one standalone ascending UNIQUE constraint (no PK):
             //   - 1-column Text or Long (named or unnamed, nullable or NOT NULL on the UNIQUE column);
+            //   - 1-column DateTime, Currency, Double, or Guid (named or unnamed, nullable);
             //   - 2-column composite Long (named or unnamed, nullable).
             bool isRecordedStandaloneUnique = !exclusiveSession
                 && request.Route is SchemaRoute.Sql or SchemaRoute.Ado
@@ -1012,10 +1011,11 @@ public sealed partial class SchemaWriter
                 && request.CheckConstraint is null
                 && !hasDefault
                 && firstLvalIdx < 0
-                && request.Fields.All(static f =>
+                && request.Fields.All(f =>
                     !f.UnicodeCompression
                     && !f.FixedLayout
-                    && f.Type is not (NewFieldType.Counter or NewFieldType.Decimal or NewFieldType.Binary or NewFieldType.VarBinary or NewFieldType.Guid))
+                    && f.Type is not (NewFieldType.Counter or NewFieldType.Decimal or NewFieldType.Binary or NewFieldType.VarBinary)
+                    && (f.Type != NewFieldType.Guid || (pk.Fields.Count == 1 && requiredFields.Count == 0)))
                 && !pk.PrimaryKey
                 && pk.Unique
                 && !pk.DisallowNull
@@ -1066,11 +1066,14 @@ public sealed partial class SchemaWriter
                     bool expectedTypeMatch = isRecordedStandaloneSqlMemoUnique
                         ? uqAloneField.Type == NewFieldType.Memo
                         : pk.Fields.Count == 1
-                            ? uqAloneField.Type is NewFieldType.Long or NewFieldType.Text && !uqAloneField.FixedLayout
+                            ? (requiredFields.Count == 0
+                                ? uqAloneField.Type is NewFieldType.Long or NewFieldType.Text or NewFieldType.DateTime or NewFieldType.Currency or NewFieldType.Double or NewFieldType.Guid
+                                : uqAloneField.Type is NewFieldType.Long or NewFieldType.Text)
+                              && !uqAloneField.FixedLayout
                             : uqAloneField.Type == NewFieldType.Long;
                     if (uqAloneField.Expression is not null || !expectedTypeMatch || requiredMismatch || uqAloneField.UnicodeCompression)
                     {
-                        return new SchemaRefusal(null, $"standalone UNIQUE index {pk.Name} on {uqAloneField.Type} column '{uqAloneField.Name}' with Required={uqAloneField.Required} is not recorded (evidence/r-q122-standalone-unique-ddl/text-unique-ddl-dao-accdb, evidence/r-q122-standalone-unique-ddl/long-unique-ddl-dao-accdb, evidence/r-q86-ready-gate/ddl-fk-unique-no-pk-empty-multidrop-accdb, evidence/r-q87-ready-gate/ddl-multi-add-col-and-2col-unique-accdb, evidence/r-q88-ready-gate/ddl-add-counter-notnull-uq-tilde-numeric-accdb-mdb, and evidence/r-sort-3b/memo-index-ddl)");
+                        return new SchemaRefusal(null, $"standalone UNIQUE index {pk.Name} on {uqAloneField.Type} column '{uqAloneField.Name}' with Required={uqAloneField.Required} is not recorded (evidence/r-q122-standalone-unique-ddl, evidence/r-q128-ddl-targeted, evidence/r-q86-ready-gate, evidence/r-q87-ready-gate, evidence/r-q88-ready-gate, and evidence/r-sort-3b/memo-index-ddl)");
                     }
                 }
             }
@@ -1191,17 +1194,24 @@ public sealed partial class SchemaWriter
                             && TryMatchFieldName(uq.Fields[0], fieldNames, out int daoSecondIdx, out _)
                             && daoSecondIdx > firstPkIdx
                             && request.Fields[daoSecondIdx].Type == NewFieldType.Text;
-                        // evidence/r-q104-ready-gate/ddl-unique-fk-and-alter-constraints-accdb-mdb (6ff0510799.a1 calls 12 U2, 13 U2M, 55/174 PUniq):
-                        // SQL CREATE TABLE admits 1-2 ascending UNIQUE constraints on 1-2 Long/Text columns after PRIMARY KEY (including
-                        // unnamed 1-col/2-col UNIQUE on ACCDB when no LVAL/FK/NOT NULL, and 2 named UNIQUEs on ACCDB & Jet 4 MDB).
-                        bool isRecordedTrailingUnique = request.Route != SchemaRoute.Dao
+                        // evidence/r-q104-ready-gate/ddl-unique-fk-and-alter-constraints-accdb-mdb (6ff0510799.a1 calls 12 U2, 13 U2M, 55/174 PUniq),
+                        // evidence/r-q128-ddl-targeted/create-ddl-targeted-{accdb,mdb} (DropTarget),
+                        // evidence/r-q128-ddl-targeted/unique-create-and-alter-{dao,ado}-{accdb,mdb}:
+                        // SQL & ADO CREATE TABLE admits 1-4 ascending UNIQUE constraints (named or unnamed when no LVAL/FK/NOT NULL)
+                        // on 1-3 Long/Text/DateTime/Currency/Double/Guid columns after PRIMARY KEY.
+                        bool plainTrailingContext = firstLvalIdx < 0
+                            && !request.HasForeignKeys
+                            && requiredFields.Count == 0
+                            && request.CheckConstraint is null
+                            && !hasDefault;
+                        bool isRecordedTrailingUnique = request.Route is SchemaRoute.Sql or SchemaRoute.Ado
                             && !uq.PrimaryKey && uq.Unique && !uq.DisallowNull && !uq.IgnoreNull
-                            && uq.Fields.Count is >= 1 and <= 2
+                            && (plainTrailingContext ? uq.Fields.Count is >= 1 and <= 3 : uq.Fields.Count is >= 1 and <= 2)
                             && (uq.Descending is null || uq.Descending.All(d => !d))
-                            && (!uq.IsGeneratedName || (request.Route == SchemaRoute.Sql && request.AllIndexes.Count == 2 && !isJet4Mdb && firstLvalIdx < 0 && !request.HasForeignKeys && requiredFields.Count == 0));
+                            && (!uq.IsGeneratedName || (plainTrailingContext && !exclusiveSession));
                         if (!isRecordedDaoSecondDraftIndex && !isRecordedTrailingUnique)
                         {
-                            return new SchemaRefusal(null, "CREATE TABLE with additional indexes other than 1–2 ascending UNIQUE constraints on 1-2 Long/Text columns after PRIMARY KEY (or ACCDB DAO TableDefs.Append with a 2nd named ascending non-unique Text index after a Counter PrimaryKey: evidence/r-q77-lab-ready-gate/querydef-action-params-tabledefs-append-and-ansi92-ddl) is not recorded (evidence/r-q34-ddl-sweep/uq-*, lval-pk-uq-alltypes-*, evidence/r-q104-ready-gate/ddl-unique-fk-and-alter-constraints-accdb-mdb)");
+                            return new SchemaRefusal(null, "CREATE TABLE with additional indexes other than 1–4 ascending UNIQUE constraints on 1–3 recorded columns after PRIMARY KEY (or ACCDB DAO TableDefs.Append with a 2nd named ascending non-unique Text index after a Counter PrimaryKey: evidence/r-q77-lab-ready-gate/querydef-action-params-tabledefs-append-and-ansi92-ddl) is not recorded (evidence/r-q34-ddl-sweep/uq-*, lval-pk-uq-alltypes-*, r-q104, r-q128-ddl-targeted)");
                         }
                         if (IndexRefusal(uq, fieldTypes, allowText: true, route: request.Route) is { } uqRefused)
                         {
@@ -1227,10 +1237,10 @@ public sealed partial class SchemaWriter
                             {
                                 return new SchemaRefusal(null, $"NOT NULL on UNIQUE column {request.Fields[uqIdx].Name} on {request.Route} route is not recorded (evidence/r-q50-jk44-ddl-vis/ddl-multi-constraint-table-* records ADO; evidence/r-q107-ready-gate/ddl-fk-multi-unnamed-and-notnull-accdb-mdb records shared SQL PK+FK+UNIQUE+NOT NULL)");
                             }
-                            if (request.Fields[uqIdx].Type == NewFieldType.DateTime
-                                && (request.Route != SchemaRoute.Sql || uq.IsGeneratedName || firstLvalIdx >= 0 || request.HasForeignKeys || requiredFields.Count > 0))
+                            if (request.Fields[uqIdx].Type is NewFieldType.DateTime or NewFieldType.Currency or NewFieldType.Double or NewFieldType.Guid
+                                && !plainTrailingContext)
                             {
-                                return new SchemaRefusal(null, $"CREATE TABLE UNIQUE index {uq.Name} on DateTime column '{request.Fields[uqIdx].Name}' is recorded only for named SQL UNIQUE constraints without LVAL, FOREIGN KEY, or NOT NULL (evidence/r-q105-ready-gate/ddl-datetime-and-composite-pk-index-accdb-mdb)");
+                                return new SchemaRefusal(null, $"CREATE TABLE UNIQUE index {uq.Name} on {request.Fields[uqIdx].Type} column '{request.Fields[uqIdx].Name}' is recorded only without LVAL, FOREIGN KEY, or NOT NULL (evidence/r-q105, evidence/r-q128-ddl-targeted)");
                             }
                             if (request.Fields[uqIdx].UnicodeCompression)
                             {
@@ -1464,22 +1474,27 @@ public sealed partial class SchemaWriter
                         {
                             return new SchemaRefusal(null, $"FOREIGN KEY '{fk.Name}' on calculated column '{request.Fields[fkColMatchIdx].Name}' is not recorded");
                         }
-                        bool isRecordedCreateTextFk = request.Route == SchemaRoute.Sql
+                        // evidence/r-q104-ready-gate/ddl-unique-fk-and-alter-constraints-accdb-mdb,
+                        // evidence/r-q128-ddl-targeted/fk-create-and-alter-{dao,ado}-{accdb,mdb}:
+                        // named 1-3 non-cascading (or 1-2 cascading) column SQL & ADO CREATE TABLE FKs without CHECK/DEFAULT
+                        // admit Long, Text, DateTime, Currency, Double, and Guid.
+                        bool isRecordedCreateFkType = request.Route is SchemaRoute.Sql or SchemaRoute.Ado
                             && requestFks.Count == 1
-                            && fk.Fields.Count == 1
+                            && fk.Fields.Count is >= 1 and <= 3
+                            && (fk.Fields.Count <= 2 || (!fk.OnDeleteCascade && !fk.OnUpdateCascade))
                             && !fk.IsGeneratedName
-                            && !fk.OnDeleteCascade
-                            && !fk.OnUpdateCascade
                             && !fk.Unique
                             && !fk.DontEnforce
                             && firstLvalIdx < 0
                             && requiredFields.Count == 0
+                            && request.CheckConstraint is null
+                            && !hasDefault
                             && request.AllIndexes.Count == 1
                             && request.AllIndexes[0].PrimaryKey
-                            && request.Fields[fkColMatchIdx].Type == NewFieldType.Text;
-                        if (request.Fields[fkColMatchIdx].Type != NewFieldType.Long && !isRecordedCreateTextFk)
+                            && request.Fields[fkColMatchIdx].Type is NewFieldType.Text or NewFieldType.DateTime or NewFieldType.Currency or NewFieldType.Double or NewFieldType.Guid;
+                        if (request.Fields[fkColMatchIdx].Type != NewFieldType.Long && !isRecordedCreateFkType)
                         {
-                            return new SchemaRefusal(null, $"FOREIGN KEY '{fk.Name}' on {request.Fields[fkColMatchIdx].Type} column '{request.Fields[fkColMatchIdx].Name}' is not recorded (evidence/r-q34-ddl-sweep/fk-* records Long columns; evidence/r-q104-ready-gate/ddl-unique-fk-and-alter-constraints-accdb-mdb records named 1-col SQL Text FK)");
+                            return new SchemaRefusal(null, $"FOREIGN KEY '{fk.Name}' on {request.Fields[fkColMatchIdx].Type} column '{request.Fields[fkColMatchIdx].Name}' is not recorded (evidence/r-q34-ddl-sweep, r-q104, and r-q128-ddl-targeted record Long, Text, DateTime, Currency, Double, and Guid)");
                         }
                     }
                 }

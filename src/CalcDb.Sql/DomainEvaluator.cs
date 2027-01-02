@@ -37,6 +37,7 @@ internal static unsafe class DomainEvaluator
         public ExpressionProgram? ExprProgram { get; init; }
         public ExpressionProgram? CriteriaProgram { get; init; }
         public int? ExprFieldType { get; init; }
+        public bool ExprCoerceToText { get; init; }
         public byte? BareColumnNativeType { get; init; }
         public string? BareColumnName { get; init; }
         public bool ExprIsBareGuid { get; init; }
@@ -529,6 +530,7 @@ internal static unsafe class DomainEvaluator
                             ExprProgram = plan.ExprProgram,
                             CriteriaProgram = plan.CriteriaProgram,
                             ExprFieldType = plan.ExprFieldType,
+                            ExprCoerceToText = plan.ExprCoerceToText,
                             BareColumnNativeType = bareNative,
                             BareColumnName = bareColDesc?.Name,
                             ExprIsBareGuid = bareNative == NativeTypes.Guid,
@@ -597,47 +599,44 @@ internal static unsafe class DomainEvaluator
     {
         failure = null;
         if (daoFieldType == 10
-            && function is DomainFunction.DSum or DomainFunction.DAvg
-                or DomainFunction.DStDev or DomainFunction.DStDevP or DomainFunction.DVar or DomainFunction.DVarP)
+            && function is DomainFunction.DSum or DomainFunction.DAvg)
         {
             failure = Ace(AceError.TypeMismatch, SqlMessages.DataTypeMismatch, site);
             return false;
         }
         if (daoFieldType == 15
-            && function is DomainFunction.DSum or DomainFunction.DAvg
-                or DomainFunction.DStDev or DomainFunction.DStDevP or DomainFunction.DVar or DomainFunction.DVarP)
+            && function is DomainFunction.DStDev or DomainFunction.DStDevP or DomainFunction.DVar or DomainFunction.DVarP)
         {
-            // Arithmetic/stat domain aggregates over GUID columns have no sealed ACE record; refuse honestly.
+            // evidence/r-q129-expr-funcs/domain-functions-core-{accdb,mdb} (ty_DStDev_CGuid..ty_DVarP_CGuid):
+            // DStDev/DStDevP/DVar/DVarP over a GUID column fail ACE 3600 ("Aggregation expressions cannot use GUIDs.").
+            failure = Ace(3600, "Aggregation expressions cannot use GUIDs.", site);
+            return false;
+        }
+        if (daoFieldType == 15
+            && function is DomainFunction.DSum or DomainFunction.DAvg)
+        {
+            // Arithmetic domain aggregates (DSum/DAvg) over GUID columns stay honestly refused.
             failure = ExpressionFailure.Open(
                 ExpressionPhase.Evaluate,
                 "NotModelled.DomainGuidAggregate",
                 $"{function} over GUID '{label}' is not recorded");
             return false;
         }
-        if (daoFieldType is 5 or 20
-            && function is DomainFunction.DStDevP or DomainFunction.DVarP)
+        if (daoFieldType == 12
+            && function is DomainFunction.DMin or DomainFunction.DMax
+                or DomainFunction.DStDev or DomainFunction.DStDevP or DomainFunction.DVar or DomainFunction.DVarP)
         {
-            // b2-domain-complex-types.a1.json seals DSum/DAvg/DMin/DMax/DStDev/DVar on Currency and Decimal;
-            // DStDevP/DVarP remain unprobed and refuse honestly.
-            failure = ExpressionFailure.Open(
-                ExpressionPhase.Evaluate,
-                "NotModelled.DomainStatCurrencyDecimal",
-                $"{function} over Currency/Decimal '{label}' is not recorded");
-            return false;
-        }
-        if (daoFieldType == 12 && function is DomainFunction.DMin or DomainFunction.DMax)
-        {
-            // evidence/r-access-udf-context/domain-functions-complex-and-types-accdb (b2-domain-complex-types.a1.json
-            // calls 174, 178, 269, 273): DMin/DMax on a Memo field fails ACE 3115 in standalone DAO and ADO.
+            // evidence/r-access-udf-context/domain-functions-complex-and-types-accdb (calls 174, 178, 269, 273),
+            // evidence/r-q129-expr-funcs/domain-functions-core-{accdb,mdb} (ty_DStDev_CMemo..ty_DVarP_CMemo):
+            // DMin/DMax/DStDev/DStDevP/DVar/DVarP on a Memo field fail ACE 3115 in standalone DAO and ADO.
             failure = Ace(3115, $"Cannot have Memo, OLE, or Hyperlink Object fields in aggregate argument ({exprText.Trim()}).", site);
             return false;
         }
-        if ((daoFieldType == 12 && function is DomainFunction.DSum or DomainFunction.DAvg
-                or DomainFunction.DStDev or DomainFunction.DStDevP or DomainFunction.DVar or DomainFunction.DVarP)
+        if ((daoFieldType == 12 && function is DomainFunction.DSum or DomainFunction.DAvg)
             || (daoFieldType == 11 && function is DomainFunction.DSum or DomainFunction.DAvg or DomainFunction.DMin or DomainFunction.DMax
                 or DomainFunction.DStDev or DomainFunction.DStDevP or DomainFunction.DVar or DomainFunction.DVarP))
         {
-            // Unprobed Memo arithmetic/stat aggregates and OLE aggregates stay honestly refused.
+            // Unprobed Memo DSum/DAvg and OLE aggregates stay honestly refused.
             failure = ExpressionFailure.Open(
                 ExpressionPhase.Evaluate,
                 "NotModelled.DomainMemoAggregate",
@@ -645,11 +644,18 @@ internal static unsafe class DomainEvaluator
             return false;
         }
         if (daoFieldType == 26
-            && function is DomainFunction.DSum or DomainFunction.DAvg
-                or DomainFunction.DStDev or DomainFunction.DStDevP or DomainFunction.DVar or DomainFunction.DVarP)
+            && function is DomainFunction.DStDev or DomainFunction.DStDevP or DomainFunction.DVar or DomainFunction.DVarP)
+        {
+            // evidence/r-q129-expr-funcs/domain-functions-core-accdb (ac_DStDev_CDt2..ac_DVarP_CDt2):
+            // DStDev/DStDevP/DVar/DVarP over DATETIME2 fail ACE 3464 ("Data type mismatch in criteria expression.").
+            failure = Ace(AceError.TypeMismatch, SqlMessages.DataTypeMismatch, site);
+            return false;
+        }
+        if (daoFieldType == 26
+            && function is DomainFunction.DSum or DomainFunction.DAvg)
         {
             // b2-domain-complex-types.a1.json seals DLookup/DMin/DMax/DCount/DFirst/DLast on DATETIME2;
-            // DSum/DAvg/DStDev*/DVar* remain unprobed and refuse honestly.
+            // DSum/DAvg remain unprobed and refuse honestly.
             failure = ExpressionFailure.Open(
                 ExpressionPhase.Evaluate,
                 "NotModelled.DomainExtendedDateTimeAggregate",
@@ -721,7 +727,7 @@ internal static unsafe class DomainEvaluator
             return false;
         }
 
-        var acc = new DomainAccumulator(function, isCountStar, exprIsGuid, exprIsDt2, effectiveContext.DatabaseOrder, site);
+        var acc = new DomainAccumulator(function, isCountStar, exprIsGuid, exprIsDt2, exprIsBareField: true, effectiveContext, site);
         try
         {
             while (!cursor.Eof)
@@ -790,7 +796,13 @@ internal static unsafe class DomainEvaluator
         using ExpressionEvaluator? critEval = cached.CriteriaProgram?.CreateEvaluator();
         using ExpressionEvaluator? exprEval = isCountStar ? null : cached.ExprProgram?.CreateEvaluator();
 
-        var acc = new DomainAccumulator(function, isCountStar, cached.ExprIsBareGuid, cached.ExprIsDt2, effectiveContext.DatabaseOrder, site);
+        bool cachedIsBareField = cached.ExprProgram?.BareField is not null;
+        int? cachedTargetFieldType = !cachedIsBareField
+            && function is DomainFunction.DMin or DomainFunction.DMax
+            && (cached.ExprFieldType == 10 || cached.ExprCoerceToText)
+                ? 10
+                : null;
+        var acc = new DomainAccumulator(function, isCountStar, cached.ExprIsBareGuid, cached.ExprIsDt2, cachedIsBareField, effectiveContext, site);
         try
         {
             for (RowId? rid = reader.Scan.Next(null); rid is { } r; rid = reader.Scan.Next(r))
@@ -839,7 +851,25 @@ internal static unsafe class DomainEvaluator
                 }
                 bool valIsGuid = exprEval.ValueIsGuid || cached.ExprIsBareGuid;
                 bool valIsDt2 = exprEval.ValueIsExtendedDateTime || cached.ExprIsDt2;
-                if (!acc.AddValue(exprEval.Value, valIsGuid, valIsDt2, out bool done, out failure))
+                NativeVariant coerced = default;
+                NativeVariant evalVal = exprEval.Value;
+                if (cachedTargetFieldType == 10
+                    && evalVal.Vt is not (ushort)VarType.Null and not (ushort)VarType.Empty
+                    && Execution.SelectProjectionCoercer.TryProjectValue(evalVal, 10, effectiveContext, SqlPhase.Read, out coerced, out _, valIsDt2))
+                {
+                    evalVal = coerced;
+                }
+                bool added;
+                bool done;
+                try
+                {
+                    added = acc.AddValue(evalVal, valIsGuid, valIsDt2, out done, out failure);
+                }
+                finally
+                {
+                    SelectValues.Clear(ref coerced);
+                }
+                if (!added)
                 {
                     return false;
                 }
@@ -887,9 +917,15 @@ internal static unsafe class DomainEvaluator
             && BoundSelect.EffectiveType(dt2Col) == NativeTypes.ExtendedDateTime)
             || plan.ExprFieldType == 26;
 
+        bool exprIsBareField = plan.ExprProgram?.BareField is not null;
+        int? exprTargetFieldType = !exprIsBareField
+            && function is DomainFunction.DMin or DomainFunction.DMax
+            && (plan.ExprFieldType == 10 || plan.ExprCoerceToText)
+                ? 10
+                : null;
         using ExpressionEvaluator? critEval = plan.CriteriaProgram?.CreateEvaluator();
         using ExpressionEvaluator? exprEval = isCountStar ? null : plan.ExprProgram?.CreateEvaluator();
-        var acc = new DomainAccumulator(function, isCountStar, exprIsBareGuid, exprIsDt2, effectiveContext.DatabaseOrder, site);
+        var acc = new DomainAccumulator(function, isCountStar, exprIsBareGuid, exprIsDt2, exprIsBareField, effectiveContext, site);
         try
         {
             for (RowId? rid = reader.Scan.Next(null); rid is { } r; rid = reader.Scan.Next(r))
@@ -940,7 +976,25 @@ internal static unsafe class DomainEvaluator
                 }
                 bool valIsGuid = exprEval.ValueIsGuid || exprIsBareGuid;
                 bool valIsDt2 = exprEval.ValueIsExtendedDateTime || exprIsDt2;
-                if (!acc.AddValue(exprEval.Value, valIsGuid, valIsDt2, out bool done, out failure))
+                NativeVariant coerced = default;
+                NativeVariant evalVal = exprEval.Value;
+                if (exprTargetFieldType == 10
+                    && evalVal.Vt is not (ushort)VarType.Null and not (ushort)VarType.Empty
+                    && Execution.SelectProjectionCoercer.TryProjectValue(evalVal, 10, effectiveContext, SqlPhase.Read, out coerced, out _, valIsDt2))
+                {
+                    evalVal = coerced;
+                }
+                bool added;
+                bool done;
+                try
+                {
+                    added = acc.AddValue(evalVal, valIsGuid, valIsDt2, out done, out failure);
+                }
+                finally
+                {
+                    SelectValues.Clear(ref coerced);
+                }
+                if (!added)
                 {
                     return false;
                 }
@@ -969,7 +1023,8 @@ internal static unsafe class DomainEvaluator
         bool isCountStar,
         bool exprIsGuid,
         bool exprIsDt2,
-        TextCollation? collation,
+        bool exprIsBareField,
+        ExpressionContext context,
         int site) : IDisposable
     {
         private long _count;
@@ -1029,6 +1084,11 @@ internal static unsafe class DomainEvaluator
                 case DomainFunction.DVarP:
                     if (valIsDt2)
                     {
+                        if (function is DomainFunction.DStDev or DomainFunction.DStDevP or DomainFunction.DVar or DomainFunction.DVarP)
+                        {
+                            failure = Ace(AceError.TypeMismatch, SqlMessages.DataTypeMismatch, site);
+                            return false;
+                        }
                         failure = ExpressionFailure.Open(
                             ExpressionPhase.Evaluate,
                             "NotModelled.DomainExtendedDateTimeAggregate",
@@ -1039,16 +1099,11 @@ internal static unsafe class DomainEvaluator
                     {
                         return true;
                     }
-                    if (function is DomainFunction.DStDevP or DomainFunction.DVarP
-                        && val.Vt is (ushort)VarType.Currency or (ushort)VarType.Decimal)
-                    {
-                        failure = ExpressionFailure.Open(
-                            ExpressionPhase.Evaluate,
-                            "NotModelled.DomainStatCurrencyDecimal",
-                            $"{function} over Currency/Decimal values is not recorded");
-                        return false;
-                    }
-                    if (!TryToDoubleForSum(val, out double d))
+                    // evidence/r-q129-expr-funcs/domain-functions-core-{accdb,mdb} (ty_DStDevP_CCur, ty_DVarP_CCur, dec_DStDevP_*,
+                    // dec_DVarP_*, ty_DStDev_CTxtNum..ty_DVarP_CTxtNum, ty_DStDev_CTxt..ty_DVarP_CTxt):
+                    // DStDev/DStDevP/DVar/DVarP admit Currency, Decimal, BigInt, and numeric Text (via CDbl), failing 3464 on non-numeric Text.
+                    bool allowNumericText = function is DomainFunction.DStDev or DomainFunction.DStDevP or DomainFunction.DVar or DomainFunction.DVarP;
+                    if (!TryToDoubleForSum(val, allowNumericText, context, site, out double d))
                     {
                         failure = Ace(AceError.TypeMismatch, SqlMessages.DataTypeMismatch, site);
                         return false;
@@ -1077,10 +1132,11 @@ internal static unsafe class DomainEvaluator
                     {
                         return true;
                     }
-                    if (!valIsGuid && !valIsDt2 && val.Vt == (ushort)VarType.Bstr && Bstrs.Chars(val.Pointer).IsEmpty)
+                    if (exprIsBareField && !valIsGuid && !valIsDt2 && val.Vt == (ushort)VarType.Bstr && Bstrs.Chars(val.Pointer).IsEmpty)
                     {
                         // r-def-expr-sql/expr-domain-aggregate-values call 162: DMin('S', 'Dm') skips empty string "" and returns " pad ".
                         // b2-domain-complex-types.a1.json calls 159/254 C19-C20: DMin/DMax over all-"" rows return VT_NULL.
+                        // Expression DMin (r-q126 m39: DMin("IIf(Id<=2, CLng, CTxt)", "TAll")) lets "" win and convert to VT_NULL at FinalizeResult.
                         return true;
                     }
                     if (!_seen)
@@ -1103,7 +1159,7 @@ internal static unsafe class DomainEvaluator
                     }
                     else
                     {
-                        compared = RelationalOrder.TryCompare(val, _best, collation, out cmp);
+                        compared = RelationalOrder.TryCompare(val, _best, context.DatabaseOrder, out cmp);
                     }
                     if (!compared)
                     {
@@ -1199,6 +1255,19 @@ internal static unsafe class DomainEvaluator
                         isExtendedDateTime = exprIsDt2;
                         return true;
                     }
+                    if (!exprIsBareField
+                        && function is DomainFunction.DMin or DomainFunction.DMax
+                        && !_bestIsGuid
+                        && !_bestIsDt2
+                        && _best.Vt == (ushort)VarType.Bstr
+                        && Bstrs.Chars(_best.Pointer).IsEmpty)
+                    {
+                        // evidence/r-q126-order-agg-union/mixed-order-group-distinct-{accdb,mdb} (m39):
+                        // DMin/DMax over a mixed Text expression whose winning extremum is "" returns VT_NULL.
+                        SelectValues.Clear(ref _best);
+                        result = ScalarLiterals.Null;
+                        return true;
+                    }
                     if (_bestIsGuid)
                     {
                         result = FormatDomainGuidResult(_best);
@@ -1265,10 +1334,24 @@ internal static unsafe class DomainEvaluator
         failure = null;
         if (function != DomainFunction.DLookup)
         {
-            failure = ExpressionFailure.Open(
-                ExpressionPhase.Evaluate,
-                "NotModelled.DomainFunction",
-                $"{function} with an aggregate expression '{exprText}' is not recorded");
+            // evidence/r-q129-expr-funcs/domain-functions-core-{accdb,mdb} (agg_dfirst, agg_dlast, agg_dsum, agg_dcount, agg_dstdev):
+            // aggregate expressions inside non-DLookup domain functions fail ACE 3095 ("Cannot have aggregate function in expression (<SqlAgg>(<expr>)).").
+            string sqlAgg = function switch
+            {
+                DomainFunction.DCount => "Count",
+                DomainFunction.DSum => "Sum",
+                DomainFunction.DAvg => "Avg",
+                DomainFunction.DMin => "Min",
+                DomainFunction.DMax => "Max",
+                DomainFunction.DFirst => "First",
+                DomainFunction.DLast => "Last",
+                DomainFunction.DStDev => "StDev",
+                DomainFunction.DStDevP => "StDevP",
+                DomainFunction.DVar => "Var",
+                DomainFunction.DVarP => "VarP",
+                _ => function.ToString(),
+            };
+            failure = Ace(3095, $"Cannot have aggregate function in expression ({sqlAgg}({exprText.Trim()})).", site);
             return false;
         }
         using BoundSelect? plan = BoundSelect.BindDomainAggregate(
@@ -1452,7 +1535,7 @@ internal static unsafe class DomainEvaluator
         }
     }
 
-    private static bool TryToDoubleForSum(in NativeVariant value, out double result)
+    private static bool TryToDoubleForSum(in NativeVariant value, bool allowNumericText, ExpressionContext context, int site, out double result)
     {
         if (RelationalOrder.Number(value, out result))
         {
@@ -1467,6 +1550,16 @@ internal static unsafe class DomainEvaluator
             }
             result = (double)decSum.ToDecimal();
             return true;
+        }
+        if (allowNumericText && value.Vt == (ushort)VarType.Bstr)
+        {
+            ScalarOutcome conv = ScalarKernel.Apply(ScalarDescriptor.Unary(ScalarOperation.CDbl, site, OperandContract.Expression), value, context);
+            if (conv.Succeeded && conv.Value.Vt == (ushort)VarType.R8)
+            {
+                result = conv.Value.Double;
+                return true;
+            }
+            conv.Clear();
         }
         result = 0;
         return false;

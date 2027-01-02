@@ -114,7 +114,7 @@ public sealed unsafe partial class ExpressionProgram
     /// <summary>Parse and bind <paramref name="source"/>.</summary>
     public static ExpressionProgram? Compile(ReadOnlySpan<char> source, ExpressionSchema schema, ExpressionContext context, out ExpressionFailure? failure)
     {
-        using ExpressionSyntax syntax = ExpressionSyntax.Parse(source);
+        using ExpressionSyntax syntax = ExpressionSyntax.Parse(source, null, allowAtColonNames: context.Use == ExpressionUse.Find);
         return Bind(syntax, schema, context, out failure);
     }
 
@@ -136,7 +136,7 @@ public sealed unsafe partial class ExpressionProgram
         out ExpressionFailure? failure,
         out SandboxAdmissionCause admissionCause)
     {
-        using ExpressionSyntax syntax = ExpressionSyntax.Parse(source);
+        using ExpressionSyntax syntax = ExpressionSyntax.Parse(source, null, allowAtColonNames: context.Use == ExpressionUse.Find);
         return Bind(syntax, schema, context, hostContext, out failure, out admissionCause);
     }
 
@@ -1116,11 +1116,22 @@ public sealed unsafe partial class ExpressionProgram
             // Locale / formatting / string-conversion / calendar-arithmetic / conditional-branching functions refused 3859
             // (r-q59, calc-dependency-accdb, calc-types-accdb, calc-text-date-accdb: CStr, Format, DateAdd;
             // evidence/r-q76-lab-ready-gate/calc-decimal00-avg-currency-and-joined-delete call 41: CCur;
-            // evidence/r-q108-ready-gate/expr-functions-contexts-and-complex-edges-accdb-mdb 1e75b79cd3.a1 calls 355, 371: Switch, Replace).
+            // evidence/r-q108-ready-gate/expr-functions-contexts-and-complex-edges-accdb-mdb 1e75b79cd3.a1 calls 355, 371: Switch, Replace;
+            // evidence/r-q129-expr-funcs/func-availability-contexts-accdb cc_ime, cc_ismis, cc_isobj: IMEStatus, IsMissing, IsObject).
             "CCUR" or "CSTR" or "FORMAT" or "FORMAT$" or "FORMATNUMBER" or "FORMATCURRENCY" or "FORMATPERCENT"
-                or "FORMATDATETIME" or "DATEADD" or "DATEDIFF" or "DATEPART" or "SWITCH" or "REPLACE" => true,
+                or "FORMATDATETIME" or "DATEADD" or "DATEDIFF" or "DATEPART" or "SWITCH" or "REPLACE"
+                or "IMESTATUS" or "ISMISSING" or "ISOBJECT" => true,
             _ => false,
         };
+
+        private static bool IsSqlAggregateName(string name) => name.ToUpperInvariant() switch
+        {
+            "SUM" or "AVG" or "COUNT" or "MIN" or "MAX" or "FIRST" or "LAST" or "STDEV" or "STDEVP" or "VAR" or "VARP" => true,
+            _ => false,
+        };
+
+        private BindError UnknownFunctionInRuleOrDefault(string display, int site) =>
+            new(ExpressionFailure.Ace(ExpressionPhase.Bind, 3388, $"Unknown function '{display}' in validation expression or default value.") with { Site = site, Subject = display });
 
         private Bound Call(SyntaxNode node, int at)
         {
@@ -1128,39 +1139,28 @@ public sealed unsafe partial class ExpressionProgram
             {
                 throw Fail(3859, $"Function '{node.Text}' cannot be used in a calculated column.");
             }
-            if (node.Bracketed || (Query && hostContext is null && node.Text!.Contains('.')))
+            if (hostContext is null && (node.Bracketed || node.Text!.Contains('.')))
             {
-                // r-fix-expr-sql/cdec-argument-forms (952cd70a13.a1 calls 128, 139, 150, 271, 282):
-                // exactly the 5 recorded raw spellings ([CDec], VBA.CDec, [VBA].[CDec], VBA.CCur, [VBA].[CDbl])
-                // fail 3085 with their raw source spelling; unprobed bracketed, backticked, or mixed-qualified
-                // spellings stay NotModelled.Function.
+                // r-fix-expr-sql/cdec-argument-forms (952cd70a13.a1 calls 128..282),
+                // evidence/r-q108-ready-gate/expr-functions-contexts-and-complex-edges-accdb-mdb (1e75b79cd3.a1), &
+                // evidence/r-q129-expr-funcs/func-availability-contexts-{accdb,mdb} (sel_brk_*, sel_vba*, sel_bt_*,
+                // FindFirst [Len]/VBA.Abs, vr_brk_abs, dv_brk_abs, cc_brk_abs):
+                // bracketed, backticked, and dot-qualified function calls fail 3859 (Calculated), 3085 (Query with raw spelling),
+                // 3072 Unknown function name (Find), and 3388 (ValidationRule / DefaultValue with raw spelling).
                 string display = node.RawText ?? node.Text!;
-                bool recordedRawUndefined = Query && hostContext is null && (
-                    display.Equals("[CDec]", StringComparison.OrdinalIgnoreCase)
-                    || display.Equals("VBA.CDec", StringComparison.OrdinalIgnoreCase)
-                    || display.Equals("[VBA].[CDec]", StringComparison.OrdinalIgnoreCase)
-                    || display.Equals("VBA.CCur", StringComparison.OrdinalIgnoreCase)
-                    || display.Equals("[VBA].[CDbl]", StringComparison.OrdinalIgnoreCase));
-                if (recordedRawUndefined)
+                if (calculatedColumn)
+                {
+                    throw Fail(3859, $"Function '{display}' cannot be used in a calculated column.");
+                }
+                if (Query)
                 {
                     throw new BindError(ExpressionFailure.Ace(ExpressionPhase.Bind, 3085, ExpressionMessages.UndefinedFunction(display)) with { Site = node.Offset, Subject = display });
                 }
-                if (node.Bracketed)
+                if (use is ExpressionUse.ValidationRule or ExpressionUse.DefaultValue)
                 {
-                    if (use == ExpressionUse.Find && hostContext is null && display.Equals("[Abs]", StringComparison.OrdinalIgnoreCase))
-                    {
-                        // evidence/r-q108-ready-gate/expr-functions-contexts-and-complex-edges-accdb-mdb (1e75b79cd3.a1
-                        // calls 85, 145 ACCDB & 655, 691 MDB): bracketed [Abs](-1) in FindFirst fails 3072 "Unknown function name".
-                        throw Fail(3072, ExpressionMessages.UnknownFunction);
-                    }
-                    throw Open("NotModelled.Function", $"bracketed function '{display}' is not recorded");
+                    throw UnknownFunctionInRuleOrDefault(display, node.Offset);
                 }
-            }
-            if (Query && node.Text!.Equals("ColumnHistory", StringComparison.OrdinalIgnoreCase))
-            {
-                // evidence/r-q63-ready-gate/complex-fields-and-column-history-accdb/r-q63-ready-gate.complex-fields-and-column-history-accdb.a1.json call 125:
-                // Access Application.ColumnHistory is undefined in ACE DAO SQL (3085); non-query contexts without a deciding record stay NotModelled.Function.
-                throw new BindError(ExpressionFailure.Ace(ExpressionPhase.Bind, 3085, ExpressionMessages.UndefinedFunction(node.Text!)) with { Site = node.Offset, Subject = node.Text });
+                throw Fail(3072, ExpressionMessages.UnknownFunction);
             }
             FunctionInventory.Entry? maybeEntry = FunctionInventory.Resolve(node.Text!);
             if (hostContext is not null)
@@ -1200,20 +1200,34 @@ public sealed unsafe partial class ExpressionProgram
                     return BindDomainCall(node, at);
                 }
             }
-            if (maybeEntry is null && Query && FunctionInventory.IsQueryOnlyUnknownFunction(node.Text!))
+            if (maybeEntry is null)
             {
-                // evidence/r-def-expr-sql/expr-nonjet-function-names (44 non-Jet SQL functions):
-                // undefined in ACE DAO SQL (3085); non-query contexts without a deciding record stay NotModelled.Function.
-                CheckNestedWrongArityInUnknownCall(node);
-                throw new BindError(ExpressionFailure.Ace(ExpressionPhase.Bind, 3085, ExpressionMessages.UndefinedFunction(node.Text!)) with { Site = node.Offset, Subject = node.Text });
-            }
-            if (maybeEntry is null && use == ExpressionUse.Find && !calculatedColumn && FunctionInventory.IsFindRecordedUnknownFunction(node.Text!))
-            {
-                // evidence/r-q93-ready-gate/expr-financial-math-bitexact-and-notmodelled-accdb (b4ce3ced09.a1 calls 144..149):
-                // ColumnHistory, COALESCE, SQRT, IRR, NPV, and MIRR in FindFirst fail 3072 "Unknown function name".
+                // evidence/r-def-expr-sql/expr-nonjet-function-names, evidence/r-q63-ready-gate,
+                // evidence/r-q93-ready-gate, & evidence/r-q129-expr-funcs/func-availability-contexts-{accdb,mdb}
+                // (sel_unknown, FindFirst UPPER/GETDATE/NoSuchFunc/TotallyUnknownFn, vr_*/dv_* ColumnHistory/COALESCE/UPPER/TotallyUnknownFn,
+                // cc_colhist/cc_coalesce/cc_unknown): unknown functions fail 3859 (Calculated), 3085 (Query), 3072 (Find),
+                // and 3388 (ValidationRule / DefaultValue). SQL aggregate names in ValidationRule stay NotModelled.Function
+                // so DAO FieldValidationRuleValidator can check multiple-column CHECK refusal (3783) first (r-q42/put-refusals).
+                if (calculatedColumn)
+                {
+                    throw Fail(3859, $"Function '{node.Text}' cannot be used in a calculated column.");
+                }
+                if (Query)
+                {
+                    CheckNestedWrongArityInUnknownCall(node);
+                    throw new BindError(ExpressionFailure.Ace(ExpressionPhase.Bind, 3085, ExpressionMessages.UndefinedFunction(node.Text!)) with { Site = node.Offset, Subject = node.Text });
+                }
+                if (use == ExpressionUse.ValidationRule && IsSqlAggregateName(node.Text!))
+                {
+                    throw Open("NotModelled.Function", $"SQL aggregate function {node.Text} in ValidationRule is not recorded");
+                }
+                if (use is ExpressionUse.ValidationRule or ExpressionUse.DefaultValue)
+                {
+                    throw UnknownFunctionInRuleOrDefault(node.Text!, node.Offset);
+                }
                 throw Fail(3072, ExpressionMessages.UnknownFunction);
             }
-            FunctionInventory.Entry entry = maybeEntry is { } e ? e : throw Open("NotModelled.Function", $"function {node.Text} is not in CalcDb's inventory yet");
+            FunctionInventory.Entry entry = maybeEntry.Value;
             if (calculatedColumn && entry.Availability != FunctionAvailability.Available)
             {
                 throw Fail(3859, $"Function '{node.Text}' cannot be used in a calculated column.");
@@ -1226,33 +1240,36 @@ public sealed unsafe partial class ExpressionProgram
                     CheckNestedWrongArityInUnknownCall(node);
                     // qualified.md "function availability": in a query 3085 "Undefined function 'Nz' in expression."
                     throw new BindError(ExpressionFailure.Ace(ExpressionPhase.Bind, 3085, ExpressionMessages.UndefinedFunction(node.Text!)) with { Site = node.Offset, Subject = node.Text });
+                case FunctionAvailability.Unknown when use is ExpressionUse.ValidationRule or ExpressionUse.DefaultValue:
+                    // evidence/r-q129-expr-funcs/func-availability-contexts-{accdb,mdb} (vr_nz, dv_nz):
+                    // unknown functions such as Nz in Field.ValidationRule or Field.DefaultValue fail 3388.
+                    throw UnknownFunctionInRuleOrDefault(node.Text!, node.Offset);
                 case FunctionAvailability.Unknown:
                     throw Fail(3072, ExpressionMessages.UnknownFunction);
                 case FunctionAvailability.Domain when Query:
                     return BindDomainCall(node, at);
+                case FunctionAvailability.Domain when use is ExpressionUse.ValidationRule or ExpressionUse.DefaultValue:
+                    // evidence/r-q129-expr-funcs/func-availability-contexts-{accdb,mdb} (vr_dfirst, dv_dfirst):
+                    // domain functions in Field.ValidationRule or Field.DefaultValue fail 3388.
+                    throw UnknownFunctionInRuleOrDefault(node.Text!, node.Offset);
                 case FunctionAvailability.Domain:
                     throw Fail(3072, ExpressionMessages.FunctionNotAvailable);
-                case FunctionAvailability.NotAvailableInQuery when Query:
+                case FunctionAvailability.NotAvailableInQuery when Query || use is ExpressionUse.Find or ExpressionUse.DefaultValue:
+                    // r-def-expr-sql/expr-filehandle-functions-unopened & evidence/r-q129-expr-funcs/func-availability-contexts-{accdb,mdb}
+                    // (sel_input, FindFirst Input(1,1), dv_input): Input(...) fails 3072 "Function is not available in expressions".
                     throw Fail(3072, ExpressionMessages.FunctionNotAvailable);
                 case FunctionAvailability.NotAvailableInQuery:
-                    throw Open("NotModelled.Function", $"{node.Text}: availability in Find criteria is not recorded");
+                    throw Open("NotModelled.Function", $"{node.Text}: enforcement in {use} is not recorded");
             }
             ExprFunction fn = FunctionInventory.ResolveExpressionFunction(node.Text!);
-            if (calculatedColumn && fn is ExprFunction.IMEStatus or ExprFunction.IsMissing or ExprFunction.IsObject)
-            {
-                throw Open("NotModelled.CalculatedColumnFunction", $"function '{node.Text}' in a calculated column");
-            }
-            if (fn is ExprFunction.Cos or ExprFunction.Tan && (use is not (ExpressionUse.Query or ExpressionUse.Find) || calculatedColumn))
-            {
-                // evidence/r-expr-1b/num-sqr-exp-log-trig, evidence/r-q84-ready-gate/switch-arity-and-tan-fv-pv-sln-accdb,
-                // evidence/r-q85-ready-gate/sin-cos-tan-bit-exact-and-range-accdb,
-                // evidence/r-q108-ready-gate/expr-functions-contexts-and-complex-edges-accdb-mdb (1e75b79cd3.a1):
-                // Sin is proved across Query, Find, ValidationRule, DefaultValue, and CalculatedColumn;
-                // Cos and Tan are proved in Query and Find (ValidationRule, DefaultValue, and CalculatedColumn stay NotModelled.Function).
-                throw Open("NotModelled.Function", $"{node.Text}: only Query and Find expressions are recorded");
-            }
             if (fn == ExprFunction.GenGUID && use != ExpressionUse.DefaultValue)
             {
+                if (use == ExpressionUse.ValidationRule)
+                {
+                    // evidence/r-q129-expr-funcs/func-availability-contexts-{accdb,mdb} (vr_genguid):
+                    // GenGUID() in Field.ValidationRule fails 3313 "Cannot place this validation expression on this field."
+                    throw Fail(3313, "Cannot place this validation expression on this field.");
+                }
                 throw Query
                     ? new BindError(ExpressionFailure.Ace(ExpressionPhase.Bind, 3085, ExpressionMessages.UndefinedFunction(node.Text!)) with { Site = node.Offset, Subject = node.Text })
                     : Fail(3072, ExpressionMessages.UnknownFunction);
@@ -1279,15 +1296,10 @@ public sealed unsafe partial class ExpressionProgram
                 {
                     throw WrongArity(node.Text!, n, node.Offset);
                 }
-                if (!((Query || use == ExpressionUse.Find) && hostContext is null && !node.Bracketed))
-                {
-                    throw Open("NotModelled.Function", "2-argument CDec outside standalone Query/Find expressions without a VBA host is not recorded");
-                }
-                // r-fix-expr-sql/cdec-argument-forms (952cd70a13.a1 call 29),
-                // r-q78-dao-inproc-ready-gate/bigint-decimal-overflow-and-cdec-2arg (1482e5369b.a1 calls 88..99), &
-                // r-q93-ready-gate/expr-financial-math-bitexact-and-notmodelled-accdb (b4ce3ced09.a1 calls 150..153, 160..170):
-                // standalone 2-arg CDec(arg1, arg2) in Query and Find (literal or non-literal arg2) validates arg1 numeric
-                // (Null -> 94, non-numeric -> 3464), ignores arg2 of any type, and returns dbLong (Size 4) VT_I4 0.
+                // r-fix-expr-sql/cdec-argument-forms, r-q78, r-q93, & evidence/r-q129-expr-funcs/func-availability-contexts-{accdb,mdb}
+                // (FindFirst CDec(CLng, 2) = 0, vr_cdec2, dv_cdec2):
+                // standalone 2-arg CDec(arg1, arg2) is admitted in Query, Find, ValidationRule, and DefaultValue,
+                // validates arg1 numeric (Null -> 94, non-numeric -> 3464), ignores arg2, and returns VT_I4 0.
             }
             var contracts = new OperandContract[Math.Max(n, 2)];
             int depth = 1;
@@ -1482,12 +1494,14 @@ public sealed unsafe partial class ExpressionProgram
             }
             else if (use is ExpressionUse.DefaultValue or ExpressionUse.ValidationRule
                 && hostContext.Route != HostExpressionRoute.OptInDnaHost
-                && meta is null
-                && (maybeEntry is null || maybeEntry.Value.Availability == FunctionAvailability.NotAvailableInQuery))
+                && maybeEntry is { Availability: FunctionAvailability.NotAvailableInQuery })
             {
-                // Preserve NotModelled.Function for unregistered uninventored / NotAvailableInQuery names on DefaultValue/ValidationRule
-                // (only registered host UDFs and FunctionAvailability.Unknown names map to ACE 3388).
-                throw Open("NotModelled.Function", $"function {name} is not in CalcDb's inventory yet");
+                if (use == ExpressionUse.DefaultValue)
+                {
+                    // evidence/r-q129-expr-funcs/func-availability-contexts-{accdb,mdb} (dv_input): Input(1,1) fails 3072.
+                    throw Fail(3072, ExpressionMessages.FunctionNotAvailable);
+                }
+                throw Open("NotModelled.Function", $"{name}: enforcement in {use} is not recorded");
             }
             else
             {
@@ -1855,12 +1869,17 @@ public sealed unsafe partial class ExpressionProgram
             }
             var contracts = new OperandContract[Math.Max(n, 2)];
             int depth = 1;
+            bool isInfoFn = fn is ExprFunction.VarType or ExprFunction.TypeName or ExprFunction.IsDate or ExprFunction.IsNumeric;
             for (int i = 0; i < n; i++)
             {
-                // evidence/r-q111-ready-gate/allocator-lval-replace-and-txn-rollback-pages-accdb-mdb (f242ae3412.a1 calls 11, 38, 66, 122 ACCDB & 204 MDB):
-                // LenB(B) over a bare LONGBINARY (NativeTypes.Ole) column is admitted in SQL queries; fixed BINARY(n) stays refused.
-                bool allowArgBinary = fn == ExprFunction.LenB && i == 0 && Query && !calculatedColumn && HasFieldTypeCode(node.Items[0], NativeTypes.Ole);
-                Bound arg = Bind(node.Items[i], at + i, allowBinary: allowArgBinary);
+                // evidence/r-q111-ready-gate/allocator-lval-replace-and-txn-rollback-pages-accdb-mdb (f242ae3412.a1):
+                // LenB(B) over a bare LONGBINARY (NativeTypes.Ole) column is admitted in SQL queries.
+                // evidence/r-q129-expr-funcs/info-instr-replace-bounds-{accdb,mdb} (vt_CBin, vt_CLongBin, vt_CGuid, rs_p_bin_*, rs_p_lbin_*):
+                // VarType/TypeName/IsDate/IsNumeric admit Binary, LongBinary, and GUID columns/parameters in SQL queries.
+                bool allowArgBinary = i == 0 && Query && !calculatedColumn
+                    && (isInfoFn || (fn == ExprFunction.LenB && HasFieldTypeCode(node.Items[0], NativeTypes.Ole)));
+                bool allowArgGuid = i == 0 && Query && !calculatedColumn && isInfoFn;
+                Bound arg = Bind(node.Items[i], at + i, allowBinary: allowArgBinary, allowGuid: allowArgGuid);
                 contracts[i] = arg.Contract;
                 depth = Math.Max(depth, arg.Depth + i);
             }

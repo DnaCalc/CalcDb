@@ -65,6 +65,7 @@ public sealed class HashAggregateOp : IPhysicalOperator
         public static bool CanAttemptForPlan(BoundSelect plan, SqlKeyColumnSpec[] keySpecs) =>
             plan.Keys.Count == 1
             && !plan.KeyCoerceToText[0]
+            && (plan.KeyConditionalPlans.Count == 0 || plan.KeyConditionalPlans[0] is null)
             && !plan.KeyMemoPrefix[0]
             && !keySpecs[0].IsGuid
             && keySpecs[0].BareNativeType is null
@@ -333,6 +334,7 @@ public sealed class HashAggregateOp : IPhysicalOperator
             || plan.Tree is not null
             || plan.ComplexExpansionList.Count > 0
             || plan.KeyCoerceToText[0]
+            || (plan.KeyConditionalPlans.Count > 0 && plan.KeyConditionalPlans[0] is not null)
             || plan.KeyMemoPrefix[0]
             || mixedBigIntSumColumns is not null
             || plan.Keys[0].BareField is not { Source: 0, Column: { CalculatedResultType: null } kc })
@@ -823,7 +825,9 @@ public sealed class HashAggregateOp : IPhysicalOperator
             && _bound.ComplexExpansionList.Count == 0;
 
         ExpressionEvaluator[]? keyEvaluators = useDirectBare ? null : CreateKeyEvaluators(_bound);
+        SelectProjectionCoercer.ConditionalEvaluators?[]? keyCondEvaluators = useDirectBare ? null : CreateKeyConditionalEvaluators(_bound);
         ExpressionEvaluator?[]? aggArgEvaluators = useDirectBare ? null : CreateAggArgEvaluators(_bound);
+        SelectProjectionCoercer.ConditionalEvaluators?[]? aggCondEvaluators = useDirectBare ? null : CreateAggConditionalEvaluators(_bound);
         using ExpressionEvaluator? havingEval = _bound.Having?.CreateEvaluator();
         try
         {
@@ -930,7 +934,7 @@ public sealed class HashAggregateOp : IPhysicalOperator
 
                 BindStandaloneRow(row);
 
-                if (!EvaluateGroupKeys(_bound, _evalRow!, keys, keyEvaluators!, probe, allowGroupByAllLengths, allowDerivedBaseMemo: false, isDerivedOrSubquery: context.IsSubquery, mapFail, out failure))
+                if (!EvaluateGroupKeys(_bound, _evalRow!, keys, keyEvaluators!, keyCondEvaluators, probe, allowGroupByAllLengths, allowDerivedBaseMemo: false, isDerivedOrSubquery: context.IsSubquery, mapFail, out failure))
                 {
                     ReleasePhysicalRowValues(ref row);
                     Family2ExecutionHelpers.ClearProbe(probe, keys);
@@ -1057,7 +1061,7 @@ public sealed class HashAggregateOp : IPhysicalOperator
 
                 for (int a = 0; a < aggregates.Count; a++)
                 {
-                    if (!AggregateEvaluator.Step(_bound, _evalRow!, aggregates[a], aggArgEvaluators![a], ref CollectionsMarshal.AsSpan(states)[(group * aggregates.Count) + a], mixedBigIntSumColumns, ref unprobedMixedBigInt, mapFail, out failure))
+                    if (!AggregateEvaluator.Step(_bound, _evalRow!, aggregates[a], aggArgEvaluators![a], ref CollectionsMarshal.AsSpan(states)[(group * aggregates.Count) + a], mixedBigIntSumColumns, ref unprobedMixedBigInt, mapFail, out failure, aggCondEvaluators?[a]))
                     {
                         ReleasePhysicalRowValues(ref row);
                         return false;
@@ -1144,7 +1148,9 @@ public sealed class HashAggregateOp : IPhysicalOperator
         finally
         {
             SelectProjectionCoercer.DisposeEvaluators(keyEvaluators);
+            DisposeConditionalEvaluators(keyCondEvaluators);
             SelectProjectionCoercer.DisposeEvaluators(aggArgEvaluators);
+            DisposeConditionalEvaluators(aggCondEvaluators);
             budgetReserver.ReleaseAll();
             Family2ExecutionHelpers.ClearProbe(probe, keys);
             compositeKeys.Dispose();
@@ -1256,7 +1262,9 @@ public sealed class HashAggregateOp : IPhysicalOperator
         }
 
         ExpressionEvaluator[] keyEvaluators = CreateKeyEvaluators(_bound);
+        SelectProjectionCoercer.ConditionalEvaluators?[]? keyCondEvaluators = CreateKeyConditionalEvaluators(_bound);
         ExpressionEvaluator?[] aggArgEvaluators = CreateAggArgEvaluators(_bound);
+        SelectProjectionCoercer.ConditionalEvaluators?[]? aggCondEvaluators = CreateAggConditionalEvaluators(_bound);
         using ExpressionEvaluator? havingEval = _bound.Having?.CreateEvaluator();
         try
         {
@@ -1306,7 +1314,7 @@ public sealed class HashAggregateOp : IPhysicalOperator
                 {
                     AggregateState st = AggregateEvaluator.ToAggregateState(pendGrp!.Accumulators[a]);
                     pendGrp.Accumulators[a].Value = default;
-                    if (!AggregateEvaluator.Step(_bound, _evalRow!, aggregates[a], aggArgEvaluators[a], ref st, mixedBigIntSumColumns, ref unprobedMixedBigInt, mapFail, out failure))
+                    if (!AggregateEvaluator.Step(_bound, _evalRow!, aggregates[a], aggArgEvaluators[a], ref st, mixedBigIntSumColumns, ref unprobedMixedBigInt, mapFail, out failure, aggCondEvaluators?[a]))
                     {
                         SelectValues.Clear(ref st.Value);
                         return false;
@@ -1339,7 +1347,7 @@ public sealed class HashAggregateOp : IPhysicalOperator
 
                 InputRowCount++;
                 BindStandaloneRow(row);
-                if (!EvaluateGroupKeys(_bound, _evalRow!, keys, keyEvaluators, probe, allowGroupByAllLengths, allowDerivedBaseMemo: false, isDerivedOrSubquery: context.IsSubquery, mapFail, out failure))
+                if (!EvaluateGroupKeys(_bound, _evalRow!, keys, keyEvaluators, keyCondEvaluators, probe, allowGroupByAllLengths, allowDerivedBaseMemo: false, isDerivedOrSubquery: context.IsSubquery, mapFail, out failure))
                 {
                     ReleasePhysicalRowValues(ref row);
                     Family2ExecutionHelpers.ClearProbe(probe, keys);
@@ -1365,7 +1373,7 @@ public sealed class HashAggregateOp : IPhysicalOperator
                 {
                     AggregateState st = AggregateEvaluator.ToAggregateState(group!.Accumulators[a]);
                     group.Accumulators[a].Value = default;
-                    if (!AggregateEvaluator.Step(_bound, _evalRow!, aggregates[a], aggArgEvaluators[a], ref st, mixedBigIntSumColumns, ref unprobedMixedBigInt, mapFail, out failure))
+                    if (!AggregateEvaluator.Step(_bound, _evalRow!, aggregates[a], aggArgEvaluators[a], ref st, mixedBigIntSumColumns, ref unprobedMixedBigInt, mapFail, out failure, aggCondEvaluators?[a]))
                     {
                         SelectValues.Clear(ref st.Value);
                         ReleasePhysicalRowValues(ref row);
@@ -1465,7 +1473,9 @@ public sealed class HashAggregateOp : IPhysicalOperator
         finally
         {
             SelectProjectionCoercer.DisposeEvaluators(keyEvaluators);
+            DisposeConditionalEvaluators(keyCondEvaluators);
             SelectProjectionCoercer.DisposeEvaluators(aggArgEvaluators);
+            DisposeConditionalEvaluators(aggCondEvaluators);
             Family2ExecutionHelpers.ClearProbe(probe, keys);
             store.Dispose();
         }
@@ -1562,6 +1572,7 @@ public sealed class HashAggregateOp : IPhysicalOperator
         int keys = plan.Keys.Count;
         if (keys != 1
             || plan.Where is not null
+            || plan.HavingPreFilter is not null
             || plan.Tree is not null
             || plan.IsUnion
             || plan.IsCrosstab
@@ -1897,7 +1908,9 @@ public sealed class HashAggregateOp : IPhysicalOperator
         }
 
         ExpressionEvaluator[]? keyEvaluators = useDirectBare ? null : CreateKeyEvaluators(plan);
+        SelectProjectionCoercer.ConditionalEvaluators?[]? keyCondEvaluators = useDirectBare ? null : CreateKeyConditionalEvaluators(plan);
         ExpressionEvaluator?[]? aggArgEvaluators = useDirectBare ? null : CreateAggArgEvaluators(plan);
+        SelectProjectionCoercer.ConditionalEvaluators?[]? aggCondEvaluators = useDirectBare ? null : CreateAggConditionalEvaluators(plan);
         try
         {
             long directGroupBytes = ResidentGroupOverheadBytes + 16L + (aggregates.Count * 64L);
@@ -1967,7 +1980,7 @@ public sealed class HashAggregateOp : IPhysicalOperator
                 }
 
                 host.Stand(root);
-                if (!EvaluateGroupKeys(plan, host, keys, keyEvaluators!, probe, allowGroupByAllLengths, allowDerivedBaseMemoGroupBy, isDerivedOrSubquery, mapFail, out failure))
+                if (!EvaluateGroupKeys(plan, host, keys, keyEvaluators!, keyCondEvaluators, probe, allowGroupByAllLengths, allowDerivedBaseMemoGroupBy, isDerivedOrSubquery, mapFail, out failure))
                 {
                     Family2ExecutionHelpers.ClearProbe(probe, keys);
                     return null;
@@ -2097,7 +2110,7 @@ public sealed class HashAggregateOp : IPhysicalOperator
 
                 for (int a = 0; a < aggregates.Count; a++)
                 {
-                    if (!AggregateEvaluator.Step(plan, host, aggregates[a], aggArgEvaluators![a], ref CollectionsMarshal.AsSpan(states)[(group * aggregates.Count) + a], mixedBigIntSumColumns, ref unprobedMixedBigInt, mapFail, out failure))
+                    if (!AggregateEvaluator.Step(plan, host, aggregates[a], aggArgEvaluators![a], ref CollectionsMarshal.AsSpan(states)[(group * aggregates.Count) + a], mixedBigIntSumColumns, ref unprobedMixedBigInt, mapFail, out failure, aggCondEvaluators?[a]))
                     {
                         return null;
                     }
@@ -2123,7 +2136,9 @@ public sealed class HashAggregateOp : IPhysicalOperator
         finally
         {
             SelectProjectionCoercer.DisposeEvaluators(keyEvaluators);
+            DisposeConditionalEvaluators(keyCondEvaluators);
             SelectProjectionCoercer.DisposeEvaluators(aggArgEvaluators);
+            DisposeConditionalEvaluators(aggCondEvaluators);
             budgetReserver.ReleaseAll();
             Family2ExecutionHelpers.ClearProbe(probe, keys);
             groupCompositeKeys.Dispose();
@@ -2242,7 +2257,9 @@ public sealed class HashAggregateOp : IPhysicalOperator
         List<NativeVariant> slots = host.Slots;
 
         ExpressionEvaluator[] keyEvaluators = CreateKeyEvaluators(plan);
+        SelectProjectionCoercer.ConditionalEvaluators?[]? keyCondEvaluators = CreateKeyConditionalEvaluators(plan);
         ExpressionEvaluator?[] aggArgEvaluators = CreateAggArgEvaluators(plan);
+        SelectProjectionCoercer.ConditionalEvaluators?[]? aggCondEvaluators = CreateAggConditionalEvaluators(plan);
         using ExpressionEvaluator? havingEval = plan.Having?.CreateEvaluator();
         try
         {
@@ -2336,7 +2353,7 @@ public sealed class HashAggregateOp : IPhysicalOperator
             {
                 ResultRow root = roots[rIdx];
                 host.Stand(root);
-                if (!EvaluateGroupKeys(plan, host, keys, keyEvaluators, probe, allowGroupByAllLengths, allowDerivedBaseMemoGroupBy, isDerivedOrSubquery, mapFail, out failure))
+                if (!EvaluateGroupKeys(plan, host, keys, keyEvaluators, keyCondEvaluators, probe, allowGroupByAllLengths, allowDerivedBaseMemoGroupBy, isDerivedOrSubquery, mapFail, out failure))
                 {
                     Family2ExecutionHelpers.ClearProbe(probe, keys);
                     if (skipDeletedRows && failure is { IsNotModelled: false, Number: 3167 })
@@ -2364,7 +2381,7 @@ public sealed class HashAggregateOp : IPhysicalOperator
                 {
                     AggregateState st = AggregateEvaluator.ToAggregateState(group!.Accumulators[a]);
                     group.Accumulators[a].Value = default;
-                    if (!AggregateEvaluator.Step(plan, host, aggregates[a], aggArgEvaluators[a], ref st, mixedBigIntSumColumns, ref unprobedMixedBigInt, mapFail, out failure))
+                    if (!AggregateEvaluator.Step(plan, host, aggregates[a], aggArgEvaluators[a], ref st, mixedBigIntSumColumns, ref unprobedMixedBigInt, mapFail, out failure, aggCondEvaluators?[a]))
                     {
                         SelectValues.Clear(ref st.Value);
                         return null;
@@ -2467,7 +2484,9 @@ public sealed class HashAggregateOp : IPhysicalOperator
         finally
         {
             SelectProjectionCoercer.DisposeEvaluators(keyEvaluators);
+            DisposeConditionalEvaluators(keyCondEvaluators);
             SelectProjectionCoercer.DisposeEvaluators(aggArgEvaluators);
+            DisposeConditionalEvaluators(aggCondEvaluators);
             store.Dispose();
         }
     }
@@ -2521,6 +2540,7 @@ public sealed class HashAggregateOp : IPhysicalOperator
         int[] idx = new int[slotsList.Count];
         int steps = 0;
         ExpressionEvaluator?[] aggArgEvaluators = CreateAggArgEvaluators(plan);
+        SelectProjectionCoercer.ConditionalEvaluators?[]? aggCondEvaluators = CreateAggConditionalEvaluators(plan);
         using ExpressionEvaluator? havingEval = plan.Having?.CreateEvaluator();
         try
         {
@@ -2539,7 +2559,7 @@ public sealed class HashAggregateOp : IPhysicalOperator
                 {
                     for (int a = 0; a < aggregates.Count; a++)
                     {
-                        if (!AggregateEvaluator.Step(plan, host, aggregates[a], aggArgEvaluators[a], ref states[a], mixedBigIntSumColumns, ref unprobedMixedBigInt, mapFail, out failure))
+                        if (!AggregateEvaluator.Step(plan, host, aggregates[a], aggArgEvaluators[a], ref states[a], mixedBigIntSumColumns, ref unprobedMixedBigInt, mapFail, out failure, aggCondEvaluators?[a]))
                         {
                             return null;
                         }
@@ -2596,6 +2616,7 @@ public sealed class HashAggregateOp : IPhysicalOperator
         finally
         {
             SelectProjectionCoercer.DisposeEvaluators(aggArgEvaluators);
+            DisposeConditionalEvaluators(aggCondEvaluators);
             for (int a = 0; a < states.Length; a++)
             {
                 SelectValues.Clear(ref states[a].Value);
@@ -2639,11 +2660,93 @@ public sealed class HashAggregateOp : IPhysicalOperator
         }
     }
 
+    internal static SelectProjectionCoercer.ConditionalEvaluators?[]? CreateKeyConditionalEvaluators(BoundSelect plan)
+    {
+        bool any = false;
+        for (int i = 0; i < plan.KeyConditionalPlans.Count; i++)
+        {
+            if (plan.KeyConditionalPlans[i] is not null)
+            {
+                any = true;
+                break;
+            }
+        }
+        if (!any)
+        {
+            return null;
+        }
+        var arr = new SelectProjectionCoercer.ConditionalEvaluators?[plan.Keys.Count];
+        try
+        {
+            for (int i = 0; i < plan.KeyConditionalPlans.Count && i < arr.Length; i++)
+            {
+                if (plan.KeyConditionalPlans[i] is { } condPlan)
+                {
+                    arr[i] = new SelectProjectionCoercer.ConditionalEvaluators(condPlan);
+                }
+            }
+            return arr;
+        }
+        catch
+        {
+            DisposeConditionalEvaluators(arr);
+            throw;
+        }
+    }
+
+    internal static SelectProjectionCoercer.ConditionalEvaluators?[]? CreateAggConditionalEvaluators(BoundSelect plan)
+    {
+        bool any = false;
+        for (int i = 0; i < plan.Aggregates.Count; i++)
+        {
+            if (plan.Aggregates[i].ConditionalPlan is not null)
+            {
+                any = true;
+                break;
+            }
+        }
+        if (!any)
+        {
+            return null;
+        }
+        var arr = new SelectProjectionCoercer.ConditionalEvaluators?[plan.Aggregates.Count];
+        try
+        {
+            for (int i = 0; i < arr.Length; i++)
+            {
+                if (plan.Aggregates[i].ConditionalPlan is { } condPlan)
+                {
+                    arr[i] = new SelectProjectionCoercer.ConditionalEvaluators(condPlan);
+                }
+            }
+            return arr;
+        }
+        catch
+        {
+            DisposeConditionalEvaluators(arr);
+            throw;
+        }
+    }
+
+    internal static void DisposeConditionalEvaluators(SelectProjectionCoercer.ConditionalEvaluators?[]? evals)
+    {
+        if (evals is null)
+        {
+            return;
+        }
+        for (int i = 0; i < evals.Length; i++)
+        {
+            evals[i]?.Dispose();
+            evals[i] = null;
+        }
+    }
+
     internal static bool EvaluateGroupKeys(
         BoundSelect plan,
         IExpressionRow row,
         int keys,
         ExpressionEvaluator[] keyEvaluators,
+        SelectProjectionCoercer.ConditionalEvaluators?[]? keyCondEvaluators,
         NativeVariant[] probe,
         bool allowGroupByAllLengths,
         bool allowDerivedBaseMemo,
@@ -2655,14 +2758,36 @@ public sealed class HashAggregateOp : IPhysicalOperator
         for (int k = 0; k < keys; k++)
         {
             ExpressionProgram key = plan.Keys[k];
-            ExpressionEvaluator keyEval = keyEvaluators[k];
-            if (!keyEval.Evaluate(row))
+            SelectProjectionCoercer.ConditionalEvaluators? condEval = keyCondEvaluators is not null && k < keyCondEvaluators.Length
+                ? keyCondEvaluators[k]
+                : null;
+            NativeVariant rawVal;
+            bool valIsDt2;
+            bool valIsGuid = false;
+            if (condEval is not null)
             {
-                Family2ExecutionHelpers.ClearProbe(probe, k);
-                failure = mapFail(keyEval.LastFailure!);
-                return false;
+                if (!SelectProjectionCoercer.TryEvaluateWithEvaluator(null, condEval, row, plan.Context, SqlPhase.Open, plan.Source, out rawVal, out ColumnSemanticFlags rawFlags, out failure))
+                {
+                    Family2ExecutionHelpers.ClearProbe(probe, k);
+                    return false;
+                }
+                valIsDt2 = (rawFlags & ColumnSemanticFlags.ExtendedDateTime) != 0;
+                valIsGuid = (rawFlags & ColumnSemanticFlags.Guid) != 0;
             }
-            if (keyEval.ValueIsExtendedDateTime && key.UsesDomainFunctions)
+            else
+            {
+                ExpressionEvaluator keyEval = keyEvaluators[k];
+                if (!keyEval.Evaluate(row))
+                {
+                    Family2ExecutionHelpers.ClearProbe(probe, k);
+                    failure = mapFail(keyEval.LastFailure!);
+                    return false;
+                }
+                rawVal = keyEval.Value;
+                valIsDt2 = keyEval.ValueIsExtendedDateTime;
+                valIsGuid = keyEval.ValueIsGuid;
+            }
+            if (valIsDt2 && key.UsesDomainFunctions)
             {
                 Family2ExecutionHelpers.ClearProbe(probe, k);
                 failure = SqlFailure.Open(
@@ -2671,18 +2796,34 @@ public sealed class HashAggregateOp : IPhysicalOperator
                     "GROUP BY over a DATETIME2 domain-function expression is not recorded");
                 return false;
             }
-            if (plan.KeyCoerceToText[k] && keyEval.Value.Vt is not (ushort)VarType.Null and not (ushort)VarType.Empty && (keyEval.ValueIsExtendedDateTime || keyEval.Value.Vt != (ushort)VarType.Bstr))
+            if (plan.KeyCoerceToText[k] && rawVal.Vt is not (ushort)VarType.Null and not (ushort)VarType.Empty)
             {
-                if (!SelectProjectionCoercer.TryProjectValue(keyEval.Value, 10, plan.Context, SqlPhase.Open, out NativeVariant asText, out failure, keyEval.ValueIsExtendedDateTime))
+                if (SelectProjectionCoercer.TryProjectValue(rawVal, 10, plan.Context, SqlPhase.Open, out NativeVariant asText, out failure, valIsDt2, allowDomainExtendedDateTimeText: !key.UsesDomainFunctions, valueIsGuid: valIsGuid))
+                {
+                    probe[k] = asText;
+                    continue;
+                }
+                if (failure is not null)
                 {
                     Family2ExecutionHelpers.ClearProbe(probe, k);
-                    failure ??= SqlFailure.Open(SqlPhase.Open, "NotModelled.MixedOrderTypes", "GROUP BY text coercion failed");
                     return false;
                 }
-                probe[k] = asText;
+                if (rawVal.Vt == (ushort)VarType.Bstr)
+                {
+                    probe[k] = SelectValues.Copy(rawVal);
+                    continue;
+                }
+                Family2ExecutionHelpers.ClearProbe(probe, k);
+                failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.MixedOrderTypes", "GROUP BY text coercion failed");
+                return false;
+            }
+            if (condEval is not null)
+            {
+                probe[k] = SelectValues.Copy(rawVal);
                 continue;
             }
-            if (plan.KeyMemoPrefix[k] && keyEval.Value.Vt == (ushort)VarType.Bstr && Bstrs.Chars(keyEval.Value.Pointer).Length > 255)
+            ExpressionEvaluator keyEvalMemo = keyEvaluators[k];
+            if (plan.KeyMemoPrefix[k] && keyEvalMemo.Value.Vt == (ushort)VarType.Bstr && Bstrs.Chars(keyEvalMemo.Value.Pointer).Length > 255)
             {
                 bool isCalculatedMemo = key.BareField?.Column is { } memoCol && memoCol.CalculatedResultType == NativeTypes.Memo;
                 if (plan.KeyReferenced[k])
@@ -2700,11 +2841,11 @@ public sealed class HashAggregateOp : IPhysicalOperator
                     }
                     // evidence/r-q93-ready-gate/memo-index-and-order-by-memo-accdb-mdb (75e53236cb.a1 calls 71, 166 ACCDB & MDB):
                     // GROUP BY over a plain Memo column on single-table General-collation Snapshot groups on the 255-character prefix and returns 255-character truncated BSTRs.
-                    probe[k] = new NativeVariant { Vt = (ushort)VarType.Bstr, Pointer = Family2ExecutionHelpers.AllocBstrPrefix(keyEval.Value.Pointer, 255) };
+                    probe[k] = new NativeVariant { Vt = (ushort)VarType.Bstr, Pointer = Family2ExecutionHelpers.AllocBstrPrefix(keyEvalMemo.Value.Pointer, 255) };
                     continue;
                 }
             }
-            probe[k] = SelectValues.Copy(keyEval.Value);
+            probe[k] = SelectValues.Copy(keyEvalMemo.Value);
         }
         return true;
     }

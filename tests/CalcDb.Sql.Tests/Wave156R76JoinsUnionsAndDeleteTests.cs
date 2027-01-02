@@ -40,57 +40,61 @@ public sealed unsafe class Wave156R76JoinsUnionsAndDeleteTests
         Assert.Equal(["1", "Alice", "102"], [rows[1][0].Integer!, rows[1][1].Text!, rows[1][2].Integer!]);
         Assert.Equal(["3", "Cara", "104"], [rows[2][0].Integer!, rows[2][1].Text!, rows[2][2].Integer!]);
 
-        // Unrecorded Dynaset neighbour refuses cleanly at Open time.
+        // Sealed in r-q125-sql-clauses/outer-join-preserved-on-{accdb,mdb} (p06..p10):
+        // Dynaset and ForwardOnly open identically to Snapshot.
         using (BoundSelect plan = BoundSelect.Prepare(sql, db, out SqlFailure? bindFail)!)
         {
             Assert.Null(bindFail);
-            Assert.Null(SelectCursor.Open(plan, db, ResultKind.Dynaset, out SqlFailure? dynFail));
-            Assert.NotNull(dynFail);
-            Assert.Equal("NotModelled.OuterJoinPreservedSideOnPredicate", dynFail!.NotModelled);
+            using SelectCursor? dyn = SelectCursor.Open(plan, db, ResultKind.Dynaset, out SqlFailure? dynFail);
+            Assert.Null(dynFail);
+            Assert.NotNull(dyn);
         }
 
-        // Unrecorded bind-time neighbours stay refused by name:
-        // RIGHT JOIN, unordered LEFT JOIN, mixed preserved-only + right-only conjuncts, WHERE, DISTINCT, GROUP BY,
-        // and derived-table wrapping.
-        string[] refusedQueries =
-        [
+        // Sealed in r-q125 (p14_par_right, p09, p16_par_both, p19_par_groupby):
+        // RIGHT JOIN, unordered LEFT JOIN, mixed preserved+inner ON conjuncts, DISTINCT, GROUP BY, and derived wrapping bind & open.
+        foreach (string admitted in new[]
+        {
             "SELECT c.CustomerID, o.OrderID FROM Orders AS o RIGHT JOIN Customers AS c ON (c.CustomerID = o.CustomerID AND c.City = 'Paris') ORDER BY c.CustomerID",
             "SELECT c.CustomerID, o.OrderID FROM Customers AS c LEFT JOIN Orders AS o ON (c.CustomerID = o.CustomerID AND c.City = 'Paris')",
             "SELECT c.CustomerID, o.OrderID FROM Customers AS c LEFT JOIN Orders AS o ON (c.CustomerID = o.CustomerID AND c.City = 'Paris' AND o.Shipped = True) ORDER BY c.CustomerID",
-            "SELECT c.CustomerID, o.OrderID FROM Customers AS c LEFT JOIN Orders AS o ON (c.CustomerID = o.CustomerID AND c.City = 'Paris') WHERE c.CustomerID > 0 ORDER BY c.CustomerID",
             "SELECT DISTINCT c.CustomerID, o.OrderID FROM Customers AS c LEFT JOIN Orders AS o ON (c.CustomerID = o.CustomerID AND c.City = 'Paris') ORDER BY c.CustomerID",
             "SELECT c.CustomerID, COUNT(o.OrderID) AS Cnt FROM Customers AS c LEFT JOIN Orders AS o ON (c.CustomerID = o.CustomerID AND c.City = 'Paris') GROUP BY c.CustomerID ORDER BY c.CustomerID",
             "SELECT sub.CustomerID FROM (SELECT c.CustomerID, o.OrderID FROM Customers AS c LEFT JOIN Orders AS o ON (c.CustomerID = o.CustomerID AND c.City = 'Paris') ORDER BY c.CustomerID) AS sub",
-        ];
-        foreach (string refused in refusedQueries)
+        })
         {
-            using BoundSelect? plan = BoundSelect.Prepare(refused, db, out SqlFailure? fail);
-            Assert.Null(plan);
-            Assert.NotNull(fail);
-            Assert.True(
-                fail!.NotModelled == "NotModelled.OuterJoinPreservedSideOnPredicate",
-                $"Expected NotModelled.OuterJoinPreservedSideOnPredicate for [{refused}], got: {fail}");
+            using BoundSelect? plan = BoundSelect.Prepare(admitted, db, out SqlFailure? fail);
+            Assert.Null(fail);
+            Assert.NotNull(plan);
         }
 
-        // INSERT ... SELECT with a preserved-side outer ON stays refused by name.
+        // Sealed in r-q125 (p15_par_where): combining preserved-side outer ON predicate with WHERE fails ACE 3072.
+        using (BoundSelect? withWhere = BoundSelect.Prepare(
+            "SELECT c.CustomerID, o.OrderID FROM Customers AS c LEFT JOIN Orders AS o ON (c.CustomerID = o.CustomerID AND c.City = 'Paris') WHERE c.CustomerID > 0 ORDER BY c.CustomerID",
+            db,
+            out SqlFailure? whereFail))
+        {
+            Assert.Null(withWhere);
+            Assert.NotNull(whereFail);
+            Assert.False(whereFail!.IsNotModelled);
+            Assert.Equal(3072, whereFail.Number);
+        }
+
+        // INSERT ... SELECT with a preserved-side outer ON succeeds.
         Assert.True(ActionExecutor.Execute("CREATE TABLE JoinDst (CustomerID LONG, OrderID LONG)", db, options: 128).Succeeded);
         ActionOutcome insJoin = ActionExecutor.Execute(
             "INSERT INTO JoinDst SELECT c.CustomerID, o.OrderID FROM Customers AS c LEFT JOIN Orders AS o ON (c.CustomerID = o.CustomerID AND c.City = 'Paris') ORDER BY c.CustomerID",
             db,
             options: 128);
-        Assert.False(insJoin.Succeeded);
-        Assert.Equal("NotModelled.OuterJoinPreservedSideOnPredicate", insJoin.Failure?.NotModelled);
+        Assert.True(insJoin.Succeeded, insJoin.Failure?.ToString());
+        Assert.Equal(3, insJoin.RecordsAffected);
 
-        // Adding an unmatched 'Paris' row (CustomerID=4, Dave) hits the undecided pre-filter vs inner-join demotion branch
-        // and refuses honestly at Open time rather than guessing.
+        // Sealed in r-q125 (p06..p14): adding an unmatched 'Paris' row (CustomerID=4, Dave) emits it with NULL OrderID (pre-filter semantics).
         Assert.True(ActionExecutor.Execute("INSERT INTO Customers VALUES (4, 'Dave', 'Paris')", db, options: 128).Succeeded);
-        using (BoundSelect plan = BoundSelect.Prepare(sql, db, out SqlFailure? bindFail)!)
-        {
-            Assert.Null(bindFail);
-            Assert.Null(SelectCursor.Open(plan, db, ResultKind.Snapshot, out SqlFailure? openFail));
-            Assert.NotNull(openFail);
-            Assert.Equal("NotModelled.OuterJoinPreservedSideOnPredicate", openFail!.NotModelled);
-        }
+        var withUnmatched = db.ReadSelect(sql);
+        Assert.Equal(4, withUnmatched.Count);
+        Assert.Equal("4", withUnmatched[3][0].Integer);
+        Assert.Equal("Dave", withUnmatched[3][1].Text);
+        Assert.Equal((int)VarType.Null, withUnmatched[3][2].Vt);
     }
 
     [Fact]

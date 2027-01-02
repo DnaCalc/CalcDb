@@ -120,11 +120,20 @@ public sealed class Wave132R79SqlExprParityTests
             Assert.Equal(VarType.Null, rows[1][1].Vt);
         }
 
-        // Unrecorded neighbours remain honestly refused by name.
-        AssertBindNotModelled(db, "SELECT Avg(sub.S) AS a FROM (SELECT S FROM T) AS sub", "NotModelled.AggregateArgumentType");
-        AssertBindNotModelled(db, "SELECT Sum(sub.Dt) AS a FROM (SELECT Dt FROM T) AS sub", "NotModelled.AggregateArgumentType");
-        AssertBindNotModelled(db, "SELECT Min(sub.S) AS a FROM (SELECT S FROM T) AS sub", "NotModelled.AggregateArgumentType");
-        AssertBindNotModelled(db, "SELECT Sum(sub.C2) AS a FROM (SELECT C + 0 AS C2 FROM T) AS sub", "NotModelled.AggregateArgumentType");
+        // evidence/r-q126-order-agg-union/agg-mixed-and-edge-types-{accdb,mdb} (a50, a51):
+        // Derived-table aggregates over Single/DateTime/computed-Currency columns bind with ACE's uniform type matrix.
+        foreach ((string sql, int expectedType) in new (string, int)[]
+        {
+            ("SELECT Avg(sub.S) AS a FROM (SELECT S FROM T) AS sub", 7),
+            ("SELECT Sum(sub.Dt) AS a FROM (SELECT Dt FROM T) AS sub", 7),
+            ("SELECT Min(sub.S) AS a FROM (SELECT S FROM T) AS sub", 3),
+            ("SELECT Sum(sub.C2) AS a FROM (SELECT C + 0 AS C2 FROM T) AS sub", 5),
+        })
+        {
+            using BoundSelect? aggPlan = BoundSelect.Prepare(sql, db, out SqlFailure? aggFail);
+            Assert.Null(aggFail);
+            Assert.Equal(expectedType, aggPlan!.Columns[0].FieldType);
+        }
 
         using BoundSelect? groupedBase = BoundSelect.Prepare("SELECT DISTINCTROW Tx, Sum(C) AS SumC FROM T GROUP BY Tx", db, out SqlFailure? gbFail);
         Assert.Null(gbFail);

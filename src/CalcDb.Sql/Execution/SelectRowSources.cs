@@ -70,6 +70,8 @@ internal sealed class Prepared
 
     public List<NativeVariant[]>?[]? JoinedDerived { get; init; }
 
+    public List<RowId?>?[]? JoinedDerivedBaseRowIds { get; init; }
+
     public required List<NativeVariant> ComplexSlots { get; init; }
 
     public int ComplexWidth { get; init; }
@@ -124,6 +126,10 @@ internal sealed class Prepared
 
     /// <summary>Per-row <c>MoveNext</c> failures (ACE 3071) recorded for pure <c>UNION ALL</c> failing rows (<c>r-sql-1/union-error-order</c>).</summary>
     public Dictionary<int, SqlFailure>? UnionRowMoveFailures { get; init; }
+
+    public Dictionary<int, UnionRowFailureDetail>? UnionRowFailureDetails { get; init; }
+
+    public Dictionary<(int Row, int Col), SqlFailure>? UnionCellReadFailures { get; init; }
 
     public SqlExecutionOptions? ExecutionOptions { get; init; }
 

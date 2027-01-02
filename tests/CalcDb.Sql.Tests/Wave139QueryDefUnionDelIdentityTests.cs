@@ -258,18 +258,20 @@ public sealed class Wave139QueryDefUnionDelIdentityTests
         Assert.Equal(3128, bareStarInner.Failure.Number);
         Assert.Equal("Specify the table containing the records you want to delete.", bareStarInner.Failure.Message);
 
-        // Unrecorded bare-star joined-delete neighbours stay honestly refused as NotModelled.JoinedAction.
-        string[] unrecordedNeighbours =
+        // Sealed in r-q125-sql-clauses/action-joined-delete-{accdb,mdb} (d01..d05):
+        // bare-star joined DELETE across LEFT JOIN, comma FROM, and parenthesized JOIN all fail ACE 3128.
+        string[] bareStarJoined =
         [
             "DELETE * FROM Prices LEFT JOIN Adjustments ON Prices.Sku = Adjustments.Sku WHERE Adjustments.Sku = 1",
             "DELETE * FROM Prices, Adjustments WHERE Prices.Sku = Adjustments.Sku",
             "DELETE * FROM (Prices INNER JOIN Adjustments ON Prices.Sku = Adjustments.Sku) WHERE Adjustments.Sku = 1",
         ];
-        foreach (string sql in unrecordedNeighbours)
+        foreach (string sql in bareStarJoined)
         {
             ActionOutcome refused = ActionExecutor.Execute(sql, db, options: 128);
             Assert.False(refused.Succeeded);
-            Assert.Equal("NotModelled.JoinedAction", refused.Failure?.NotModelled);
+            Assert.False(refused.Failure!.IsNotModelled);
+            Assert.Equal(3128, refused.Failure.Number);
         }
     }
 
@@ -369,18 +371,19 @@ public sealed class Wave139QueryDefUnionDelIdentityTests
                 vals6);
         }
 
-        // Gate 4 Finding 5: unrecorded ordered distinct Yes/No + Null shapes (DESC, multi-column) refuse cleanly.
-        foreach (string unrecordedUnionSql in new[]
+        // evidence/r-q126-order-agg-union/union-types-core-{accdb,mdb} (u49, u50):
+        // DESC and multi-column ordered distinct Yes/No + Null UNIONs keep Null distinct through ORDER BY then project False.
+        foreach (string orderedYesNoSql in new[]
         {
             "SELECT Flag AS F FROM A UNION SELECT Null FROM B WHERE Id = 2 ORDER BY 1 DESC",
             "SELECT Id, Flag AS F FROM A UNION SELECT Id, Null FROM B WHERE Id = 2 ORDER BY 1",
         })
         {
-            using BoundSelect? planU = BoundSelect.Prepare(unrecordedUnionSql, db, out SqlFailure? bfU);
+            using BoundSelect? planU = BoundSelect.Prepare(orderedYesNoSql, db, out SqlFailure? bfU);
             Assert.Null(bfU);
             using SelectCursor? curU = SelectCursor.Open(planU!, db, ResultKind.Snapshot, null, out SqlFailure? ofU);
-            Assert.Null(curU);
-            Assert.Equal("NotModelled.UnionType", ofU?.NotModelled);
+            Assert.Null(ofU);
+            Assert.NotNull(curU);
         }
 
         // Gate 4 Finding 3: whitespace after '.' in PARAMETERS path fails ACE 3139.

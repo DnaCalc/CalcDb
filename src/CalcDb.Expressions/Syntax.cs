@@ -159,7 +159,7 @@ public sealed unsafe class ExpressionSyntax : IDisposable
     /// during parsing.
     /// </summary>
     internal static ExpressionSyntax ParseCalculated(ReadOnlySpan<char> source) =>
-        Parse(source, TrySkipBalancedSelectSubquery);
+        Parse(source, TrySkipBalancedSelectSubquery, allowForeignParameterMarkers: true);
 
     private static bool TrySkipBalancedSelectSubquery(string source, int start, out object? subquery, out int end, out ExpressionFailure? failure)
     {
@@ -264,9 +264,16 @@ public sealed unsafe class ExpressionSyntax : IDisposable
     }
 
     /// <summary>Parse <paramref name="source"/>, optionally parsing embedded SQL subqueries via <paramref name="parseSubquery"/>.</summary>
-    public static ExpressionSyntax Parse(ReadOnlySpan<char> source, SubqueryParser? parseSubquery)
+    public static ExpressionSyntax Parse(ReadOnlySpan<char> source, SubqueryParser? parseSubquery) =>
+        Parse(source, parseSubquery, allowForeignParameterMarkers: false, allowAtColonNames: false);
+
+    internal static ExpressionSyntax Parse(
+        ReadOnlySpan<char> source,
+        SubqueryParser? parseSubquery,
+        bool allowForeignParameterMarkers = false,
+        bool allowAtColonNames = false)
     {
-        var parser = new Parser(source.ToString(), 0, parseSubquery);
+        var parser = new Parser(source.ToString(), 0, parseSubquery, allowForeignParameterMarkers: allowForeignParameterMarkers, allowAtColonNames: allowAtColonNames);
         try
         {
             SyntaxNode root = parser.Expression();
@@ -535,7 +542,13 @@ public sealed unsafe class ExpressionSyntax : IDisposable
     private readonly record struct Token(TokenKind Kind, int Start, int Length, string Text, bool Doubled = false, byte[]? Bytes = null, bool Bracketed = false, bool IsParameterMarker = false);
 
     /// <summary>The recursive-descent form of the precedence table; nesting depth is bounded by <see cref="MaxDepth"/>.</summary>
-    private sealed class Parser(string source, int start, SubqueryParser? parseSubquery = null, bool isFragment = false, bool allowForeignParameterMarkers = false)
+    private sealed class Parser(
+        string source,
+        int start,
+        SubqueryParser? parseSubquery = null,
+        bool isFragment = false,
+        bool allowForeignParameterMarkers = false,
+        bool allowAtColonNames = false)
     {
         private const int MaxDepth = 200;
 
@@ -1322,7 +1335,10 @@ public sealed unsafe class ExpressionSyntax : IDisposable
                     {
                         if (IsSymbol("("))
                         {
-                            throw new NotModelledSyntax("NotModelled.ParameterMarker", $"'{t.Text}(...)' in an expression (not recorded)");
+                            // evidence/r-q129-expr-funcs/param-markers-contexts-{accdb,mdb} (lx_at_call, lx_col_call, lx_q_call):
+                            // @p(1), :p(1), ?(1) parse as calls and fail 3085 "Undefined function '<marker>' in expression." in SQL.
+                            var markerCall = new SyntaxNode { Kind = SyntaxKind.Call, Text = t.Text, IsParameterMarker = true, Items = Arguments(out int markerClose), Offset = t.Start, CloseOffset = markerClose };
+                            return markerCall;
                         }
                         return new SyntaxNode { Kind = SyntaxKind.Name, Text = t.Text, IsParameterMarker = true, Offset = t.Start };
                     }
@@ -1478,10 +1494,11 @@ public sealed unsafe class ExpressionSyntax : IDisposable
                 // r-def-expr-sql/expr-nonjet-function-names call 210: 'a' || 'b' -> 3075 "Invalid use of vertical bars".
                 throw new SyntaxError(ExpressionMessages.InvalidVerticalBars, fullClauseExcerpt: true);
             }
-            if (c == '@' && IsRecordedDoubleAtGlobal(start))
+            if (c == '@' && ((isFragment && _position + 1 < source.Length && source[_position + 1] == '@') || IsRecordedDoubleAtGlobal(start)))
             {
-                // r-def-expr-sql/expr-nonjet-function-names calls 553, 560, 567, 574:
-                // @@ROWCOUNT / @@VERSION / @@ERROR / @@SPID -> 3075 "Syntax error (missing operator)".
+                // r-def-expr-sql/expr-nonjet-function-names calls 553..574 (@@ROWCOUNT/@@VERSION/@@ERROR/@@SPID) &
+                // evidence/r-q129-expr-funcs/param-markers-contexts-{accdb,mdb} (lx_at2_foo: SELECT @@FOO FROM One):
+                // double-at globals in SQL fail 3075 "Syntax error (missing operator)".
                 throw new SyntaxError(ExpressionMessages.MissingOperator, fullClauseExcerpt: true);
             }
             if (isFragment && c == '$')
@@ -1489,23 +1506,41 @@ public sealed unsafe class ExpressionSyntax : IDisposable
                 // r-def-expr-sql/sql-foreign-identifier-quoting call 56: SELECT $ID FROM Dm -> 3075 "Syntax error in query expression '$ID'."
                 throw new SyntaxError(ExpressionMessages.SyntaxError, fullClauseExcerpt: true);
             }
-            if (allowForeignParameterMarkers && c == '?' && (_position + 1 >= source.Length || !IsNamePart(source[_position + 1])))
+            if (allowForeignParameterMarkers && c == '?')
             {
-                // r-def-expr-sql/sql-foreign-identifier-quoting calls 63, 70: SELECT ? / WHERE ID = ? -> unresolved parameter (3061).
+                if (_position + 1 < source.Length && IsNamePart(source[_position + 1]))
+                {
+                    // evidence/r-q129-expr-funcs/param-markers-contexts-{accdb,mdb} (lx_qabc: SELECT ?abc FROM One):
+                    // '?' followed by identifier characters fails 3075 "Syntax error (missing operator)".
+                    throw new SyntaxError(ExpressionMessages.MissingOperator, fullClauseExcerpt: true);
+                }
+                // r-def-expr-sql/sql-foreign-identifier-quoting calls 63, 70 & r-q129 (qd_sel_q, qd_w_q, cc_q):
+                // '?' lexes as a parameter marker name.
                 _position++;
                 return new Token(TokenKind.Name, start, 1, "?", IsParameterMarker: true);
             }
-            if (allowForeignParameterMarkers && c is '@' or ':' && _position + 1 < source.Length && IsNameStart(source[_position + 1])
+            if ((allowForeignParameterMarkers || allowAtColonNames) && c is '@' or ':'
                 && (start == 0 || !char.IsAsciiDigit(source[start - 1])))
             {
-                // r-def-expr-sql/sql-foreign-identifier-quoting calls 42, 49, 77, 84: SELECT @ID / :ID / WHERE ID = @p / :p -> unresolved parameter (3061).
-                // Preserves NotModelled.ParameterMarker for @@IDENTITY, 1@p, bare @/:, and non-SQL Parse(...) routes.
-                _position += 2;
-                while (_position < source.Length && IsNamePart(source[_position]))
+                if (_position + 1 < source.Length && IsNameStart(source[_position + 1]))
                 {
-                    _position++;
+                    // r-def-expr-sql/sql-foreign-identifier-quoting calls 42, 49, 77, 84 &
+                    // evidence/r-q129-expr-funcs/param-markers-contexts-{accdb,mdb} (sq_2at*, qd_*_at/col, FindFirst CLng=@p/:p, cc_at/col):
+                    // @name and :name lex as parameter marker names.
+                    _position += 2;
+                    while (_position < source.Length && IsNamePart(source[_position]))
+                    {
+                        _position++;
+                    }
+                    return new Token(TokenKind.Name, start, _position - start, source[start.._position], IsParameterMarker: true);
                 }
-                return new Token(TokenKind.Name, start, _position - start, source[start.._position], IsParameterMarker: true);
+                if (allowForeignParameterMarkers && !(c == '@' && _position + 1 < source.Length && source[_position + 1] == '@'))
+                {
+                    // evidence/r-q129-expr-funcs/param-markers-contexts-{accdb,mdb} (lx_bare_at, lx_bare_col):
+                    // SELECT @ FROM One and SELECT : FROM One fail 3061 ("Too few parameters. Expected 1.").
+                    _position++;
+                    return new Token(TokenKind.Name, start, 1, c.ToString(), IsParameterMarker: true);
+                }
             }
             if (c is '?' or '@' or ':')
             {
@@ -1673,11 +1708,12 @@ public sealed unsafe class ExpressionSyntax : IDisposable
                     // 3075 "Syntax error in date in query expression '1#'." / "'1.5#'."
                     throw new SyntaxError(ExpressionMessages.DateSyntax, site: _position + 1, exactExcerpt: true);
                 }
-                if (isFragment && trailing == '@' && (_position + 1 >= source.Length || (!IsNamePart(source[_position + 1]) && source[_position + 1] != '@')))
+                if (isFragment && trailing is '@' or ':')
                 {
-                    // r-def-expr-sql/expr-literals-numeric-suffix-radix calls 21, 42: 1@, 1.5@ ->
-                    // 3075 "Syntax error (missing operator) in query expression '1@'." / "'1.5@'."
-                    // Scoped to SQL fragments so validation-rule and Find routes preserve NotModelled.ParameterMarker.
+                    // r-def-expr-sql/expr-literals-numeric-suffix-radix calls 21, 42 (1@, 1.5@) &
+                    // evidence/r-q129-expr-funcs/param-markers-contexts-{accdb,mdb} (lx_1atp, lx_1colp: 1@p, 1:p):
+                    // 3075 "Syntax error (missing operator) in query expression '...'."
+                    // Scoped to SQL fragments so non-SQL Parse("1@") routes preserve NotModelled.ParameterMarker.
                     throw new SyntaxError(ExpressionMessages.MissingOperator, fullClauseExcerpt: true);
                 }
                 if (trailing == '_')

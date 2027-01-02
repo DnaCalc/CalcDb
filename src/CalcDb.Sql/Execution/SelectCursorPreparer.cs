@@ -58,9 +58,12 @@ internal sealed unsafe class SelectCursorPreparer(
 
     private bool _topExpandedTies;
     private Dictionary<int, SqlFailure>? _unionRowMoveFailures;
+    private Dictionary<int, UnionRowFailureDetail>? _unionRowFailureDetails;
+    private Dictionary<(int Row, int Col), SqlFailure>? _unionCellReadFailures;
     private readonly List<NativeVariant> _slots = [];
     private readonly List<NativeVariant> _derivedSlots = [];
     private readonly List<NativeVariant[]>?[]? _joinedDerived = plan.Sources.Count > 1 && plan.Sources.Any(static s => s.Subquery is not null) ? new List<NativeVariant[]>[plan.Sources.Count] : null;
+    private readonly List<RowId?>?[]? _joinedDerivedBaseRowIds = plan.Sources.Count > 1 && plan.Sources.Any(static s => s.Subquery is not null) ? new List<RowId?>[plan.Sources.Count] : null;
     private readonly bool[]? _joinedDerivedOrdered = plan.Sources.Count > 1 && plan.Sources.Any(static s => s.Subquery is not null) ? new bool[plan.Sources.Count] : null;
     private readonly long[]? _joinedDerivedRow = plan.Sources.Count > 1 && plan.Sources.Any(static s => s.Subquery is not null) ? CreateNegOneArray(plan.Sources.Count) : null;
     private readonly List<NativeVariant> _complexSlots = [];
@@ -144,7 +147,7 @@ internal sealed unsafe class SelectCursorPreparer(
     void IFamily2ExecutionHost.Stand(ResultRow row) => Stand(row);
     SqlFailure IFamily2ExecutionHost.At(ExpressionFailure f) => At(f);
     bool IFamily2ExecutionHost.EvaluateProjected(int column, SqlPhase phase, out NativeVariant owned, out SqlFailure? failure) => EvaluateProjected(column, phase, out owned, out failure);
-    bool IFamily2ExecutionHost.TryProjectSortedColumnValue(ResultColumn col, int column, in NativeVariant raw, bool valueIsExtendedDateTime, out NativeVariant owned) => TryProjectSortedColumnValue(col, column, raw, valueIsExtendedDateTime, out owned);
+    bool IFamily2ExecutionHost.TryProjectSortedColumnValue(ResultColumn col, int column, in NativeVariant raw, bool valueIsExtendedDateTime, bool valueIsGuid, out NativeVariant owned) => TryProjectSortedColumnValue(col, column, raw, valueIsExtendedDateTime, valueIsGuid, out owned);
     void IFamily2ExecutionHost.SaveSortedColumnCache(int[] order, Dictionary<int, NativeVariant[]>? rawCache, Dictionary<int, NativeVariant[]>? projectedCache, Dictionary<int, bool[]>? projectedValid) => SaveSortedColumnCache(order, rawCache, projectedCache, projectedValid);
     void IFamily2ExecutionHost.ClearSortedColumnCache() => ClearSortedColumnCache();
     void IFamily2ExecutionHost.AddUndecidedRun(int start, int count, string reason) => _runs.Add((start, count, reason));
@@ -203,6 +206,7 @@ internal sealed unsafe class SelectCursorPreparer(
     int IFamily3ExecutionHost.DerivedWidth { get => _derivedWidth; set => _derivedWidth = value; }
     bool IFamily3ExecutionHost.DerivedTableUnordered { get => _derivedTableUnordered; set => _derivedTableUnordered = value; }
     List<NativeVariant[]>?[]? IFamily3ExecutionHost.JoinedDerived => _joinedDerived;
+    List<RowId?>?[]? IFamily3ExecutionHost.JoinedDerivedBaseRowIds => _joinedDerivedBaseRowIds;
     bool[]? IFamily3ExecutionHost.JoinedDerivedOrdered => _joinedDerivedOrdered;
     long[]? IFamily3ExecutionHost.JoinedDerivedRow => _joinedDerivedRow;
     List<NativeVariant> IFamily3ExecutionHost.ComplexSlots => _complexSlots;
@@ -223,6 +227,8 @@ internal sealed unsafe class SelectCursorPreparer(
     bool[]? IFamily4ExecutionHost.ObservableColumns => observableColumns;
     int? IFamily4ExecutionHost.DerivedRowLimit => derivedRowLimit;
     Dictionary<int, SqlFailure>? IFamily4ExecutionHost.UnionRowMoveFailures { get => _unionRowMoveFailures; set => _unionRowMoveFailures = value; }
+    Dictionary<int, UnionRowFailureDetail>? IFamily4ExecutionHost.UnionRowFailureDetails { get => _unionRowFailureDetails; set => _unionRowFailureDetails = value; }
+    Dictionary<(int Row, int Col), SqlFailure>? IFamily4ExecutionHost.UnionCellReadFailures { get => _unionCellReadFailures; set => _unionCellReadFailures = value; }
     IReadOnlyList<ResultColumn> IFamily4ExecutionHost.RuntimeColumns { get => _columns; set => _columns = value; }
     NativeVariant[]? IFamily4ExecutionHost.PivotCells { get => _pivotCells; set => _pivotCells = value; }
     int IFamily4ExecutionHost.RowHeadingCount { get => _rowHeadingCount; set => _rowHeadingCount = value; }
@@ -273,6 +279,7 @@ internal sealed unsafe class SelectCursorPreparer(
 
     private SelectProjectionCoercer.ColumnEvaluatorSet? _columnEvaluators;
     private ExpressionEvaluator? _whereEvaluator;
+    private ExpressionEvaluator? _havingPreFilterEvaluator;
 
     private void ClearSubqueryCache()
     {
@@ -280,6 +287,8 @@ internal sealed unsafe class SelectCursorPreparer(
         _columnEvaluators = null;
         _whereEvaluator?.Dispose();
         _whereEvaluator = null;
+        _havingPreFilterEvaluator?.Dispose();
+        _havingPreFilterEvaluator = null;
         _subqueryCache?.Dispose();
         _subqueryCache = null;
     }
@@ -327,6 +336,15 @@ internal sealed unsafe class SelectCursorPreparer(
             {
                 SelectValues.Clear(ref _pivotCells[i]);
             }
+        }
+        if (_unionRowFailureDetails is not null)
+        {
+            foreach (UnionRowFailureDetail detail in _unionRowFailureDetails.Values)
+            {
+                detail.Dispose();
+            }
+            _unionRowFailureDetails.Clear();
+            _unionRowFailureDetails = null;
         }
     }
 
@@ -818,7 +836,7 @@ internal sealed unsafe class SelectCursorPreparer(
         }
     }
 
-    private bool TryProjectSortedColumnValue(ResultColumn col, int column, in NativeVariant raw, bool valueIsExtendedDateTime, out NativeVariant owned)
+    private bool TryProjectSortedColumnValue(ResultColumn col, int column, in NativeVariant raw, bool valueIsExtendedDateTime, bool valueIsGuid, out NativeVariant owned)
     {
         owned = default;
         if (SelectProjectionCoercer.IsBarePrecision38DecimalRead(col, raw))
@@ -827,7 +845,7 @@ internal sealed unsafe class SelectCursorPreparer(
         }
         if (col.Origin == ColumnOrigin.Expression)
         {
-            if (SelectProjectionCoercer.TryProjectValue(raw, _types[column], plan.Context, SqlPhase.Read, out NativeVariant projected, out SqlFailure? projFailure, valueIsExtendedDateTime, col.IsExtendedDateTimeIIf, allowDomainExtendedDateTimeText: col.IsDomainFunctionCall))
+            if (SelectProjectionCoercer.TryProjectValue(raw, _types[column], plan.Context, SqlPhase.Read, out NativeVariant projected, out SqlFailure? projFailure, valueIsExtendedDateTime, col.IsExtendedDateTimeIIf, allowDomainExtendedDateTimeText: true, valueIsGuid: valueIsGuid))
             {
                 owned = projected;
                 return true;
@@ -910,11 +928,8 @@ internal sealed unsafe class SelectCursorPreparer(
         bool rawIsExtDt = (rawFlags & ColumnSemanticFlags.ExtendedDateTime) != 0;
         if (SelectProjectionCoercer.IsBarePrecision38DecimalRead(col, rawValue))
         {
-            // Keep non-Null bare Precision-38 reads at NotModelled.FieldType across DISTINCT/GROUP BY/subqueries/Ambiguous too.
-            failure = SqlFailure.Open(
-                phase,
-                "NotModelled.FieldType",
-                $"reading bare Decimal column '{col.SourceColumn!.Column.Name}' of precision {col.SourceColumn.Column.NumericPrecision} > 28");
+            // Keep non-Null bare Precision-38 reads at NotModelled across DISTINCT/GROUP BY/subqueries/Ambiguous too.
+            failure = SelectProjectionCoercer.CreateBarePrecision38DecimalFailure(col, phase);
             return false;
         }
         if (col.Origin == ColumnOrigin.Expression)
@@ -1409,6 +1424,7 @@ internal sealed unsafe class SelectCursorPreparer(
             DerivedSlots = _derivedSlots,
             DerivedWidth = _derivedWidth,
             JoinedDerived = _joinedDerived,
+            JoinedDerivedBaseRowIds = _joinedDerivedBaseRowIds,
             ComplexSlots = _complexSlots,
             ComplexWidth = _complexWidth,
             Tuples = _tuples,
@@ -1434,6 +1450,8 @@ internal sealed unsafe class SelectCursorPreparer(
             StreamIndex = streamIndex,
             StreamCandidates = streamCandidates,
             UnionRowMoveFailures = _unionRowMoveFailures,
+            UnionRowFailureDetails = _unionRowFailureDetails,
+            UnionCellReadFailures = _unionCellReadFailures,
             ExecutionOptions = executionOptions,
             ExecutedCoveringIndexScan = _executedCoveringIndexScan,
             ExecutedFamily1Pipeline = _executedFamily1Pipeline,
@@ -1465,7 +1483,7 @@ internal sealed unsafe class SelectCursorPreparer(
 
     private bool CanRunLiveStreamingFamily1(PhysicalPlanNode root, bool allowTableScan)
     {
-        if (!PhysicalPlanBuilder.IsFamily1PlanTree(root))
+        if (plan.HavingPreFilter is not null || !PhysicalPlanBuilder.IsFamily1PlanTree(root))
         {
             return false;
         }
@@ -2198,6 +2216,7 @@ internal sealed unsafe class SelectCursorPreparer(
             _executedIndexSeek = true;
             _executedIndexSeekTable = plan.Sources[0].TableName;
             bool skipWhereRecheck = exactFullWhere
+                && plan.HavingPreFilter is null
                 && !skipDeletedRows
                 && !isSubquery
                 && !plan.IsDomainAggregate
@@ -2357,7 +2376,7 @@ internal sealed unsafe class SelectCursorPreparer(
     {
         rows = null;
         failure = null;
-        if (plan.Where is null || plan.Sources.Count != 1 || plan.Sources[0].Subquery is not null || plan.ComplexExpansionList.Count > 0)
+        if (plan.Where is null || plan.HavingPreFilter is not null || plan.Sources.Count != 1 || plan.Sources[0].Subquery is not null || plan.ComplexExpansionList.Count > 0)
         {
             return false;
         }
@@ -2543,7 +2562,7 @@ internal sealed unsafe class SelectCursorPreparer(
 
     private bool? Where(ResultRow row, out SqlFailure? failure)
     {
-        if (plan.Where is null)
+        if (plan.Where is null && plan.HavingPreFilter is null)
         {
             failure = null;
             return true;
@@ -2555,10 +2574,33 @@ internal sealed unsafe class SelectCursorPreparer(
     private bool? WhereCurrent(out SqlFailure? failure)
     {
         failure = null;
-        if (plan.Where is not { } where)
+        if (plan.Where is null && plan.HavingPreFilter is null)
         {
             return true;
         }
+        if (plan.Where is { } where)
+        {
+            bool? whereKeep = EvaluatePreFilter(where, ref _whereEvaluator, out failure);
+            if (whereKeep is not true)
+            {
+                return whereKeep;
+            }
+        }
+        if (plan.HavingPreFilter is { } havingPreFilter)
+        {
+            bool? havingPreKeep = EvaluatePreFilter(havingPreFilter, ref _havingPreFilterEvaluator, out failure);
+            if (havingPreKeep is not true)
+            {
+                return havingPreKeep;
+            }
+        }
+        _hasWhereMatch = true;
+        return true;
+    }
+
+    private bool? EvaluatePreFilter(ExpressionProgram predicate, ref ExpressionEvaluator? evaluator, out SqlFailure? failure)
+    {
+        failure = null;
         // r-q2-wire/feff-compare-copy #22: WHERE reads raw stored Text without QueryTextRoundTrip.
         ulong prevRtMask = 0;
         bool[]? prevRtWide = readers.Length > 64 ? new bool[readers.Length] : null;
@@ -2579,17 +2621,17 @@ internal sealed unsafe class SelectCursorPreparer(
         }
         RowTest t;
         ExpressionFailure? domainWhereFailure = null;
-        ExpressionEvaluator whereEval = _whereEvaluator ??= where.CreateEvaluator();
+        ExpressionEvaluator eval = evaluator ??= predicate.CreateEvaluator();
         try
         {
             if (plan.IsDomainAggregate)
             {
-                if (!whereEval.Evaluate(this))
+                if (!eval.Evaluate(this))
                 {
-                    domainWhereFailure = whereEval.LastFailure;
+                    domainWhereFailure = eval.LastFailure;
                     t = RowTest.Failed;
                 }
-                else if (!DomainEvaluator.TryIsTruthy(whereEval.Value, plan.Context, site: 0, out bool match, out domainWhereFailure))
+                else if (!DomainEvaluator.TryIsTruthy(eval.Value, plan.Context, site: 0, out bool match, out domainWhereFailure))
                 {
                     t = RowTest.Failed;
                 }
@@ -2600,7 +2642,7 @@ internal sealed unsafe class SelectCursorPreparer(
             }
             else
             {
-                t = whereEval.Test(this);
+                t = eval.Test(this);
             }
         }
         finally
@@ -2617,12 +2659,12 @@ internal sealed unsafe class SelectCursorPreparer(
         }
         if (t == RowTest.Failed)
         {
-            ExpressionFailure wf = domainWhereFailure ?? whereEval.LastFailure!;
+            ExpressionFailure wf = domainWhereFailure ?? eval.LastFailure!;
             if (skipDeletedRows && !wf.IsNotModelled && wf.Number == 3167)
             {
                 return false;
             }
-            if (wf.IsNotModelled || isSubquery || plan.IsDomainAggregate || whereEval.LastFailureWasSubqueryOrDomain)
+            if (wf.IsNotModelled || isSubquery || plan.IsDomainAggregate || eval.LastFailureWasSubqueryOrDomain)
             {
                 failure = At(wf);
                 return null;
@@ -2632,12 +2674,12 @@ internal sealed unsafe class SelectCursorPreparer(
                 && plan.Sources[0].Subquery is null
                 && !plan.Grouped
                 && ((wf.Number == AceError.TypeMismatch
-                        && (((whereEval.LastFailureWasStoredBooleanComparison
-                                || whereEval.LastFailureWasStoredTypedComparison
-                                || whereEval.LastFailureWasBetweenTypeMismatch
-                                || where.Fields.Count > 0) && plan.Order.Count > 0)
-                            || whereEval.LastFailureWasExtendedDateTimeComparison))
-                    || (wf.Number == AceError.DivisionByZero && plan.Order.Count > 0 && where.Fields.Count > 0)
+                        && (((eval.LastFailureWasStoredBooleanComparison
+                                || eval.LastFailureWasStoredTypedComparison
+                                || eval.LastFailureWasBetweenTypeMismatch
+                                || predicate.Fields.Count > 0) && plan.Order.Count > 0)
+                            || eval.LastFailureWasExtendedDateTimeComparison))
+                    || (wf.Number == AceError.DivisionByZero && plan.Order.Count > 0 && predicate.Fields.Count > 0)
                     || (wf.Number is AceError.InvalidPatternString or AceError.InvalidUseOfNull && plan.Order.Count > 0)))
             {
                 failure = At(wf);
@@ -2654,10 +2696,6 @@ internal sealed unsafe class SelectCursorPreparer(
             }
             failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.WhereFailureAtOpen", wf.ToString());
             return null;
-        }
-        if (t == RowTest.Match)
-        {
-            _hasWhereMatch = true;
         }
         return t == RowTest.Match;
     }
@@ -2733,6 +2771,7 @@ internal sealed unsafe class SelectCursorPreparer(
         else if (plan.Grouped
             && plan.Keys.Count == 0
             && plan.Having is null
+            && plan.HavingPreFilter is null
             && plan.ComplexExpansionList.Count == 0
             && plan.TwoTable is { } twoCount
             && twoCount.Form != TwoTableJoinForm.Cross
@@ -2747,6 +2786,7 @@ internal sealed unsafe class SelectCursorPreparer(
             && plan.Grouped
             && plan.Keys.Count == 0
             && plan.Having is null
+            && plan.HavingPreFilter is null
             && plan.Where is null
             && plan.ComplexExpansionList.Count == 0
             && plan.TwoTable is null
@@ -2761,6 +2801,7 @@ internal sealed unsafe class SelectCursorPreparer(
             && plan.Grouped
             && plan.Keys.Count == 0
             && plan.Having is null
+            && plan.HavingPreFilter is null
             && plan.Tree is null
             && !plan.IsUnion
             && !plan.IsCrosstab

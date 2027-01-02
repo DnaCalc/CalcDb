@@ -201,19 +201,22 @@ public sealed class Wave140SwitchAndTrigFinancialTests
             Assert.Null(sinCalcFail);
             Assert.NotNull(sinCalc);
         }
+        // evidence/r-q129-expr-funcs/func-availability-contexts-{accdb,mdb} (vr_cos, vr_tan, dv_cos, dv_tan, cc_cos, cc_tan):
+        // Cos and Tan are admitted across Query, Find, ValidationRule, DefaultValue, and CalculatedColumn.
         foreach (string call in new[] { "Cos(0.5)", "Tan(0.5)" })
         {
-            using BoundExpression? findBound = BoundExpression.Compile(call, Schema, FindContext, out ExpressionFailure? findFail);
-            Assert.Null(findFail);
-            Assert.NotNull(findBound);
-            AssertBindOpen(call, "NotModelled.Function", ValidationContext);
-            AssertBindOpen(call, "NotModelled.Function", DefaultContext);
+            foreach (ExpressionContext ctx in new[] { FindContext, ValidationContext, DefaultContext })
+            {
+                using BoundExpression? b = BoundExpression.Compile(call, Schema, ctx, out ExpressionFailure? f);
+                Assert.Null(f);
+                Assert.NotNull(b);
+            }
             using BoundExpression? calcVal = BoundExpression.CompileCalculated(call, Schema, ValidationContext, out ExpressionFailure? calcValFail);
-            Assert.Null(calcVal);
-            Assert.Equal("NotModelled.Function", calcValFail?.NotModelled);
+            Assert.Null(calcValFail);
+            Assert.NotNull(calcVal);
             using BoundExpression? calcQuery = BoundExpression.CompileCalculated(call, Schema, QueryContext, out ExpressionFailure? calcQueryFail);
-            Assert.Null(calcQuery);
-            Assert.Equal("NotModelled.Function", calcQueryFail?.NotModelled);
+            Assert.Null(calcQueryFail);
+            Assert.NotNull(calcQuery);
         }
     }
 

@@ -154,11 +154,15 @@ public sealed class Wave198R108ExprFunctionsContextsTests
             Assert.Equal(ExpressionMessages.UnknownFunction, absFail.Message);
         }
 
-        // Negative boundary: unrecorded bracketed functions in Find stay NotModelled.Function.
+        // evidence/r-q129-expr-funcs/func-availability-contexts-{accdb,mdb} (FindFirst [Len]/VBA.Abs):
+        // bracketed functions in FindFirst fail ACE 3072 ("Unknown function name").
         using (FindCriteria? badSin = FindCriteria.Bind("[Sin](0) = 0", schema, findCtx, out ExpressionFailure? sinBracketFail))
         {
             Assert.Null(badSin);
-            Assert.Equal("NotModelled.Function", sinBracketFail?.NotModelled);
+            Assert.NotNull(sinBracketFail);
+            Assert.False(sinBracketFail!.IsNotModelled);
+            Assert.Equal(3072, sinBracketFail.Number);
+            Assert.Equal(ExpressionMessages.UnknownFunction, sinBracketFail.Message);
         }
     }
 

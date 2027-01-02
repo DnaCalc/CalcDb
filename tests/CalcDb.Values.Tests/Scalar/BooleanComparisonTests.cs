@@ -211,16 +211,18 @@ public sealed unsafe class BooleanComparisonTests
         Assert.Equal(0, (short)Eval(ScalarOperation.Less, OperandContract.Literal, Date(0.0), OperandContract.Field(VarType.Bool), yt).Value.Int64);
         Assert.Equal(-1, (short)Eval(ScalarOperation.Greater, OperandContract.Literal, Date(0.0), OperandContract.Field(VarType.Bool), yt).Value.Int64);
 
-        // Computed Boolean vs Date/Time (unrecorded).
-        Assert.Equal(NotModelledCase.BooleanComparison, Eval(ScalarOperation.Equal, OperandContract.BooleanExpression, ct, OperandContract.Literal, Date(0.0)).Failure.Case);
-        Assert.Equal(NotModelledCase.BooleanComparison, Eval(ScalarOperation.Less, OperandContract.BooleanFunctionResult, ct, OperandContract.Literal, Date(0.0)).Failure.Case);
+        // Computed Boolean vs Date/Time (evidence/r-q129-expr-funcs/scalar-bool-date-coercions-{accdb,mdb} bc_*):
+        // compares numerically (-1/0) against OA Date serial double.
+        Assert.Equal(0, (short)Eval(ScalarOperation.Equal, OperandContract.BooleanExpression, ct, OperandContract.Literal, Date(0.0)).Value.Int64);
+        Assert.Equal(-1, (short)Eval(ScalarOperation.Less, OperandContract.BooleanFunctionResult, ct, OperandContract.Literal, Date(0.0)).Value.Int64);
 
-        // Boolean parameter and derived/UNION Boolean column vs non-Boolean (unrecorded).
-        Assert.Equal(NotModelledCase.BooleanComparison, Eval(ScalarOperation.Equal, OperandContract.Parameter(VarType.Bool), yt, OperandContract.Literal, I4(1)).Failure.Case);
-        Assert.Equal(NotModelledCase.BooleanComparison, Eval(ScalarOperation.Equal, OperandContract.Parameter(VarType.Bool), yt, OperandContract.Literal, *a.Pointer).Failure.Case);
-        Assert.Equal(NotModelledCase.BooleanComparison, Eval(ScalarOperation.Equal, OperandContract.Derived(VarType.Bool), yt, OperandContract.Literal, I4(1)).Failure.Case);
-        Assert.Equal(NotModelledCase.BooleanComparison, Eval(ScalarOperation.Equal, OperandContract.Derived(VarType.Bool), yt, OperandContract.Literal, *a.Pointer).Failure.Case);
-        Assert.Equal(NotModelledCase.BooleanComparison, Eval(ScalarOperation.Equal, OperandContract.Derived(VarType.Bool), ct, OperandContract.Literal, *a.Pointer).Failure.Case);
+        // Boolean parameter and derived Boolean column vs non-Boolean (r-q129 bp_*, bd_*):
+        // compares numerically against numbers and fails ACE 3464 against text.
+        Assert.Equal(0, (short)Eval(ScalarOperation.Equal, OperandContract.Parameter(VarType.Bool), yt, OperandContract.Literal, I4(1)).Value.Int64);
+        Assert.Equal(AceError.TypeMismatch, Eval(ScalarOperation.Equal, OperandContract.Parameter(VarType.Bool), yt, OperandContract.Literal, *a.Pointer).Failure.Number);
+        Assert.Equal(0, (short)Eval(ScalarOperation.Equal, OperandContract.Derived(VarType.Bool), yt, OperandContract.Literal, I4(1)).Value.Int64);
+        Assert.Equal(AceError.TypeMismatch, Eval(ScalarOperation.Equal, OperandContract.Derived(VarType.Bool), yt, OperandContract.Literal, *a.Pointer).Failure.Number);
+        Assert.Equal(AceError.TypeMismatch, Eval(ScalarOperation.Equal, OperandContract.Derived(VarType.Bool), ct, OperandContract.Literal, *a.Pointer).Failure.Number);
 
         // Non-Database compare mode / missing database collation for stringified Boolean vs text.
         var binary = new ExpressionContext(7177, TextCompareMode.Binary);
@@ -229,12 +231,12 @@ public sealed unsafe class BooleanComparisonTests
         Assert.Equal(NotModelledCase.DatabaseCollationMissing, Eval(ScalarOperation.Less, OperandContract.BooleanLiteral, f, OperandContract.Literal, *a.Pointer, noCollation).Failure.Case);
         Assert.Equal(NotModelledCase.BooleanComparison, Eval(ScalarOperation.Equal, OperandContract.BooleanExpression, ct, OperandContract.Literal, *a.Pointer, binary).Failure.Case);
 
-        // Numeric-zero text spellings other than '0' with True/False =/<>.
-        Assert.Equal(NotModelledCase.BooleanComparison, Eval(ScalarOperation.Equal, OperandContract.BooleanLiteral, t, OperandContract.Literal, *zeroDot.Pointer).Failure.Case);
+        // Numeric-zero text spellings other than exact '0' (e.g. '0.0') are truthy with True/False =/<> (r-q129 bl_eq_0d0).
+        Assert.Equal(-1, (short)Eval(ScalarOperation.Equal, OperandContract.BooleanLiteral, t, OperandContract.Literal, *zeroDot.Pointer).Value.Int64);
 
-        // CInt against text outside recorded CInt(-1)/CInt(0) equality stays refused by name.
-        Assert.Equal(NotModelledCase.BooleanComparison, Eval(ScalarOperation.Equal, OperandContract.CIntFunctionResult, I2(5), OperandContract.Literal, *five.Pointer).Failure.Case);
-        Assert.Equal(NotModelledCase.BooleanComparison, Eval(ScalarOperation.Less, OperandContract.CIntFunctionResult, ct, OperandContract.Literal, *a.Pointer).Failure.Case);
+        // CInt against text stringifies the Int16 value and compares in Database (General) collation across all 6 ops (r-q129 ci_*).
+        Assert.Equal(-1, (short)Eval(ScalarOperation.Equal, OperandContract.CIntFunctionResult, I2(5), OperandContract.Literal, *five.Pointer).Value.Int64);
+        Assert.Equal(-1, (short)Eval(ScalarOperation.Less, OperandContract.CIntFunctionResult, ct, OperandContract.Literal, *a.Pointer).Value.Int64);
 
         // Null propagates cleanly.
         Assert.Equal(VarType.Null, Eval(ScalarOperation.Equal, OperandContract.BooleanLiteral, t, OperandContract.Literal, Null()).Type);

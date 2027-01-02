@@ -186,7 +186,6 @@ public sealed unsafe class Wave78ExpressionsFixesTests
     // -------------------------------------------------------------------------
 
     [Theory]
-    [InlineData("InStr(1, 'Straße', 'ss', 3)")]
     [InlineData("InStr(1, 'strasse', 'ß', 1)")]
     [InlineData("InStr(1, 'cœur', 'oe', 1)")]
     [InlineData("InStr(1, 'o\uFB03ce', 'ffi', 1)")]
@@ -206,6 +205,16 @@ public sealed unsafe class Wave78ExpressionsFixesTests
         Assert.NotNull(expr.LastFailure);
         Assert.True(expr.LastFailure!.IsNotModelled);
         Assert.Equal("NotModelled.InStrVariableLengthCollation", expr.LastFailure.NotModelled);
+    }
+
+    [Fact]
+    public void InStr_compare_3_does_not_expand_sharp_s_per_r_q129()
+    {
+        // evidence/r-q129-expr-funcs/info-instr-replace-bounds-{accdb,mdb} (is_sharp_c3): InStr(1, 'aß', 'ss', 3) = 0.
+        using BoundExpression? expr = BoundExpression.Compile("InStr(1, 'Straße', 'ss', 3)", new EmptySchema(), QueryContext(), out ExpressionFailure? bf);
+        Assert.Null(bf);
+        Assert.True(expr!.Evaluate(EmptyRow.Instance), expr.LastFailure?.ToString());
+        Assert.Equal(0, (int)expr.Value.Int64);
     }
 
     [Theory]

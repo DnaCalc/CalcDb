@@ -338,13 +338,14 @@ public sealed class Wave161R91FinalRdefDdlTests
             NewDatabaseRequest.AccdbGeneral(new DateTime(2026, 12, 20, 0, 0, 0, DateTimeKind.Utc)),
             D);
 
-        // 1. Succeeding unnamed ALTER TABLE ADD UNIQUE on distinct DateTime values stays refused (r-q91 records 3022 only).
+        // 1. 1-col unnamed ALTER TABLE ADD UNIQUE is now recorded in evidence/r-q128-ddl-targeted/unique-create-and-alter-* (alt-ce-dbl-anon);
+        // 2-col unnamed ALTER TABLE ADD UNIQUE stays refused by name.
         using (var db = new WritableSqlFixture(emptyAccdb))
         {
             Assert.True(ActionExecutor.Execute("CREATE TABLE T (ID LONG PRIMARY KEY, D DATETIME)", db, DbFailOnError).Succeeded);
             Assert.True(ActionExecutor.Execute("INSERT INTO T (ID, D) VALUES (1, #2025-01-01#)", db, DbFailOnError).Succeeded);
             Assert.True(ActionExecutor.Execute("INSERT INTO T (ID, D) VALUES (2, #2025-01-02#)", db, DbFailOnError).Succeeded);
-            ActionOutcome okUq = ActionExecutor.Execute("ALTER TABLE T ADD UNIQUE (D)", db, DbFailOnError);
+            ActionOutcome okUq = ActionExecutor.Execute("ALTER TABLE T ADD UNIQUE (ID, D)", db, DbFailOnError);
             Assert.False(okUq.Succeeded);
             Assert.Equal(0, okUq.Failure?.Number);
             Assert.Contains("NotModelled.DdlUnnamedConstraint", okUq.Failure?.NotModelled);
@@ -406,17 +407,17 @@ public sealed class Wave161R91FinalRdefDdlTests
             Assert.Equal(0, dropKeepLval.Failure?.Number);
         }
 
-        // 6. Named CREATE UNIQUE INDEX on duplicate DateTime mid-session after direct Page 1 allocation stays refused
-        // (allowDateTimeUnique3022 applies only to unnamed ALTER TABLE ADD UNIQUE).
+        // 6. Named ascending DateTime CREATE UNIQUE INDEX 3022 is now recorded in evidence/r-q128-ddl-targeted/unique-create-and-alter-*;
+        // descending DateTime CREATE UNIQUE INDEX 3022 mid-session after direct Page 1 allocation stays refused.
         byte[] mainBytes = ArtifactStore.ForRepository(RepoRoot()).ReadAll(DefExprSqlMainSha);
         using (var db = new WritableSqlFixture((byte[])mainBytes.Clone()))
         {
             Assert.True(ActionExecutor.Execute("CREATE TABLE DtDup (ID LONG PRIMARY KEY, D DATETIME)", db, DbFailOnError).Succeeded);
             Assert.True(ActionExecutor.Execute("INSERT INTO DtDup (ID, D) VALUES (1, #2025-01-01#)", db, DbFailOnError).Succeeded);
             Assert.True(ActionExecutor.Execute("INSERT INTO DtDup (ID, D) VALUES (2, #2025-01-01#)", db, DbFailOnError).Succeeded);
-            ActionOutcome namedUq = ActionExecutor.Execute("CREATE UNIQUE INDEX UX_D ON DtDup (D)", db, DbFailOnError);
-            Assert.False(namedUq.Succeeded);
-            Assert.Equal(0, namedUq.Failure?.Number);
+            ActionOutcome namedUqDesc = ActionExecutor.Execute("CREATE UNIQUE INDEX UX_D ON DtDup (D DESC)", db, DbFailOnError);
+            Assert.False(namedUqDesc.Succeeded);
+            Assert.Equal(0, namedUqDesc.Failure?.Number);
         }
     }
 

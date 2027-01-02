@@ -741,10 +741,11 @@ public sealed class DdlTests
         AssertAceError(db, "CREATE TABLE BadLargeInt (x LARGEINT)", 3292);
         // evidence/r-q86-ready-gate/ddl-fk-unique-no-pk-empty-multidrop-accdb (p2): single-col Long UNIQUE without PK succeeds on ACCDB SQL.
         Assert.True(ActionExecutor.Execute("CREATE TABLE Un (a LONG UNIQUE)", db).Succeeded);
-        // 1-2 col Long/Text inline/table-level UNIQUE after inline PK is now recorded (evidence/r-q34-ddl-sweep/uq-*);
-        // keep 3-col UNIQUE, non-(Long/Text) UNIQUE, UNIQUE before PK, table-level PK + UNIQUE, and LVAL + table-level UNIQUE refused.
-        AssertNotModelled(db, "CREATE TABLE Uq3 (id LONG CONSTRAINT PK_Uq3 PRIMARY KEY, a LONG, b LONG, c LONG, CONSTRAINT UX_Uq3 UNIQUE (a, b, c))", "NotModelled.DdlUniqueConstraint");
-        AssertNotModelled(db, "CREATE TABLE UqDbl (id LONG CONSTRAINT PK_UqD PRIMARY KEY, d DOUBLE CONSTRAINT UX_UqD UNIQUE)", "NotModelled.DdlUniqueConstraint");
+        // 1-3 col Long/Text/DateTime/Currency/Double/Guid inline/table-level UNIQUE after inline PK is now recorded
+        // (evidence/r-q34-ddl-sweep/uq-*, evidence/r-q128-ddl-targeted/unique-create-and-alter-*);
+        // keep 4-col UNIQUE, Single UNIQUE, UNIQUE before PK, table-level PK + UNIQUE, and LVAL + table-level UNIQUE refused.
+        AssertNotModelled(db, "CREATE TABLE Uq4 (id LONG CONSTRAINT PK_Uq4 PRIMARY KEY, a LONG, b LONG, c LONG, e LONG, CONSTRAINT UX_Uq4 UNIQUE (a, b, c, e))", "NotModelled.DdlUniqueConstraint");
+        AssertNotModelled(db, "CREATE TABLE UqSng (id LONG CONSTRAINT PK_UqS PRIMARY KEY, s SINGLE CONSTRAINT UX_UqS UNIQUE)", "NotModelled.DdlUniqueConstraint");
         AssertNotModelled(db, "CREATE TABLE UqBefore (s TEXT(10) CONSTRAINT UX_UqB UNIQUE, id LONG CONSTRAINT PK_UqB PRIMARY KEY)", "NotModelled.DdlUniqueConstraint");
         AssertNotModelled(db, "CREATE TABLE UqTblLval (id LONG CONSTRAINT PK_UqTL PRIMARY KEY, s TEXT(10), m MEMO, CONSTRAINT UX_UqTL UNIQUE (s))", "NotModelled.DdlLvalWithInlineConstraint");
         AssertNotModelled(db, "CREATE TABLE UqTblPk (id LONG, s TEXT(10) CONSTRAINT UX_UqTP UNIQUE, CONSTRAINT PK_UqTP PRIMARY KEY (id))", "NotModelled.DdlUniqueConstraint");
@@ -1333,9 +1334,9 @@ public sealed class DdlTests
 
         byte[] before = db.Image.Snapshot();
         // out-of-scope DDL forms stay refused by name (or ACE 3289 for DAO CHECK) without writing.
-        // Shared depth-0 empty-table ADO DROP CONSTRAINT on PK/UNIQUE/FK is recorded in evidence/r-q107-ready-gate/ddl-alter-column-and-constraint-edges-accdb-mdb (12d4695c51.a1);
-        // populated / non-last ADO DROP CONSTRAINT on PK stays refused in SchemaWriter.
-        AssertNotModelled(db, "ALTER TABLE T DROP CONSTRAINT PK_T", "NotModelled.SchemaWriter", ActionErrorSource.Ado);
+        // Shared depth-0 empty & populated ADO DROP CONSTRAINT on PK/UNIQUE/FK is recorded in r-q107 & evidence/r-q128-ddl-targeted/drop-constraint-ado-*;
+        // ADO DROP CONSTRAINT on a non-PK/non-UNIQUE plain index stays refused in SchemaWriter.
+        AssertNotModelled(db, "ALTER TABLE T DROP CONSTRAINT IX_S", "NotModelled.SchemaWriter", ActionErrorSource.Ado);
         // Populated self-referencing ALTER TABLE FK reaches SchemaWriter and refuses by name (only empty SelfB is recorded in 354891b4ce.a1).
         AssertNotModelled(db, "ALTER TABLE T ADD CONSTRAINT FK_T FOREIGN KEY (id) REFERENCES T (id)", "NotModelled.SchemaWriter");
         AssertAceError(db, "CREATE TABLE Ck (n LONG, CONSTRAINT CK_N CHECK (n > 0))", 3289);
@@ -1552,8 +1553,8 @@ public sealed class DdlTests
         AssertAceError(db, "CREATE TABLE TC (ID INTEGER, W INTEGER CHECK (W > 0))", 3290, ActionErrorSource.Database);
 
         // Unrecorded FK actions: DAO fails 3289; ADO refuses by name (NotModelled.DdlForeignKeyAction).
-        // ON DELETE CASCADE ON UPDATE CASCADE is now recorded in r-q50-jk44-ddl-vis/ddl-multi-constraint-table-*.
-        foreach (string action in new[] { "ON UPDATE CASCADE", "ON DELETE SET NULL", "ON DELETE NO ACTION", "ON DELETE SET DEFAULT", "ON DELETE RESTRICT" })
+        // ON DELETE CASCADE, standalone ON UPDATE CASCADE, and BOTH are now recorded in r-q50 & evidence/r-q128-ddl-targeted/fk-create-and-alter-ado-*.
+        foreach (string action in new[] { "ON DELETE SET NULL", "ON DELETE NO ACTION", "ON DELETE SET DEFAULT", "ON DELETE RESTRICT" })
         {
             string sql = $"CREATE TABLE BadAct (ID LONG CONSTRAINT PKB PRIMARY KEY, K LONG, CONSTRAINT FK_B FOREIGN KEY (K) REFERENCES P(ID) {action})";
             AssertAceError(db, sql, 3289, ActionErrorSource.Database);
@@ -1561,8 +1562,8 @@ public sealed class DdlTests
         }
         Assert.Equal(beforeErrors, db.Image.Snapshot());
 
-        // ALTER TABLE ADD CONSTRAINT FOREIGN KEY ... ON DELETE CASCADE, second FK to same/other parent, self-ref,
-        // 1-to-1 PK/UNIQUE-overlapping FK, Counter child FK, ADO ALTER FK, held parent table, and DROP CONSTRAINT refuse by name.
+        // Unrecorded ALTER TABLE FK shapes (ON DELETE SET NULL, unnamed ALTER FK, 1-to-1 PK/UNIQUE-overlapping FK,
+        // Counter child FK, held parent table) refuse by name without writing.
         Assert.True(ActionExecutor.Execute("CREATE TABLE P2 (ID LONG CONSTRAINT PKP2 PRIMARY KEY)", db).Succeeded);
         Assert.True(ActionExecutor.Execute("CREATE TABLE T2 (ID LONG CONSTRAINT PKT2 PRIMARY KEY, K LONG)", db).Succeeded);
         Assert.True(ActionExecutor.Execute("CREATE TABLE TAuto (ID COUNTER CONSTRAINT PKTA PRIMARY KEY, K LONG)", db).Succeeded);
@@ -1570,8 +1571,8 @@ public sealed class DdlTests
         Assert.True(ActionExecutor.Execute("INSERT INTO T2 (ID, K) VALUES (1, 999)", db).Succeeded);
         byte[] beforeRefusals = db.Image.Snapshot();
 
-        AssertNotModelled(db, "ALTER TABLE T2 ADD CONSTRAINT FK_T2_C FOREIGN KEY (K) REFERENCES P2(ID) ON DELETE CASCADE", "NotModelled.DdlForeignKeyAction", ActionErrorSource.Ado);
-        AssertNotModelled(db, "ALTER TABLE T2 ADD CONSTRAINT FK_T2_ADO FOREIGN KEY (K) REFERENCES P2(ID)", "NotModelled.DdlForeignKey", ActionErrorSource.Ado);
+        AssertNotModelled(db, "ALTER TABLE T2 ADD CONSTRAINT FK_T2_SN FOREIGN KEY (K) REFERENCES P2(ID) ON DELETE SET NULL", "NotModelled.DdlForeignKeyAction", ActionErrorSource.Ado);
+        AssertNotModelled(db, "ALTER TABLE T2 ADD FOREIGN KEY (K) REFERENCES P2(ID)", "NotModelled.DdlUnnamedConstraint", ActionErrorSource.Ado);
         // 1-to-1 PK-overlapping orphan FK (FK_T2_PK on ID) is not recorded by r-q100 (calls 155, 316 record non-PK-overlapping Long FK) -> stays refused by name.
         AssertNotModelled(db, "ALTER TABLE T2 ADD CONSTRAINT FK_T2_PK FOREIGN KEY (ID) REFERENCES P2(ID)", "NotModelled.SchemaWriter");
         AssertNotModelled(db, "ALTER TABLE TAuto ADD CONSTRAINT FK_TA_ID FOREIGN KEY (ID) REFERENCES P2(ID)", "NotModelled.DdlForeignKey");
@@ -1971,9 +1972,11 @@ public sealed class DdlTests
             AssertNotModelled(db, "CREATE UNIQUE INDEX UQ_MD ON AllIx (M DESC)", "NotModelled.DdlIndexKeyType");
             AssertNotModelled(db, "CREATE INDEX IX_AdoV ON AllIx (V)", "NotModelled.DdlIndexKeyType", ActionErrorSource.Ado);
             AssertNotModelled(db, "CREATE INDEX IX_2V ON AllIx (ID, V)", "NotModelled.DdlIndexKeyType");
-            AssertNotModelled(db, "ALTER TABLE AllIx ADD CONSTRAINT UQ_AltV UNIQUE (V)", "NotModelled.DdlIndexKeyType");
             AssertNotModelled(db, "ALTER TABLE AllIx ADD COLUMN DT DATETIME2", "NotModelled.SchemaWriter", ActionErrorSource.Ado);
             Assert.True(ActionExecutor.Execute("ALTER TABLE AllIx ADD COLUMN B BIGINT", db).Succeeded);
+            // Double ALTER TABLE ADD CONSTRAINT UNIQUE is now recorded in evidence/r-q128-ddl-targeted/unique-create-and-alter-*;
+            // BIGINT ALTER TABLE ADD CONSTRAINT UNIQUE stays refused by name.
+            AssertNotModelled(db, "ALTER TABLE AllIx ADD CONSTRAINT UQ_AltB UNIQUE (B)", "NotModelled.DdlIndexKeyType");
             // evidence/r-q104-ready-gate/dao-recordcount-fetchfailure-and-fieldtype-edges-accdb-mdb (db321fee93.a1 calls 23-24):
             // upgrading an empty ACCDB table's BigInt FCMin*Ver SingleRow LvProp via SQL ALTER ADD COLUMN DATETIME2 succeeds;
             // adding a second BIGINT after DATETIME2 stays unrecorded and refuses honestly.

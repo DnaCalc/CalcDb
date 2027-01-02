@@ -399,8 +399,14 @@ public sealed class StatisticalAggregateTests
         // Circular alias (3103)
         AssertBindAce(db13b, "SELECT Var(b) AS a, VarP(b) AS b, StDev(b) AS c, StDevP(b) AS d FROM SI WHERE id IN (2, 8)", 3103);
 
-        // Unprobed expression inside Var stays named
-        AssertBindNotModelled(db13b, "SELECT Var(v + 1) AS a FROM GA", "NotModelled.AggregateArgumentType");
+        // evidence/r-q126-order-agg-union/agg-mixed-and-edge-types-{accdb,mdb} (a47): Var(v + 1) binds as Double (7, Size 8).
+        using (BoundSelect varExprPlan = Prepare(db13b, "SELECT Var(v + 1) AS a FROM GA"))
+        {
+            Assert.Equal(7, varExprPlan.Columns[0].FieldType);
+            Assert.Equal(8, varExprPlan.Columns[0].Size);
+            using SelectCursor cur = OpenSnapshot(db13b, varExprPlan);
+            Assert.Equal(VarType.R8, ReadVariant(cur, 0).Type);
+        }
 
         // r-sql-13b/agg-stat-argument-types + r-fix-expr-sql/agg-stat-argument-types-renamed (Byte, Integer, Long, Single, Currency, Double, DateTime)
         using (BoundSelect plan = Prepare(db13b, "SELECT Var(b) AS va, VarP(b) AS vpp, StDev(b) AS sdv, StDevP(b) AS sdp FROM SI WHERE id IN (2, 8)"))

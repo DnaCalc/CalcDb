@@ -708,9 +708,11 @@ public sealed class Wave201R111EngineClosureTests
             Assert.False(mixDesc.Succeeded);
             Assert.Equal(SqlFailureKind.NotModelled, mixDesc.Failure?.Kind);
 
-            ActionOutcome mixUnique = ActionExecutor.Execute("CREATE UNIQUE INDEX UX_TC ON TNeg (TK, C)", db, options: 128);
-            Assert.False(mixUnique.Succeeded);
-            Assert.Equal(SqlFailureKind.NotModelled, mixUnique.Failure?.Kind);
+            // evidence/r-q128-ddl-targeted/unique-create-and-alter-* now records 1-3 col ascending UNIQUE over Long/Text/DateTime/Currency/Double/Guid;
+            // UNIQUE involving YesNo/Boolean remains refused by name.
+            ActionOutcome mixUniqueYn = ActionExecutor.Execute("CREATE UNIQUE INDEX UX_TYN ON TNeg (TK, YN)", db, options: 128);
+            Assert.False(mixUniqueYn.Succeeded);
+            Assert.Equal(SqlFailureKind.NotModelled, mixUniqueYn.Failure?.Kind);
 
             ActionOutcome singleYn = ActionExecutor.Execute("CREATE INDEX IX_YN ON TNeg (YN)", db, options: 128);
             Assert.False(singleYn.Succeeded);
@@ -720,9 +722,11 @@ public sealed class Wave201R111EngineClosureTests
             Assert.False(mixAdo.Succeeded);
             Assert.Equal(SqlFailureKind.NotModelled, mixAdo.Failure?.Kind);
 
-            ActionOutcome altFkNonPk = ActionExecutor.Execute("ALTER TABLE CAltN ADD CONSTRAINT FK_AltN FOREIGN KEY (PCode) REFERENCES PUqN(Code)", db, options: 128);
-            Assert.False(altFkNonPk.Succeeded);
-            Assert.Equal(SqlFailureKind.NotModelled, altFkNonPk.Failure?.Kind);
+            // evidence/r-q128-ddl-targeted/fk-create-and-alter-* now records ALTER TABLE FK targeting non-PK UNIQUE;
+            // unnamed ALTER TABLE ADD FOREIGN KEY stays refused by name.
+            ActionOutcome altFkUnnamed = ActionExecutor.Execute("ALTER TABLE CAltN ADD FOREIGN KEY (PCode) REFERENCES PUqN(Code)", db, options: 128);
+            Assert.False(altFkUnnamed.Succeeded);
+            Assert.Equal(SqlFailureKind.NotModelled, altFkUnnamed.Failure?.Kind);
         }
 
         // 3. Gate 4 LVAL & ActionExecutor negative boundaries:

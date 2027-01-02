@@ -664,6 +664,7 @@ public sealed unsafe class SortOp : IPhysicalOperator
         var keys = new List<NativeVariant>(rowCount * k);
         Dictionary<int, NativeVariant[]>? sortRawKeyCache = null;
         Dictionary<int, bool[]>? sortRawKeyIsDt2 = null;
+        Dictionary<int, bool[]>? sortRawKeyIsGuid = null;
         Dictionary<int, bool[]>? sortRowPopulated = null;
         Dictionary<int, NativeVariant[]>? sortProjectedCache = null;
         Dictionary<int, bool[]>? sortProjectedValid = null;
@@ -675,10 +676,11 @@ public sealed unsafe class SortOp : IPhysicalOperator
                 && oc < plan.ColumnList.Count
                 && host.Constants[oc].Vt == (ushort)VarType.Empty
                 && host.Reads[oc] is null
-                && Family2ExecutionHelpers.IsVolatileOrExternalColumn(plan.ColumnList[oc]))
+                && (Family2ExecutionHelpers.IsVolatileOrExternalColumn(plan.ColumnList[oc]) || plan.ColumnList[oc].ConditionalPlan is not null))
             {
                 sortRawKeyCache ??= [];
                 sortRawKeyIsDt2 ??= [];
+                sortRawKeyIsGuid ??= [];
                 sortRowPopulated ??= [];
                 sortProjectedCache ??= [];
                 sortProjectedValid ??= [];
@@ -686,6 +688,7 @@ public sealed unsafe class SortOp : IPhysicalOperator
                 {
                     sortRawKeyCache[oc] = new NativeVariant[rows.Count];
                     sortRawKeyIsDt2[oc] = new bool[rows.Count];
+                    sortRawKeyIsGuid[oc] = new bool[rows.Count];
                     sortRowPopulated[oc] = new bool[rows.Count];
                     sortProjectedCache[oc] = new NativeVariant[rows.Count];
                     sortProjectedValid[oc] = new bool[rows.Count];
@@ -697,6 +700,7 @@ public sealed unsafe class SortOp : IPhysicalOperator
             ? new SelectProjectionCoercer.ColumnEvaluatorSet(plan.ColumnList)
             : null;
         var orderKeyEvals = new ExpressionEvaluator?[k];
+        SelectProjectionCoercer.ConditionalEvaluators?[]? orderKeyCondEvals = null;
         try
         {
             for (int r = 0; r < rows.Count; r++)
@@ -709,6 +713,7 @@ public sealed unsafe class SortOp : IPhysicalOperator
                     int oc = key.OutputColumnIndex;
                     NativeVariant kv;
                     bool kvIsDt2 = false;
+                    bool kvIsGuid = false;
                     if (oc >= 0 && oc < host.Constants.Length && host.Constants[oc].Vt != (ushort)VarType.Empty)
                     {
                         kv = host.Constants[oc];
@@ -717,6 +722,7 @@ public sealed unsafe class SortOp : IPhysicalOperator
                     {
                         bool[] popArr = sortRowPopulated![oc];
                         bool[] dt2Arr = sortRawKeyIsDt2![oc];
+                        bool[] guidArr = sortRawKeyIsGuid![oc];
                         if (!popArr[r])
                         {
                             ResultColumn col = plan.ColumnList[oc];
@@ -727,10 +733,12 @@ public sealed unsafe class SortOp : IPhysicalOperator
                                 return null;
                             }
                             bool rawColDt2 = (rawFlags & ColumnSemanticFlags.ExtendedDateTime) != 0;
+                            bool rawColGuid = (rawFlags & ColumnSemanticFlags.Guid) != 0;
                             rawArr[r] = SelectValues.Copy(rawColVal);
                             dt2Arr[r] = rawColDt2;
+                            guidArr[r] = rawColGuid;
                             popArr[r] = true;
-                            if (host.TryProjectSortedColumnValue(col, oc, rawColVal, rawColDt2, out NativeVariant projected))
+                            if (host.TryProjectSortedColumnValue(col, oc, rawColVal, rawColDt2, rawColGuid, out NativeVariant projected))
                             {
                                 sortProjectedCache![oc][r] = projected;
                                 sortProjectedValid![oc][r] = true;
@@ -738,6 +746,20 @@ public sealed unsafe class SortOp : IPhysicalOperator
                         }
                         kv = rawArr[r];
                         kvIsDt2 = dt2Arr[r];
+                        kvIsGuid = guidArr[r];
+                    }
+                    else if (key.ConditionalPlan is { } keyCondPlan)
+                    {
+                        orderKeyCondEvals ??= new SelectProjectionCoercer.ConditionalEvaluators?[k];
+                        SelectProjectionCoercer.ConditionalEvaluators condEval = orderKeyCondEvals[j] ??= new SelectProjectionCoercer.ConditionalEvaluators(keyCondPlan);
+                        if (!SelectProjectionCoercer.TryEvaluateWithEvaluator(null, condEval, host, plan.Context, SqlPhase.Open, plan.Source, out kv, out ColumnSemanticFlags keyFlags, out failure))
+                        {
+                            Family2ExecutionHelpers.ClearSortCaches(sortRawKeyCache, sortProjectedCache);
+                            Family2ExecutionHelpers.ClearSlots(keys);
+                            return null;
+                        }
+                        kvIsDt2 = (keyFlags & ColumnSemanticFlags.ExtendedDateTime) != 0;
+                        kvIsGuid = (keyFlags & ColumnSemanticFlags.Guid) != 0;
                     }
                     else
                     {
@@ -751,6 +773,7 @@ public sealed unsafe class SortOp : IPhysicalOperator
                         }
                         kv = keyEval.Value;
                         kvIsDt2 = keyEval.ValueIsExtendedDateTime;
+                        kvIsGuid = keyEval.ValueIsGuid;
                     }
                     if (kvIsDt2 && !key.CoerceToText
                         && ((oc >= 0 && oc < plan.ColumnList.Count && plan.ColumnList[oc].IsDomainFunctionCall)
@@ -764,16 +787,29 @@ public sealed unsafe class SortOp : IPhysicalOperator
                             "ORDER BY over a DATETIME2 domain-function expression is not recorded");
                         return null;
                     }
-                    if (key.CoerceToText && kv.Vt is not (ushort)VarType.Null and not (ushort)VarType.Empty && (kvIsDt2 || kv.Vt != (ushort)VarType.Bstr))
+                    if (key.CoerceToText && kv.Vt is not (ushort)VarType.Null and not (ushort)VarType.Empty)
                     {
-                        if (!SelectProjectionCoercer.TryProjectValue(kv, 10, plan.Context, SqlPhase.Open, out NativeVariant asText, out failure, kvIsDt2))
+                        if (SelectProjectionCoercer.TryProjectValue(kv, 10, plan.Context, SqlPhase.Open, out NativeVariant asText, out failure, kvIsDt2, allowDomainExtendedDateTimeText: true, valueIsGuid: kvIsGuid))
+                        {
+                            keys.Add(asText);
+                        }
+                        else if (failure is not null)
                         {
                             Family2ExecutionHelpers.ClearSortCaches(sortRawKeyCache, sortProjectedCache);
                             Family2ExecutionHelpers.ClearSlots(keys);
-                            failure ??= SqlFailure.Open(SqlPhase.Open, "NotModelled.MixedOrderTypes", "ORDER BY text coercion failed");
                             return null;
                         }
-                        keys.Add(asText);
+                        else if (kv.Vt == (ushort)VarType.Bstr)
+                        {
+                            keys.Add(SelectValues.Copy(kv));
+                        }
+                        else
+                        {
+                            Family2ExecutionHelpers.ClearSortCaches(sortRawKeyCache, sortProjectedCache);
+                            Family2ExecutionHelpers.ClearSlots(keys);
+                            failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.MixedOrderTypes", "ORDER BY text coercion failed");
+                            return null;
+                        }
                     }
                     else
                     {
@@ -785,6 +821,7 @@ public sealed unsafe class SortOp : IPhysicalOperator
         finally
         {
             SelectProjectionCoercer.DisposeEvaluators(orderKeyEvals);
+            HashAggregateOp.DisposeConditionalEvaluators(orderKeyCondEvals);
         }
 
         if (k == 1 && plan.Top is null && sortRawKeyCache is null && rowCount > 0)
@@ -973,6 +1010,7 @@ public sealed unsafe class SortOp : IPhysicalOperator
         long preFallbackSpillWriteBytes = 0;
         Dictionary<int, NativeVariant[]>? sortRawKeyCache = null;
         Dictionary<int, bool[]>? sortRawKeyIsDt2 = null;
+        Dictionary<int, bool[]>? sortRawKeyIsGuid = null;
         Dictionary<int, bool[]>? sortRowPopulated = null;
         Dictionary<int, NativeVariant[]>? sortProjectedCache = null;
         Dictionary<int, bool[]>? sortProjectedValid = null;
@@ -984,10 +1022,11 @@ public sealed unsafe class SortOp : IPhysicalOperator
                 && oc < plan.ColumnList.Count
                 && host.Constants[oc].Vt == (ushort)VarType.Empty
                 && host.Reads[oc] is null
-                && Family2ExecutionHelpers.IsVolatileOrExternalColumn(plan.ColumnList[oc]))
+                && (Family2ExecutionHelpers.IsVolatileOrExternalColumn(plan.ColumnList[oc]) || plan.ColumnList[oc].ConditionalPlan is not null))
             {
                 sortRawKeyCache ??= [];
                 sortRawKeyIsDt2 ??= [];
+                sortRawKeyIsGuid ??= [];
                 sortRowPopulated ??= [];
                 sortProjectedCache ??= [];
                 sortProjectedValid ??= [];
@@ -995,6 +1034,7 @@ public sealed unsafe class SortOp : IPhysicalOperator
                 {
                     sortRawKeyCache[oc] = new NativeVariant[rows.Count];
                     sortRawKeyIsDt2[oc] = new bool[rows.Count];
+                    sortRawKeyIsGuid[oc] = new bool[rows.Count];
                     sortRowPopulated[oc] = new bool[rows.Count];
                     sortProjectedCache[oc] = new NativeVariant[rows.Count];
                     sortProjectedValid[oc] = new bool[rows.Count];
@@ -1006,6 +1046,7 @@ public sealed unsafe class SortOp : IPhysicalOperator
             ? new SelectProjectionCoercer.ColumnEvaluatorSet(plan.ColumnList)
             : null;
         var orderKeyEvals = new ExpressionEvaluator?[k];
+        SelectProjectionCoercer.ConditionalEvaluators?[]? orderKeyCondEvals = null;
         try
         {
             for (int i = 0; i < rows.Count; i++)
@@ -1035,6 +1076,7 @@ public sealed unsafe class SortOp : IPhysicalOperator
                     }
                     NativeVariant kv;
                     bool kvIsDt2 = false;
+                    bool kvIsGuid = false;
                     if (oc >= 0 && oc < host.Constants.Length && host.Constants[oc].Vt != (ushort)VarType.Empty)
                     {
                         kv = host.Constants[oc];
@@ -1043,6 +1085,7 @@ public sealed unsafe class SortOp : IPhysicalOperator
                     {
                         bool[] popArr = sortRowPopulated![oc];
                         bool[] dt2Arr = sortRawKeyIsDt2![oc];
+                        bool[] guidArr = sortRawKeyIsGuid![oc];
                         if (!popArr[i])
                         {
                             ResultColumn col = plan.ColumnList[oc];
@@ -1052,10 +1095,12 @@ public sealed unsafe class SortOp : IPhysicalOperator
                                 return null;
                             }
                             bool rawColDt2 = (rawFlags & ColumnSemanticFlags.ExtendedDateTime) != 0;
+                            bool rawColGuid = (rawFlags & ColumnSemanticFlags.Guid) != 0;
                             rawArr[i] = SelectValues.Copy(rawColVal);
                             dt2Arr[i] = rawColDt2;
+                            guidArr[i] = rawColGuid;
                             popArr[i] = true;
-                            if (host.TryProjectSortedColumnValue(col, oc, rawColVal, rawColDt2, out NativeVariant projected))
+                            if (host.TryProjectSortedColumnValue(col, oc, rawColVal, rawColDt2, rawColGuid, out NativeVariant projected))
                             {
                                 sortProjectedCache![oc][i] = projected;
                                 sortProjectedValid![oc][i] = true;
@@ -1063,6 +1108,19 @@ public sealed unsafe class SortOp : IPhysicalOperator
                         }
                         kv = rawArr[i];
                         kvIsDt2 = dt2Arr[i];
+                        kvIsGuid = guidArr[i];
+                    }
+                    else if (key.ConditionalPlan is { } keyCondPlan)
+                    {
+                        orderKeyCondEvals ??= new SelectProjectionCoercer.ConditionalEvaluators?[k];
+                        SelectProjectionCoercer.ConditionalEvaluators condEval = orderKeyCondEvals[j] ??= new SelectProjectionCoercer.ConditionalEvaluators(keyCondPlan);
+                        if (!SelectProjectionCoercer.TryEvaluateWithEvaluator(null, condEval, host, plan.Context, SqlPhase.Open, plan.Source, out kv, out ColumnSemanticFlags keyFlags, out failure))
+                        {
+                            Family2ExecutionHelpers.ClearProbe(keyRow, j);
+                            return null;
+                        }
+                        kvIsDt2 = (keyFlags & ColumnSemanticFlags.ExtendedDateTime) != 0;
+                        kvIsGuid = (keyFlags & ColumnSemanticFlags.Guid) != 0;
                     }
                     else
                     {
@@ -1075,6 +1133,7 @@ public sealed unsafe class SortOp : IPhysicalOperator
                         }
                         kv = keyEval.Value;
                         kvIsDt2 = keyEval.ValueIsExtendedDateTime;
+                        kvIsGuid = keyEval.ValueIsGuid;
                     }
                     if (kvIsDt2 && !key.CoerceToText
                         && ((oc >= 0 && oc < plan.ColumnList.Count && plan.ColumnList[oc].IsDomainFunctionCall)
@@ -1087,15 +1146,27 @@ public sealed unsafe class SortOp : IPhysicalOperator
                             "ORDER BY over a DATETIME2 domain-function expression is not recorded");
                         return null;
                     }
-                    if (key.CoerceToText && kv.Vt is not (ushort)VarType.Null and not (ushort)VarType.Empty && (kvIsDt2 || kv.Vt != (ushort)VarType.Bstr))
+                    if (key.CoerceToText && kv.Vt is not (ushort)VarType.Null and not (ushort)VarType.Empty)
                     {
-                        if (!SelectProjectionCoercer.TryProjectValue(kv, 10, plan.Context, SqlPhase.Open, out NativeVariant asText, out failure, kvIsDt2))
+                        if (SelectProjectionCoercer.TryProjectValue(kv, 10, plan.Context, SqlPhase.Open, out NativeVariant asText, out failure, kvIsDt2, allowDomainExtendedDateTimeText: true, valueIsGuid: kvIsGuid))
+                        {
+                            keyRow[j] = asText;
+                        }
+                        else if (failure is not null)
                         {
                             Family2ExecutionHelpers.ClearProbe(keyRow, j);
-                            failure ??= SqlFailure.Open(SqlPhase.Open, "NotModelled.MixedOrderTypes", "ORDER BY text coercion failed");
                             return null;
                         }
-                        keyRow[j] = asText;
+                        else if (kv.Vt == (ushort)VarType.Bstr)
+                        {
+                            keyRow[j] = SelectValues.Copy(kv);
+                        }
+                        else
+                        {
+                            Family2ExecutionHelpers.ClearProbe(keyRow, j);
+                            failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.MixedOrderTypes", "ORDER BY text coercion failed");
+                            return null;
+                        }
                     }
                     else
                     {
@@ -1418,6 +1489,7 @@ public sealed unsafe class SortOp : IPhysicalOperator
         finally
         {
             SelectProjectionCoercer.DisposeEvaluators(orderKeyEvals);
+            HashAggregateOp.DisposeConditionalEvaluators(orderKeyCondEvals);
             Family2ExecutionHelpers.ClearSortCaches(sortRawKeyCache, sortProjectedCache);
             sorter.Dispose();
             if (firstKeyRow is not null)

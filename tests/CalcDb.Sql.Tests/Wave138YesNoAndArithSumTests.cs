@@ -331,10 +331,6 @@ public sealed class Wave138YesNoAndArithSumTests
     [InlineData("SELECT Sum(1 - SSingle) AS v FROM LineItems")]
     [InlineData("SELECT Sum(1 - Qty) AS v FROM LineItems")]
     [InlineData("SELECT Sum(Fee - 1) AS v FROM LineItems")]
-    [InlineData("SELECT First(1 - Discount) AS v FROM LineItems")]
-    [InlineData("SELECT Last(SShort - 1) AS v FROM LineItems")]
-    [InlineData("SELECT Var(1 - Discount) AS v FROM LineItems")]
-    [InlineData("SELECT StDev(SShort - 1) AS v FROM LineItems")]
     public void Unrecorded_aggregates_over_arithmetic_stay_NotModelled_AggregateArgumentType(string sql)
     {
         using var db = CreateLineItemsFixture();
@@ -342,6 +338,20 @@ public sealed class Wave138YesNoAndArithSumTests
         Assert.Null(plan);
         Assert.NotNull(bindFail);
         Assert.Equal("NotModelled.AggregateArgumentType", bindFail!.NotModelled);
+    }
+
+    [Theory]
+    [InlineData("SELECT First(1 - Discount) AS v FROM LineItems", 7)]
+    [InlineData("SELECT Last(SShort - 1) AS v FROM LineItems", 4)]
+    [InlineData("SELECT Var(1 - Discount) AS v FROM LineItems", 7)]
+    [InlineData("SELECT StDev(SShort - 1) AS v FROM LineItems", 7)]
+    public void R_q126_expression_aggregates_bind_with_unified_static_type(string sql, int expectedType)
+    {
+        // evidence/r-q126-order-agg-union/agg-mixed-and-edge-types-{accdb,mdb} (a47..a49).
+        using var db = CreateLineItemsFixture();
+        using BoundSelect? plan = BoundSelect.Prepare(sql, db, out SqlFailure? bindFail);
+        Assert.Null(bindFail);
+        Assert.Equal(expectedType, plan!.Columns[0].FieldType);
     }
 
     private static WritableSqlFixture CreateLineItemsFixture()

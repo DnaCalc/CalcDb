@@ -116,9 +116,10 @@ public sealed unsafe class Wave193R105DateTimeDdlAndCompositeIndexSeekTests
         Assert.False(adoDtPk.Succeeded);
         Assert.Equal("NotModelled.DdlPrimaryKeyShape", adoDtPk.Failure?.NotModelled);
 
-        // Unrecorded unnamed DateTime UNIQUE in CREATE TABLE -> NotModelled.DdlUniqueConstraint
+        // Unnamed DateTime UNIQUE in CREATE TABLE is now recorded in evidence/r-q128-ddl-targeted/unique-create-and-alter-* (TUqDateAnon);
+        // unrecorded unnamed Single UNIQUE in CREATE TABLE -> NotModelled.DdlUniqueConstraint
         ActionOutcome unnamedUq = DdlExecutor.Execute(
-            "CREATE TABLE BadDt4 (ID LONG CONSTRAINT PK_BadDt4 PRIMARY KEY, D DATETIME UNIQUE)",
+            "CREATE TABLE BadDt4 (ID LONG CONSTRAINT PK_BadDt4 PRIMARY KEY, S SINGLE UNIQUE)",
             db,
             options: DbFailOnError,
             source: ActionErrorSource.Database);

@@ -630,6 +630,34 @@ public static unsafe class RelationalHash
         if (vt == VarType.Decimal)
         {
             decimal d = OwnedVariant.ReadDecimal(value).ToDecimal();
+            double asDouble = (double)d;
+            if (RelationalOrder.CompareDecimalToDouble(d, asDouble) == 0)
+            {
+                // Exact IEEE-754 double (includes 0m -> +0.0 and all integers <= 2^53): hash in double domain.
+                ulong bits = unchecked((ulong)BitConverter.DoubleToInt64Bits(asDouble));
+                hash = Mix64(seed ^ bits ^ 0x2D358DCCAA6C78A5UL);
+                return true;
+            }
+            if (d >= long.MinValue && d <= long.MaxValue && decimal.Truncate(d) == d)
+            {
+                // Exact Int64 outside double precision: hash in Int64 domain.
+                long intFromDec = (long)d;
+                hash = Mix64(seed ^ unchecked((ulong)intFromDec) ^ 0x4B8F9A21C3E7D605UL);
+                return true;
+            }
+            const decimal MinCurrency = -922337203685477.5808m;
+            const decimal MaxCurrency = 922337203685477.5807m;
+            if (d >= MinCurrency && d <= MaxCurrency)
+            {
+                decimal scaled = d * 10_000m;
+                if (decimal.Truncate(scaled) == scaled)
+                {
+                    // Exact Currency outside double precision: hash in Currency domain.
+                    long cyFromDec = decimal.ToOACurrency(d);
+                    hash = Mix64(seed ^ unchecked((ulong)cyFromDec) ^ 0x7F3A1C9E5B2D8411UL);
+                    return true;
+                }
+            }
             decimal norm = d == 0m ? 0m : d / 1.0000000000000000000000000000m;
             DecimalValue dv = DecimalValue.FromDecimal(norm);
             Span<byte> buf = stackalloc byte[14];

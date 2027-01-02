@@ -449,13 +449,15 @@ public sealed class Wave188R100DdlAndR99RollbackTests
             Assert.Equal(snap, excl.Image.Snapshot());
         }
 
-        // Finding 5: shared Jet 4 MDB non-last DROP INDEX on PRIMARY KEY stays refused by name.
+        // Finding 5: shared Jet 4 MDB non-last DROP CONSTRAINT on PK/UNIQUE is now recorded in evidence/r-q128-ddl-targeted/drop-constraint-*-mdb;
+        // shared Jet 4 MDB non-last DROP INDEX on a plain non-unique index stays refused by name.
         using (var mdbPk = new WritableSqlFixture(emptyMdb))
         {
-            AssertOk(ActionExecutor.Execute("CREATE TABLE TPk (ID LONG CONSTRAINT PK_TPk PRIMARY KEY, X LONG)", mdbPk));
+            AssertOk(ActionExecutor.Execute("CREATE TABLE TPk (ID LONG CONSTRAINT PK_TPk PRIMARY KEY, X LONG, Y LONG)", mdbPk));
             AssertOk(ActionExecutor.Execute("CREATE INDEX IX_X ON TPk (X)", mdbPk));
+            AssertOk(ActionExecutor.Execute("CREATE INDEX IX_Y ON TPk (Y)", mdbPk));
             byte[] snap = mdbPk.Image.Snapshot();
-            Assert.Equal("NotModelled.SchemaWriter", ActionExecutor.Execute("ALTER TABLE TPk DROP CONSTRAINT PK_TPk", mdbPk).Failure?.NotModelled);
+            Assert.Equal("NotModelled.SchemaWriter", ActionExecutor.Execute("DROP INDEX IX_X ON TPk", mdbPk).Failure?.NotModelled);
             Assert.Equal(snap, mdbPk.Image.Snapshot());
         }
 

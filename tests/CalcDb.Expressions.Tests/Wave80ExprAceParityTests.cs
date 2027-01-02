@@ -133,22 +133,15 @@ public sealed unsafe class Wave80ExprAceParityTests
             Assert.Equal($"Undefined function '{fnName}' in expression.", qf.Message);
         }
 
-        // evidence/r-q93-ready-gate/expr-financial-math-bitexact-and-notmodelled-accdb (b4ce3ced09.a1 calls 145..146):
-        // COALESCE and SQRT in FindFirst fail 3072 "Unknown function name"; remaining 42 unprobed names stay NotModelled.Function.
+        // evidence/r-q93-ready-gate & evidence/r-q129-expr-funcs/func-availability-contexts-{accdb,mdb}
+        // (FindFirst UPPER/GETDATE/NoSuchFunc/TotallyUnknownFn): unknown functions in FindFirst fail 3072 "Unknown function name".
         using (BoundExpression? f = BoundExpression.Compile(exprText, new EmptySchema(), FindContext(), out ExpressionFailure? ff))
         {
             Assert.Null(f);
             Assert.NotNull(ff);
-            if (fnName is "COALESCE" or "SQRT")
-            {
-                Assert.False(ff!.IsNotModelled, ff.ToString());
-                Assert.Equal(3072, ff.Number);
-                Assert.Equal(ExpressionMessages.UnknownFunction, ff.Message);
-            }
-            else
-            {
-                Assert.Equal("NotModelled.Function", ff!.NotModelled);
-            }
+            Assert.False(ff!.IsNotModelled, ff.ToString());
+            Assert.Equal(3072, ff.Number);
+            Assert.Equal(ExpressionMessages.UnknownFunction, ff.Message);
         }
     }
 

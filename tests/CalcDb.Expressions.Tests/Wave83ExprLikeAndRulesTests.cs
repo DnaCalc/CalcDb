@@ -272,11 +272,11 @@ public sealed unsafe class Wave83ExprLikeAndRulesTests
         Assert.Null(binder.BindFieldRule(SimpleTable(), SimpleTable().Columns[1], "ALIKE 'Q%'", out string? ruleAlikeNa));
         Assert.StartsWith("NotModelled.Alike", ruleAlikeNa, StringComparison.Ordinal);
 
-        // Unrecorded WHERE predicate zero-spelling ('0.0') and Double (1.5e0) stay refused NotModelled.PredicateValue.
+        // evidence/r-q129-expr-funcs/scalar-bool-date-coercions-{accdb,mdb} (bl_eq_0d0, bl_w_eq_0d0):
+        // '0.0' is truthy (only exact '0' is falsy), while bare Double (CDbl(1.5)) stays NotModelled.PredicateValue.
         using (BoundExpression? z0 = BoundExpression.Compile("'0.0'", schema, QueryContext(), out _))
         {
-            Assert.Equal(RowTest.Failed, z0!.Test(EmptyExpressionRow.Instance));
-            Assert.StartsWith("NotModelled.PredicateValue", z0.LastFailure?.ToString(), StringComparison.Ordinal);
+            Assert.Equal(RowTest.Match, z0!.Test(EmptyExpressionRow.Instance));
         }
         using (BoundExpression? dbl = BoundExpression.Compile("CDbl(1.5)", schema, QueryContext(), out _))
         {

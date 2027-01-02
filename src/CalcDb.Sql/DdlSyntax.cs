@@ -1705,11 +1705,8 @@ public static class DdlParser
                     return false;
                 }
             }
-            if (onUpdateCascade && !onDeleteCascade)
-            {
-                failure = Open("NotModelled.DdlForeignKeyAction", "FOREIGN KEY ON UPDATE CASCADE without ON DELETE CASCADE is not recorded (r-q50-jk44-ddl-vis/ddl-multi-constraint-table-* records ON DELETE CASCADE ON UPDATE CASCADE)");
-                return false;
-            }
+            // evidence/r-q50-jk44-ddl-vis/ddl-multi-constraint-table-* (BOTH CASCADE),
+            // evidence/r-q128-ddl-targeted/fk-create-and-alter-ado-{accdb,mdb} (TFkUpdCasc, FK_CE_DateUpd, FK_CP_PkUpd: standalone ON UPDATE CASCADE).
             failure = null;
             return true;
         }

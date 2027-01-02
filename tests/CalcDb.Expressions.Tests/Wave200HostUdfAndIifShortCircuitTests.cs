@@ -247,12 +247,14 @@ public sealed class Wave200HostUdfAndIifShortCircuitTests
             Assert.Contains("Unknown function 'CalcDbCheck'", ruleFail.Message, StringComparison.Ordinal);
         }
 
-        // Gate 4 Finding 1: unregistered uninventored function on AccessHostedDao DefaultValue preserves NotModelled.Function.
+        // evidence/r-q129-expr-funcs/func-availability-contexts-{accdb,mdb} (dv_unknown):
+        // unregistered uninventored functions on DefaultValue fail ACE 3388 ("Unknown function ...").
         using (BoundExpression? bUnreg = BoundExpression.Compile("TotallyUninventoredFn(1)", new EmptySchema(), defaultCtx, hostedDao, out ExpressionFailure? unregFail))
         {
             Assert.Null(bUnreg);
             Assert.NotNull(unregFail);
-            Assert.Equal("NotModelled.Function", unregFail!.NotModelled);
+            Assert.False(unregFail!.IsNotModelled);
+            Assert.Equal(3388, unregFail.Number);
         }
 
         // Gate 4 Finding 1: OptInDnaHost continues to admit registered DNA UDFs in DefaultValue and ValidationRule.

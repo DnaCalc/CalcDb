@@ -285,8 +285,12 @@ public sealed class Wave160Track2R90GroupByAndRparFoldTests
         List<string[]> foiTop2 = ReadAllColumnsFormatted(foldDb, "SELECT TOP 2 g, Sum(d) AS s FROM (SELECT g, d FROM FOI ORDER BY id DESC) GROUP BY g ORDER BY g", ResultKind.Snapshot);
         Assert.Equal(foiDynaset.Take(2).Select(static r => (r[0], r[1])).ToArray(), foiTop2.Select(static r => (r[0], r[1])).ToArray());
 
-        // Min/Max over computed Double derived expression (non-base column) stays refused.
-        AssertBindNotModelled(foldDb, "SELECT Min(d2) AS mn FROM (SELECT d + 0 AS d2 FROM FO)", "NotModelled.AggregateArgumentType");
+        // evidence/r-q126-order-agg-union/agg-mixed-and-edge-types-{accdb,mdb} (a50): Min over computed Double derived expression binds as Double (7).
+        using (BoundSelect? minD2 = BoundSelect.Prepare("SELECT Min(d2) AS mn FROM (SELECT d + 0 AS d2 FROM FO)", foldDb, out SqlFailure? minD2Fail))
+        {
+            Assert.Null(minD2Fail);
+            Assert.Equal(7, minD2!.Columns[0].FieldType);
+        }
         // Book v1.3 RC-66: join aggregates (Var, First, RIGHT JOIN, Dynaset) execute deterministically with finite numeric values.
         string[] varRow = Assert.Single(ReadAllColumnsFormatted(foldDb, "SELECT Var(a.d) AS v FROM FOI AS a INNER JOIN FOV AS b ON a.g = b.g", ResultKind.Snapshot));
         Assert.True(double.TryParse(varRow[0], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double varVal) && double.IsFinite(varVal) && varVal >= 0.0);
@@ -306,10 +310,27 @@ public sealed class Wave160Track2R90GroupByAndRparFoldTests
         AssertJoinOrderedCount(orderDb, "SELECT JL.id, JR.rid FROM JL INNER JOIN JR ON JL.k = JR.k ORDER BY JL.k", ResultKind.Dynaset, expectedMinRows: 16);
 
         var errDb = new SqlFixture(Par1ErrorSha);
-        // Derived UNION ALL under TOP PERCENT, TOP with outer ORDER BY, or TOP reaching arm 2 bad row stays refused.
-        AssertOpenNotModelled(errDb, "SELECT TOP 5 PERCENT v FROM (SELECT id AS v FROM ER WHERE id < 50 UNION ALL SELECT CLng(tx) AS v FROM ER)", "NotModelled.UnionAllRowFailure");
-        AssertOpenNotModelled(errDb, "SELECT TOP 5 v FROM (SELECT id AS v FROM ER WHERE id < 50 UNION ALL SELECT CLng(tx) AS v FROM ER) ORDER BY v", "NotModelled.UnionAllRowFailure");
-        AssertOpenNotModelled(errDb, "SELECT TOP 120 v FROM (SELECT id AS v FROM ER WHERE id < 50 UNION ALL SELECT CLng(tx) AS v FROM ER)", "NotModelled.UnionAllRowFailure");
+        // evidence/r-q126-order-agg-union/union-all-row-failures-{accdb,mdb} (f18..f27):
+        // TOP PERCENT & ORDER BY materialize eagerly (ACE 3071/3464), while unordered TOP 120 opens and delivers ACE 3071 on MoveNext.
+        using (BoundSelect? pPct = BoundSelect.Prepare("SELECT TOP 5 PERCENT v FROM (SELECT id AS v FROM ER WHERE id < 50 UNION ALL SELECT CLng(tx) AS v FROM ER)", errDb, out SqlFailure? bfPct))
+        {
+            Assert.Null(bfPct);
+            Assert.Null(SelectCursor.Open(pPct!, errDb, ResultKind.Snapshot, out SqlFailure? ofPct));
+            Assert.Equal(3071, ofPct?.Number);
+        }
+        using (BoundSelect? pOrd = BoundSelect.Prepare("SELECT TOP 5 v FROM (SELECT id AS v FROM ER WHERE id < 50 UNION ALL SELECT CLng(tx) AS v FROM ER) ORDER BY v", errDb, out SqlFailure? bfOrd))
+        {
+            Assert.Null(bfOrd);
+            Assert.Null(SelectCursor.Open(pOrd!, errDb, ResultKind.Snapshot, out SqlFailure? ofOrd));
+            Assert.Equal(3071, ofOrd?.Number);
+        }
+        using (BoundSelect? p120 = BoundSelect.Prepare("SELECT TOP 120 v FROM (SELECT id AS v FROM ER WHERE id < 50 UNION ALL SELECT CLng(tx) AS v FROM ER)", errDb, out SqlFailure? bf120))
+        {
+            Assert.Null(bf120);
+            using SelectCursor? cur120 = SelectCursor.Open(p120!, errDb, ResultKind.Snapshot, out SqlFailure? of120);
+            Assert.Null(of120);
+            Assert.NotNull(cur120);
+        }
     }
 
     private static List<string[]> ExtractCursorRows(IReadOnlyList<InvokeEvent> invokes, int startIndex, string rsHandle)

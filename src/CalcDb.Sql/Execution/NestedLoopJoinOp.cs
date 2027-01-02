@@ -344,17 +344,9 @@ public sealed class NestedLoopJoinOp : IPhysicalOperator
 
             if (_outerMatchCount == 0 && isOuterPreserving)
             {
-                if (_preservedFilter is not null)
-                {
-                    // evidence/r-q76-lab-ready-gate/having-without-groupby-and-join-on-conjuncts (60c3603df0.a1 calls 47-48):
-                    // no unmatched preserved-side row passed c.City = 'Paris' in the fixture, so pre-filter vs inner-join demotion is undecided.
-                    failure = SqlFailure.Open(
-                        SqlPhase.Open,
-                        "NotModelled.OuterJoinPreservedSideOnPredicate",
-                        "a preserved-side row passing a LEFT JOIN preserved-side ON predicate with zero inner matches is not recorded (pre-filter vs inner-join demotion is undecided)");
-                    row = default;
-                    return PullStatus.Failure;
-                }
+                // evidence/r-q125-sql-clauses/outer-join-preserved-on-{accdb,mdb} (p06..p14, p16, p19, p20):
+                // a preserved-side row passing PreservedOnFilter with zero inner matches is preserved with NULLs
+                // on the non-preserved side (pre-filter semantics, not inner-join demotion).
                 _emittedCount++;
                 row = PhysicalRow.FromTuple((RowId?[])finishedOuter.Clone(), _orderToken++);
                 return PullStatus.Row;

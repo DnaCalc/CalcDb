@@ -102,10 +102,20 @@ public sealed unsafe class Wave82ExprAceParityTests
         Assert.Equal((ushort)VarType.I2, scAa3.Value.Vt);
         Assert.Equal((short)0, (short)scAa3.Value.Int64);
 
-        // Neighbours > 3 stay refused by name.
-        foreach (string openExpr in new[] { "InStr(1, 'ABC', 'b', 4)", "Replace('aaa', 'a', 'b', 1, -1, 4)", "StrComp('a', 'b', 4)" })
+        // evidence/r-q129-expr-funcs/info-instr-replace-bounds-{accdb,mdb} (is_cmp4, rp_cmp4):
+        // compare = 4 uses text compare in InStr and Replace; StrComp(..., 4) stays NotModelled.Scalar.TextCompareMode.
+        using (BoundExpression is4 = Bind("InStr(1, 'ABC', 'b', 4)", ctx))
         {
-            using BoundExpression refused = Bind(openExpr, ctx);
+            Assert.True(is4.Evaluate(EmptyRow.Instance), is4.LastFailure?.ToString());
+            Assert.Equal(2, (int)is4.Value.Int64);
+        }
+        using (BoundExpression rp4 = Bind("Replace('AaA', 'a', 'b', 1, -1, 4)", ctx))
+        {
+            Assert.True(rp4.Evaluate(EmptyRow.Instance), rp4.LastFailure?.ToString());
+            Assert.Equal("bbb", Bstrs.Chars(rp4.Value.Pointer).ToString());
+        }
+        using (BoundExpression refused = Bind("StrComp('a', 'b', 4)", ctx))
+        {
             Assert.False(refused.Evaluate(EmptyRow.Instance));
             Assert.Equal("NotModelled.Scalar.TextCompareMode", refused.LastFailure?.NotModelled);
         }
@@ -153,12 +163,14 @@ public sealed unsafe class Wave82ExprAceParityTests
         Assert.False(mid3NullStart.Evaluate(EmptyRow.Instance));
         Assert.Equal(3464, mid3NullStart.LastFailure!.Number);
 
-        // Unrecorded Mid(Null, Null), Mid('abcd', Null, Null), and non-Bstr Mid(123, Null) stay NotModelled.Scalar.NullArgument.
-        foreach (string unrecorded in new[] { "Mid(Null, Null)", "Mid('abcd', Null, Null)", "Mid(123, Null)" })
+        // evidence/r-q129-expr-funcs/scalar-decimal-and-null-args-{accdb,mdb} (na_mid_nn, na_mid_ann, na_mid_numn):
+        // Mid(Null, Null), Mid('abcd', Null, Null), and Mid(123, Null) all fail ACE 3464.
+        foreach (string nullStartExpr in new[] { "Mid(Null, Null)", "Mid('abcd', Null, Null)", "Mid(123, Null)" })
         {
-            using BoundExpression open = Bind(unrecorded);
-            Assert.False(open.Evaluate(EmptyRow.Instance));
-            Assert.Equal("NotModelled.Scalar.NullArgument", open.LastFailure?.NotModelled);
+            using BoundExpression failed = Bind(nullStartExpr);
+            Assert.False(failed.Evaluate(EmptyRow.Instance));
+            Assert.False(failed.LastFailure!.IsNotModelled);
+            Assert.Equal(3464, failed.LastFailure.Number);
         }
     }
 

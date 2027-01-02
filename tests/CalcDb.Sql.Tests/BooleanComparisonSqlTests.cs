@@ -159,16 +159,17 @@ public sealed class BooleanComparisonSqlTests(ITestOutputHelper output)
         string sha = record.Capture!.Events.OfType<FilesEvent>().First().Files.Single().Sha256!;
         var db = new SqlFixture(sha);
 
-        // Unrecorded neighbour: declared Bit parameter compared with non-Boolean number stays NotModelled.BooleanComparison.
+        // Sealed in r-q129-expr-funcs/scalar-bool-date-coercions-{accdb,mdb} (bp_eq_1):
+        // declared Bit parameter (True = -1) compared with 1 evaluates to False (0).
         using (BoundSelect? plan = BoundSelect.Prepare("PARAMETERS pY Bit; SELECT pY = 1 AS r FROM One", db, out SqlFailure? bindFail))
         {
             Assert.True(plan is not null, bindFail?.ToString());
             var paramVal = new NativeVariant { Vt = (ushort)VarType.Bool, Int64 = 0xFFFF };
             using SelectCursor? rs = SelectCursor.Open(plan!, db, ResultKind.Snapshot, [paramVal], out SqlFailure? openFail);
-            Assert.Null(rs);
-            Assert.NotNull(openFail);
-            Assert.True(openFail!.IsNotModelled);
-            Assert.Contains("BooleanComparison", openFail.NotModelled, StringComparison.Ordinal);
+            Assert.True(rs is not null, openFail?.ToString());
+            Assert.True(rs!.Read(0, out NativeVariant val, out SqlFailure? readFail), readFail?.ToString());
+            Assert.Equal((ushort)VarType.I2, val.Vt);
+            Assert.Equal(0, (short)val.Int64);
         }
 
         // Boolean parameter vs Boolean literal admits (matches r-oledb-odbc Y = pY).
@@ -192,7 +193,8 @@ public sealed class BooleanComparisonSqlTests(ITestOutputHelper output)
         Assert.True(DdlExecutor.Execute("CREATE TABLE B (ID LONG CONSTRAINT PK PRIMARY KEY, Y YESNO, S TEXT(20))", db, options: 128).Succeeded);
         Assert.True(ActionExecutor.Execute("INSERT INTO B VALUES (1, True, 'x')", db, options: 128).Succeeded);
 
-        // Derived-table and UNION Boolean columns (both stored YESNO and computed (ID = 1)) are unrecorded and refuse by name.
+        // Sealed in r-q129-expr-funcs/scalar-bool-date-coercions-{accdb,mdb} (bd_txt_eq):
+        // derived-table and UNION Boolean compared with text ('x') fails type mismatch (ACE 3464 / WhereFailureAtOpen).
         foreach (string derivedSql in new[]
         {
             "SELECT b FROM (SELECT Y AS b FROM B) WHERE b = 'x'",
@@ -205,16 +207,17 @@ public sealed class BooleanComparisonSqlTests(ITestOutputHelper output)
             using SelectCursor? rs = SelectCursor.Open(plan!, db, ResultKind.Snapshot, null, out SqlFailure? openFail);
             Assert.Null(rs);
             Assert.NotNull(openFail);
-            Assert.Equal("NotModelled.Scalar.BooleanComparison", openFail!.NotModelled);
         }
 
-        // Only CInt(-1)/CInt(0) = text stringifies; CInt(5) = '5' refuses by name; other VT_I2 functions (Sgn, StrComp, IIf, Asc) keep 3464.
+        // Sealed in r-q129-expr-funcs/scalar-bool-date-coercions-{accdb,mdb} (ci_5_eq): CInt(5) = '5' evaluates to VT_I2 -1 (True).
         using (BoundSelect? plan = BoundSelect.Prepare("SELECT CInt(5) = '5' AS r FROM B", db, out SqlFailure? bindFail))
         {
             Assert.True(plan is not null, bindFail?.ToString());
             using SelectCursor? rs = SelectCursor.Open(plan!, db, ResultKind.Snapshot, null, out SqlFailure? openFail);
-            Assert.Null(rs);
-            Assert.Equal("NotModelled.Scalar.BooleanComparison", openFail!.NotModelled);
+            Assert.True(rs is not null, openFail?.ToString());
+            Assert.True(rs!.Read(0, out NativeVariant v, out SqlFailure? readFail), readFail?.ToString());
+            Assert.Equal((ushort)VarType.I2, v.Vt);
+            Assert.Equal(-1, (short)v.Int64);
         }
         foreach (string nonCIntSql in new[]
         {

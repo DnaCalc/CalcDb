@@ -204,6 +204,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         _plan.Where is { } where ? (_whereEvaluator ??= where.CreateEvaluator()) : null;
     private readonly int _derivedWidth;
     private readonly List<NativeVariant[]>?[]? _joinedDerived;
+    private readonly List<RowId?>?[]? _joinedDerivedBaseRowIds;
     private readonly long[]? _joinedDerivedRow;
     private readonly List<NativeVariant> _complexSlots;
     private readonly int _complexWidth;
@@ -213,6 +214,9 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
     private readonly string? _populationOpenName;
     private readonly string? _populationOpenDetail;
     private readonly Dictionary<int, SqlFailure>? _unionRowMoveFailures;
+    private readonly Dictionary<int, UnionRowFailureDetail>? _unionRowFailureDetails;
+    private readonly Dictionary<(int Row, int Col), SqlFailure>? _unionCellReadFailures;
+    private int? _unionObservedPrefixCount;
     private SqlFailure? _stickyFetchFailure;
     private SqlFailure? _lastPausedWhereFailure;
     private bool _reachedEnd;
@@ -242,6 +246,10 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
     internal RowReader PrimaryReader => _readers[0]!;
     internal bool SkipDeletedRows => _skipDeletedRows;
     internal bool IsSubquery => _isSubquery;
+    internal SqlFailure? CurrentUnionRowMoveFailure =>
+        _unionRowMoveFailures is not null && _position.Current is int cur && _unionRowMoveFailures.TryGetValue(cur, out SqlFailure? f) ? f : null;
+    internal UnionRowFailureDetail? CurrentUnionRowFailureDetail =>
+        _unionRowFailureDetails is not null && _position.Current is int cur && _unionRowFailureDetails.TryGetValue(cur, out UnionRowFailureDetail? d) ? d : null;
     internal bool HasLivePlanTracker => _planTracker is not null;
     internal List<(NativeVariant[] Values, ColumnSemanticFlags[]? Flags)>? MaterializedRows => _materializedRows;
 
@@ -421,6 +429,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         _derivedSlots = prepared.DerivedSlots;
         _derivedWidth = prepared.DerivedWidth;
         _joinedDerived = prepared.JoinedDerived;
+        _joinedDerivedBaseRowIds = prepared.JoinedDerivedBaseRowIds;
         _joinedDerivedRow = prepared.JoinedDerived is null ? null : new long[readers.Length];
         if (_joinedDerivedRow is not null)
         {
@@ -434,6 +443,8 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         _populationOpenName = prepared.PopulationOpenName;
         _populationOpenDetail = prepared.PopulationOpenDetail;
         _unionRowMoveFailures = prepared.UnionRowMoveFailures;
+        _unionRowFailureDetails = prepared.UnionRowFailureDetails;
+        _unionCellReadFailures = prepared.UnionCellReadFailures;
         Updatable = plan.TryUpdatable(kind, out string? updatableOpen);
         UpdatableOpen = updatableOpen;
         bool forwardOnly = kind == ResultKind.ForwardOnly;
@@ -516,6 +527,20 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         }
         ResultRow row = _store[ordinal];
         Stand(row);
+        if ((uint)sourceIndex < (uint)_plan.Sources.Count && _plan.Sources[sourceIndex].Subquery is not null)
+        {
+            if (_readers.Length > 1)
+            {
+                long dIdx = _joinedDerivedRow is not null ? _joinedDerivedRow[sourceIndex] : -1;
+                List<RowId?>? baseIds = _joinedDerivedBaseRowIds?[sourceIndex];
+                rowId = dIdx >= 0 && baseIds is not null && dIdx < baseIds.Count ? baseIds[(int)dIdx] : null;
+            }
+            else
+            {
+                rowId = sourceIndex == 0 && row.Root != default ? row.Root : null;
+            }
+            return true;
+        }
         if (row.Tuple >= 0 && _readers.Length > 1)
         {
             rowId = _tuples[(row.Tuple * _readers.Length) + sourceIndex];
@@ -527,8 +552,62 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         return true;
     }
 
+    /// <summary>
+    /// Resolves the current row's base <see cref="RowId"/> for source slot <c>0</c> without decoding any column bytes
+    /// or allocating managed memory (<c>W225B</c>).
+    /// </summary>
+    public bool TryStandCurrentRowId(out RowId rowId) => TryStandCurrentRowId(0, out rowId);
+
+    /// <summary>
+    /// Resolves the current row's base <see cref="RowId"/> for <paramref name="sourceIndex"/> directly from the
+    /// cursor's positioned <see cref="ResultRow"/> / tuple table without decoding any column bytes or allocating
+    /// managed memory (<c>W225B</c>). Returns <c>false</c> when disposed, at BOF/EOF/empty, <paramref name="sourceIndex"/>
+    /// is out of range, the query has no base <see cref="RowId"/> at that slot (aggregate, UNION, crosstab, derived
+    /// table, FROM-less scalar), or the slot is NULL-extended in an outer join.
+    /// </summary>
+    public bool TryStandCurrentRowId(int sourceIndex, out RowId rowId)
+    {
+        rowId = default;
+        if (_disposed
+            || _position.Tag != PositionTag.At
+            || _position.Current is not int ordinal
+            || _plan.IsUnion
+            || _plan.IsCrosstab
+            || _plan.Grouped
+            || (uint)sourceIndex >= (uint)_plan.Sources.Count
+            || _plan.Sources[sourceIndex].Subquery is not null)
+        {
+            return false;
+        }
+        ResultRow row = _store[ordinal];
+        if (row.Group >= 0)
+        {
+            return false;
+        }
+        if (row.Tuple < 0 || (row.Root != default && _plan.Sources.Count == 1))
+        {
+            if (sourceIndex != 0 || row.Root == default)
+            {
+                return false;
+            }
+            rowId = row.Root;
+            return true;
+        }
+        if (_readers.Length == 0 || (uint)sourceIndex >= (uint)_readers.Length)
+        {
+            return false;
+        }
+        int tupleSlot = (row.Tuple * _readers.Length) + sourceIndex;
+        if ((uint)tupleSlot >= (uint)_tuples.Count || _tuples[tupleSlot] is not { } id || id == default)
+        {
+            return false;
+        }
+        rowId = id;
+        return true;
+    }
+
     /// <summary>The occurrences populated so far (CUR-POP).</summary>
-    public long RecordCount => _store.ObservedCount;
+    public long RecordCount => _unionObservedPrefixCount ?? _store.ObservedCount;
 
     /// <summary>True when this cursor represents a FROM-less scalar SELECT whose DAO RecordCount reports -1 at BOF/EOF.</summary>
     public bool IsNoFromScalar => _populationMode == PopulationMode.NoFromScalar;
@@ -545,6 +624,15 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
     /// </summary>
     public bool TryRecordCount(out long count, out string? openName, out string? openDetail)
     {
+        if (_unionObservedPrefixCount is int unionPrefix)
+        {
+            // evidence/r-q126-order-agg-union/union-all-row-failures-{accdb,mdb} (f28..f30):
+            // after MoveLast stops on a failing UNION ALL row, RecordCount reports the good prefix count.
+            count = unionPrefix;
+            openName = null;
+            openDetail = null;
+            return true;
+        }
         if ((_stickyFetchFailure ?? FetchFailure ?? _lastPausedWhereFailure) is { } fetch)
         {
             count = 0;
@@ -792,11 +880,8 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.NestedTransactionSelect", $"SELECT {kind} open at transaction depth {actionDb.Workspace.Depth} (> {TransactionCoordinator.MaxWriteDepth}) is not recorded");
             return null;
         }
-        if ((plan.HasForeignParameterMarker || plan.HasNonWhereQuestionParameterMarker) && parameters is not null)
-        {
-            failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.ParameterMarker", "supplying parameter values to a foreign parameter marker (@/:) or non-WHERE positional marker (?) is not recorded (evidence/r-def-expr-sql/sql-foreign-identifier-quoting, evidence/r-q102-ready-gate/querydef-mvf-join-delimited-and-params-accdb)");
-            return null;
-        }
+        // evidence/r-q129-expr-funcs/param-markers-contexts-{accdb,mdb} (qd_sel_at..qd_in_q):
+        // supplying parameter values to foreign (@/:) and non-WHERE positional (?) markers opens and projects normally.
         int missing = 0;
         for (int i = 0; i < plan.Parameters.Count; i++)
         {
@@ -951,6 +1036,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             && plan.Grouped
             && plan.Keys.Count == 0
             && plan.Having is null
+            && plan.HavingPreFilter is null
             && plan.ComplexExpansionList.Count == 0
             && plan.Aggregates.Count == 1
             && plan.Parameters.Count == 0
@@ -1070,11 +1156,8 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             failure = unionFail;
             return null;
         }
-        if (plan.HasForeignParameterMarker && parameters.Length > 0)
-        {
-            failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.ParameterMarker", "supplying parameter values to a foreign parameter marker (@/:/?) in a subquery is not recorded");
-            return null;
-        }
+        // evidence/r-q129-expr-funcs/param-markers-contexts-{accdb,mdb} (qd_sub_at, qd_sub_q):
+        // supplying parameter values to foreign (@/:) and positional (?) markers inside subqueries opens normally.
         if (!SelectOpenValidator.CheckBigIntParameters(plan, out failure))
         {
             return null;
@@ -1167,6 +1250,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             return MoveOutcome.NotSupported;
         }
         FetchFailure = null;
+        _unionObservedPrefixCount = null;
         PositionTag savedTag = _position.Tag;
         int? savedCurrent = _position.Current;
         MoveOutcome outcome = _position.MoveFirst();
@@ -1182,10 +1266,49 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         }
         if (_unionRowMoveFailures is { Count: > 0 })
         {
-            FetchFailure = SqlFailure.Open(SqlPhase.Fetch, "NotModelled.UnionAllRowFailure", "MoveLast on a UNION ALL containing a failing row is not recorded (r-sql-1/union-error-order records MoveNext only)");
-            return MoveOutcome.NotSupported;
+            if (_position.ForwardOnly)
+            {
+                FetchFailure = null;
+                return MoveOutcome.NotSupported;
+            }
+            // evidence/r-q126-order-agg-union/union-all-row-failures-{accdb,mdb} (f28..f30):
+            // MoveLast scans forward toward the end; on hitting a failing UNION ALL row it stops on that row,
+            // raises ACE 3071 (DAO.Recordset), leaves EOF = False / BOF = False, RecordCount = good prefix count, and reads Null.
+            FetchFailure = null;
+            _unionObservedPrefixCount = null;
+            _store.ProduceAll();
+            int total = _store.ObservedCount;
+            int start = _position.Current is int cur ? cur + 1 : 0;
+            for (int i = start; i < total; i++)
+            {
+                if (_unionRowMoveFailures.TryGetValue(i, out SqlFailure? rowFail))
+                {
+                    int goodPrefix = 0;
+                    for (int g = 0; g < i; g++)
+                    {
+                        if (!_unionRowMoveFailures.ContainsKey(g))
+                        {
+                            goodPrefix++;
+                        }
+                    }
+                    _position.JumpTo(i);
+                    _unionObservedPrefixCount = goodPrefix;
+                    FetchFailure = rowFail;
+                    return MoveOutcome.Moved;
+                }
+            }
+            for (int i = total - 1; i >= 0; i--)
+            {
+                if (!_unionRowMoveFailures.ContainsKey(i))
+                {
+                    _position.JumpTo(i);
+                    return MoveOutcome.Moved;
+                }
+            }
+            return MoveOutcome.NoCurrentRecord;
         }
         FetchFailure = null;
+        _unionObservedPrefixCount = null;
         PositionTag savedTag = _position.Tag;
         int? savedCurrent = _position.Current;
         MoveOutcome outcome = _position.MoveLast();
@@ -1200,6 +1323,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             return MoveOutcome.NotSupported;
         }
         FetchFailure = null;
+        _unionObservedPrefixCount = null;
         PositionTag savedTag = _position.Tag;
         int? savedCurrent = _position.Current;
         MoveOutcome outcome = _position.MoveNext();
@@ -1208,7 +1332,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             && _position.Current is int cur
             && _unionRowMoveFailures.TryGetValue(cur, out SqlFailure? rowFail))
         {
-            // r-sql-1/union-error-order (706a77244a.a1 calls #20[1].3, #30[4].3):
+            // r-sql-1/union-error-order (706a77244a.a1 calls #20[1].3, #30[4].3) & r-q126 (f05..f16, f22, f24..f25):
             // MoveNext into a failing UNION ALL row raises ACE 3071 (DAO.Recordset) while leaving the cursor on
             // that row (EOF = False, Value = Null); the next MoveNext clears FetchFailure and advances cleanly.
             FetchFailure = rowFail;
@@ -1226,10 +1350,35 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         }
         if (_unionRowMoveFailures is { Count: > 0 })
         {
-            FetchFailure = SqlFailure.Open(SqlPhase.Fetch, "NotModelled.UnionAllRowFailure", "MovePrevious on a UNION ALL containing a failing row is not recorded (r-sql-1/union-error-order records MoveNext only)");
-            return MoveOutcome.NotSupported;
+            if (_position.ForwardOnly)
+            {
+                FetchFailure = null;
+                return MoveOutcome.NotSupported;
+            }
+            // evidence/r-q126-order-agg-union/union-all-row-failures-{accdb,mdb} (f31, f32):
+            // failing UNION ALL rows are omitted from the backward buffer; MovePrevious skips over them to the
+            // nearest preceding good row (or BOF when none precedes).
+            FetchFailure = null;
+            _unionObservedPrefixCount = null;
+            int target = _position.Current is int cur
+                ? cur - 1
+                : _position.Eof
+                    ? _store.ObservedCount - 1
+                    : -1;
+            while (target >= 0 && _unionRowMoveFailures.ContainsKey(target))
+            {
+                target--;
+            }
+            if (target < 0)
+            {
+                _position.JumpTo(0);
+                return _position.MovePrevious();
+            }
+            _position.JumpTo(target);
+            return MoveOutcome.Moved;
         }
         FetchFailure = null;
+        _unionObservedPrefixCount = null;
         return _position.MovePrevious();
     }
 
@@ -1242,8 +1391,43 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         }
         if (_unionRowMoveFailures is { Count: > 0 })
         {
-            FetchFailure = SqlFailure.Open(SqlPhase.Fetch, "NotModelled.UnionAllRowFailure", "Move on a UNION ALL containing a failing row is not recorded (r-sql-1/union-error-order records MoveNext only)");
-            return MoveOutcome.NotSupported;
+            if (_position.ForwardOnly && rows < 0)
+            {
+                FetchFailure = null;
+                return MoveOutcome.NotSupported;
+            }
+            // evidence/r-q126-order-agg-union/union-all-row-failures-{accdb,mdb} (f33, f34):
+            // Move(+k) stops at the first failing row encountered with ACE 3071 (EOF = False, Value = Null);
+            // Move(-k) steps backward skipping failing rows.
+            FetchFailure = null;
+            _unionObservedPrefixCount = null;
+            if (rows == 0)
+            {
+                return MoveOutcome.Moved;
+            }
+            if (rows > 0)
+            {
+                MoveOutcome lastOutcome = MoveOutcome.Moved;
+                for (long step = 0; step < rows; step++)
+                {
+                    lastOutcome = MoveNext();
+                    if (FetchFailure is not null || _position.Eof)
+                    {
+                        return lastOutcome;
+                    }
+                }
+                return lastOutcome;
+            }
+            MoveOutcome backOutcome = MoveOutcome.Moved;
+            for (long step = 0; step < -rows; step++)
+            {
+                backOutcome = MovePrevious();
+                if (_position.Bof)
+                {
+                    return backOutcome;
+                }
+            }
+            return backOutcome;
         }
         FetchFailure = null;
         if (_position.Tag == PositionTag.At
@@ -1407,12 +1591,26 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             Span<NativeVariant> rowSlice = destination.Slice(rowsRead * colCount, colCount);
             if (!TryReadCurrentRow(rowSlice, out failure))
             {
+                if (rowsRead > 0 && _unionCellReadFailures is { Count: > 0 })
+                {
+                    // evidence/r-q126-order-agg-union/union-all-row-failures-{accdb,mdb} (f38, f39):
+                    // ForwardOnly GetRows stops before a failing UNION ALL row and returns the good prefix with EOF = False.
+                    failure = null;
+                    return true;
+                }
                 return false;
             }
             rowsRead++;
             _ = MoveNext();
             if (FetchFailure is { } fetchFail)
             {
+                if (rowsRead > 0 && _unionRowMoveFailures is { Count: > 0 })
+                {
+                    // evidence/r-q126-order-agg-union/union-all-row-failures-{accdb,mdb} (f35..f37):
+                    // Snapshot/Dynaset GetRows stops before a failing UNION ALL row and returns the good prefix with EOF = False.
+                    failure = null;
+                    return true;
+                }
                 failure = fetchFail;
                 return false;
             }
@@ -1441,6 +1639,13 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         if (_position.Current is not int ordinal)
         {
             failure = SqlFailure.Ace(SqlPhase.Read, 3021, "No current record.");
+            return false;
+        }
+        if (_unionCellReadFailures is not null && _unionCellReadFailures.TryGetValue((ordinal, column), out SqlFailure? cellFail))
+        {
+            // evidence/r-q126-order-agg-union/union-all-row-failures-{accdb,mdb} (f04, f08, f12, f17):
+            // ForwardOnly UNION ALL surfaces the exact cell error on Field.Value read.
+            failure = cellFail;
             return false;
         }
         if (_readFailures[column] is { } fails)
@@ -1527,15 +1732,12 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         bool rawIsExtDt = (rawFlags & ColumnSemanticFlags.ExtendedDateTime) != 0;
         if (SelectProjectionCoercer.IsBarePrecision38DecimalRead(col, rawValue))
         {
-            failure = SqlFailure.Open(
-                SqlPhase.Read,
-                "NotModelled.FieldType",
-                $"reading bare Decimal column '{col.SourceColumn!.Column.Name}' of precision {col.SourceColumn.Column.NumericPrecision} > 28");
+            failure = SelectProjectionCoercer.CreateBarePrecision38DecimalFailure(col, SqlPhase.Read);
             return false;
         }
         if (col.Origin == ColumnOrigin.Expression && !(_plan.SuppressUnboundExpressionProjection && col.TypeRule != ColumnTypeRule.Bound))
         {
-            if (SelectProjectionCoercer.TryProjectValue(rawValue, _types[column], _plan.Context, SqlPhase.Read, out NativeVariant projected, out SqlFailure? projFailure, rawIsExtDt, col.IsExtendedDateTimeIIf, allowDomainExtendedDateTimeText: col.IsDomainFunctionCall))
+            if (SelectProjectionCoercer.TryProjectValue(rawValue, _types[column], _plan.Context, SqlPhase.Read, out NativeVariant projected, out SqlFailure? projFailure, rawIsExtDt, col.IsExtendedDateTimeIIf, allowDomainExtendedDateTimeText: true, valueIsGuid: rawIsGuid))
             {
                 SelectValues.Clear(ref _projected[column]);
                 _projected[column] = projected;
@@ -1904,6 +2106,14 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         ClearSlots(_derivedSlots);
         ClearJoinedDerived(_joinedDerived);
         ClearSlots(_complexSlots);
+        if (_unionRowFailureDetails is not null)
+        {
+            foreach (UnionRowFailureDetail detail in _unionRowFailureDetails.Values)
+            {
+                detail.Dispose();
+            }
+            _unionRowFailureDetails.Clear();
+        }
         Close(_readers, _parameters, _outerValues);
         _ownedPlan?.Dispose();
     }

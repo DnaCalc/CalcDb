@@ -413,18 +413,8 @@ public sealed unsafe class Wave80SqlAceParityTests
         }
         Assert.True(ActionExecutor.Execute("INSERT INTO CurT (ID, C) VALUES (2, 20)", db, options: 128).Succeeded);
         AssertScalarDouble(db, "SELECT DVar('C', 'CurT') AS v FROM One", 50.0);
-        using (BoundSelect? plan = BoundSelect.Prepare("SELECT DVarP('C', 'CurT') AS v FROM One", db, out SqlFailure? bf))
-        {
-            Assert.Null(bf);
-            using SelectCursor? rs = SelectCursor.Open(plan!, db, ResultKind.Snapshot, out SqlFailure? of);
-            SqlFailure? err = of;
-            if (rs is not null)
-            {
-                Assert.False(rs.Read(0, out _, out err));
-            }
-            Assert.NotNull(err);
-            Assert.Equal("NotModelled.DomainStatCurrencyDecimal", err!.NotModelled);
-        }
+        // Sealed in r-q129-expr-funcs/domain-functions-core-{accdb,mdb} (ty_DVarP_CCur): DVarP over Currency returns Double 25.0.
+        AssertScalarDouble(db, "SELECT DVarP('C', 'CurT') AS v FROM One", 25.0);
     }
 
     private static void AssertScalarText(ISqlDatabase db, string sql, string expected)
