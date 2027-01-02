@@ -4081,6 +4081,9 @@ internal sealed unsafe class ConnectionObject : AdoObject
         }
         if (!IsOpen)
         {
+            // evidence/r-dao-1-err-1/ado-connection-errors (calls 63-66): calling Close() on an already-closed
+            // Connection clears Connection.Errors to 0 while failing 0x800A0E78 (open Close() preserves Errors per r-q127).
+            ErrorsCollection.Clear();
             return Fail(AdoErrors.ObjectClosed);
         }
         if (CheckNotExecuting(out CallResult? execRes, propagateFailure: false))

@@ -638,6 +638,12 @@ public sealed unsafe class Wave226M3AdoTests : ComManagedTestBase
         Assert.False(closedPut.PublishesErrorInfo);
 
         AssertTwoInvalidPropertyErrors(cn);
+
+        // Calling Close() a second time on an already-closed Connection fails 0x800A0E78 and clears Connection.Errors
+        // (evidence/r-dao-1-err-1/ado-connection-errors calls 63-66).
+        Failure closedAgain = Fail(Method(cn, "Close"));
+        Assert.Equal(unchecked((int)0x800A0E78), closedAgain.Scode);
+        Assert.Equal(0, Int32Value(Ok(Get(cn.ErrorsCollection, "Count"))));
     }
 
     [Fact]
