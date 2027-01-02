@@ -418,9 +418,10 @@ public sealed partial class Wave197R107DdlFkAlterAndR104MdbTests
                 ActionExecutor.Execute("CREATE TABLE CSameP (ID LONG CONSTRAINT PK_CSP PRIMARY KEY, A LONG CONSTRAINT FK_SP1 REFERENCES P1(ID), B LONG CONSTRAINT FK_SP2 REFERENCES P1(ID))", db, DbFailOnError),
                 "NotModelled.DdlForeignKey");
 
-            // 3-column FK -> NotModelled.DdlForeignKey.
+            // 2-column FK without PK -> NotModelled.DdlForeignKey (3-column FK with PK is now recorded in evidence/r-q128-ddl-targeted/fk-create-and-alter-*).
+            AssertOk(ActionExecutor.Execute("CREATE TABLE P2K (A LONG, B LONG, CONSTRAINT PK_P2K PRIMARY KEY (A, B))", db, DbFailOnError));
             AssertNotModelled(
-                ActionExecutor.Execute("CREATE TABLE C3Col (ID LONG CONSTRAINT PK_C3C PRIMARY KEY, A LONG, B LONG, C LONG, CONSTRAINT FK_C3C FOREIGN KEY (A, B, C) REFERENCES P3C(A, B, C))", db, DbFailOnError),
+                ActionExecutor.Execute("CREATE TABLE CNoPk2 (A LONG, B LONG, CONSTRAINT FK_NP2 FOREIGN KEY (A, B) REFERENCES P2K(A, B))", db, DbFailOnError),
                 "NotModelled.DdlForeignKey");
 
             // SET NULL / RESTRICT on ADO -> NotModelled.DdlForeignKeyAction.
@@ -471,8 +472,11 @@ public sealed partial class Wave197R107DdlFkAlterAndR104MdbTests
             AssertNotModelled(
                 ActionExecutor.Execute("ALTER TABLE TUqEmp ALTER COLUMN N DOUBLE", db, DbFailOnError),
                 "NotModelled.SchemaWriter");
+            // evidence/r-q128-ddl-targeted/drop-constraint-ado-{accdb,mdb} now records non-last ADO DROP CONSTRAINT on PK/UNIQUE;
+            // ADO DROP CONSTRAINT on a plain non-unique index stays refused by name.
+            AssertOk(ActionExecutor.Execute("CREATE INDEX IX_TUqEmp_N ON TUqEmp (N)", db, DbFailOnError));
             AssertNotModelled(
-                ActionExecutor.Execute("ALTER TABLE TUqEmp DROP CONSTRAINT PK_TUqEmp", db, DbFailOnError, source: ActionErrorSource.Ado),
+                ActionExecutor.Execute("ALTER TABLE TUqEmp DROP CONSTRAINT IX_TUqEmp_N", db, DbFailOnError, source: ActionErrorSource.Ado),
                 "NotModelled.SchemaWriter");
 
             AssertOk(ActionExecutor.Execute("CREATE TABLE TDblPk (ID LONG CONSTRAINT PK_TDblPk PRIMARY KEY)", db, DbFailOnError));

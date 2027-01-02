@@ -376,12 +376,13 @@ public sealed partial class Wave218StandaloneUniqueDdlTests
         AssertNotModelled(ActionExecutor.Execute("CREATE TABLE Bad3Col (a LONG, b LONG, c LONG, CONSTRAINT UQ_3 UNIQUE (a, b, c))", db, DbFailOnError, source: source), "NotModelled.DdlUniqueConstraint");
         AssertNotModelled(ActionExecutor.Execute("CREATE TABLE BadTwoUq (a LONG UNIQUE, b TEXT(10) UNIQUE)", db, DbFailOnError, source: source), "NotModelled.DdlUniqueConstraint");
 
-        // 2. Unprobed column types on standalone UNIQUE or non-trivial sibling columns (Double, DateTime, Short, Guid, Counter, Binary, VarBinary, TEXT(0), CHAR).
-        AssertNotModelled(ActionExecutor.Execute("CREATE TABLE BadDbl (d DOUBLE UNIQUE)", db, DbFailOnError, source: source), "NotModelled.DdlUniqueConstraint");
-        AssertNotModelled(ActionExecutor.Execute("CREATE TABLE BadDt (dt DATETIME UNIQUE)", db, DbFailOnError, source: source), "NotModelled.DdlUniqueConstraint");
+        // 2. Unprobed column types on standalone UNIQUE or non-trivial sibling columns (Single, Short, Byte, YesNo, Counter, Binary, VarBinary, TEXT(0), CHAR;
+        // Double, DateTime, Currency, and Guid standalone UNIQUE are now recorded in evidence/r-q128-ddl-targeted/unique-create-and-alter-*).
+        AssertNotModelled(ActionExecutor.Execute("CREATE TABLE BadSng (s SINGLE UNIQUE)", db, DbFailOnError, source: source), "NotModelled.DdlUniqueConstraint");
+        AssertNotModelled(ActionExecutor.Execute("CREATE TABLE BadByte (b BYTE UNIQUE)", db, DbFailOnError, source: source), "NotModelled.DdlUniqueConstraint");
         AssertNotModelled(ActionExecutor.Execute("CREATE TABLE BadShort (s SHORT UNIQUE)", db, DbFailOnError, source: source), "NotModelled.DdlUniqueConstraint");
-        AssertNotModelled(ActionExecutor.Execute("CREATE TABLE BadGuid (g GUID UNIQUE)", db, DbFailOnError, source: source), "NotModelled.DdlUniqueConstraint");
-        AssertNotModelled(ActionExecutor.Execute("CREATE TABLE BadGuidSib (g GUID, k LONG UNIQUE)", db, DbFailOnError, source: source), "NotModelled.DdlUniqueConstraint");
+        AssertNotModelled(ActionExecutor.Execute("CREATE TABLE BadYn (y YESNO UNIQUE)", db, DbFailOnError, source: source), "NotModelled.DdlUniqueConstraint");
+        AssertNotModelled(ActionExecutor.Execute("CREATE TABLE BadGuidComp (g GUID, k1 LONG, k2 LONG, CONSTRAINT UQ_GC UNIQUE (k1, k2))", db, DbFailOnError, source: source), "NotModelled.DdlUniqueConstraint");
         AssertNotModelled(ActionExecutor.Execute("CREATE TABLE BadCounterSib (id COUNTER, k TEXT(16) UNIQUE)", db, DbFailOnError, source: source), "NotModelled.DdlUniqueConstraint");
         AssertNotModelled(ActionExecutor.Execute("CREATE TABLE BadBinSib (b BINARY(4), k LONG UNIQUE)", db, DbFailOnError, source: source), "NotModelled.DdlUniqueConstraint");
         AssertNotModelled(ActionExecutor.Execute("CREATE TABLE BadVarBinSib (b VARBINARY(8), k LONG UNIQUE)", db, DbFailOnError, source: source), "NotModelled.DdlUniqueConstraint");

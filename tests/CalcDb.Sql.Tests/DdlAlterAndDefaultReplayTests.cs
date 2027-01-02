@@ -377,11 +377,13 @@ public sealed class DdlAlterAndDefaultReplayTests
         ExpectRefused("ALTER TABLE T ALTER COLUMN V SET DEFAULT 5", "NotModelled.SchemaWriter", ActionErrorSource.Ado); // LvProp not SingleRow LVAL
         ExpectRefused("ALTER TABLE T ALTER COLUMN V DROP DEFAULT", "NotModelled.SchemaWriter", ActionErrorSource.Ado); // no existing DefaultValue
 
-        // Unrecorded DROP COLUMN / DROP CONSTRAINT shapes (DAO DROP CONSTRAINT on CHECK is admitted per
-        // evidence/r-q106-ready-gate/ddl-check-constraints-and-syntax-accdb-mdb; shared depth-0 empty-table ADO DROP CONSTRAINT on PK/UNIQUE/FK
-        // is admitted per evidence/r-q107-ready-gate/ddl-alter-column-and-constraint-edges-accdb-mdb; populated ADO DROP PK stays refused):
+        // Unrecorded DROP COLUMN / DROP CONSTRAINT shapes (DAO DROP CONSTRAINT on CHECK is admitted per r-q106;
+        // shared depth-0 empty & populated ADO DROP CONSTRAINT on PK/UNIQUE/FK is admitted per r-q107 & evidence/r-q128-ddl-targeted/drop-constraint-ado-*;
+        // ADO DROP CONSTRAINT on a non-PK/non-UNIQUE plain index stays refused):
         ExpectRefused("ALTER TABLE T DROP COLUMN V, COLUMN S", "NotModelled.DdlAlterTable");
-        ExpectRefused("ALTER TABLE T DROP CONSTRAINT PK_T", "NotModelled.SchemaWriter", ActionErrorSource.Ado); // populated ADO DROP PK not recorded
+        Assert.True(ActionExecutor.Execute("CREATE INDEX IX_T_V ON T (V)", db).Succeeded);
+        snap = db.Image.Snapshot();
+        ExpectRefused("ALTER TABLE T DROP CONSTRAINT IX_T_V", "NotModelled.SchemaWriter", ActionErrorSource.Ado); // ADO DROP plain non-unique index not recorded
 
         // Unrecorded DEFAULT expressions, order & types:
         ExpectRefused("CREATE TABLE BadDef1 (ID LONG, D DATETIME DEFAULT Now())", "NotModelled.DdlDefaultExpr", ActionErrorSource.Ado);

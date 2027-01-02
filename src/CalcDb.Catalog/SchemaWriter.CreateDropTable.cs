@@ -598,8 +598,8 @@ public sealed partial class SchemaWriter
                         || request.CheckConstraint is not null
                         || (!exclusiveSession
                             && (request.AllIndexes.Count == 0
-                                || ((request.AllIndexes.All(i => i.PrimaryKey)
-                                        || (request.AllIndexes.Count == 1 && !request.AllIndexes[0].PrimaryKey && request.AllIndexes[0].Unique))
+                                || request.AllIndexes.Any(static i => !i.PrimaryKey && i.Unique)
+                                || (request.AllIndexes.All(i => i.PrimaryKey)
                                     && _catalog.LocalTables(_d).All(e => (e.Flags & unchecked((int)0x80000002)) != 0 || e.Name.StartsWith("MSys", StringComparison.OrdinalIgnoreCase)))
                                 || request.Fields.Any(f => f.Required || f.Type == NewFieldType.Guid)
                                 || (request.Route == SchemaRoute.Sql && isJet4MdbCreate)

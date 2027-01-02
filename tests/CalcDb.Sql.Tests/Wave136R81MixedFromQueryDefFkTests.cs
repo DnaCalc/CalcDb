@@ -434,16 +434,18 @@ public sealed class Wave136R81MixedFromQueryDefFkTests
             new NewDatabaseRequest(FileFormat.Jet4, new TextSortOrder(1033, 0, 0), 1252, ts),
             D);
         using var db = new WritableSqlFixture(blankMdb);
-        Assert.True(ActionExecutor.Execute("CREATE TABLE P (Code TEXT(3) CONSTRAINT PK_P PRIMARY KEY)", db).Succeeded);
-        Assert.True(ActionExecutor.Execute("CREATE TABLE C (ID COUNTER CONSTRAINT PK_C PRIMARY KEY, Code TEXT(3))", db).Succeeded);
+        // evidence/r-q128-ddl-targeted/fk-create-and-alter-{dao,ado}-mdb now records Jet 4 MDB Text/DateTime/Currency/Double/Guid
+        // SQL & ADO ALTER FK; unrecorded Jet 4 MDB Short ALTER FK (SQL and ADO CASCADE) stays refused by name.
+        Assert.True(ActionExecutor.Execute("CREATE TABLE P (Code SHORT CONSTRAINT PK_P PRIMARY KEY)", db).Succeeded);
+        Assert.True(ActionExecutor.Execute("CREATE TABLE C (ID COUNTER CONSTRAINT PK_C PRIMARY KEY, Code SHORT)", db).Succeeded);
 
-        ActionOutcome sqlText = ActionExecutor.Execute(
+        ActionOutcome sqlShort = ActionExecutor.Execute(
             "ALTER TABLE C ADD CONSTRAINT FK_C_P FOREIGN KEY (Code) REFERENCES P (Code)",
             db,
             options: 128,
             source: ActionErrorSource.Database);
-        Assert.False(sqlText.Succeeded);
-        Assert.True(sqlText.Failure!.IsNotModelled);
+        Assert.False(sqlShort.Succeeded);
+        Assert.True(sqlShort.Failure!.IsNotModelled);
 
         ActionOutcome adoCascade = ActionExecutor.Execute(
             "ALTER TABLE C ADD CONSTRAINT FK_C_P FOREIGN KEY (Code) REFERENCES P (Code) ON DELETE CASCADE",
@@ -571,13 +573,18 @@ public sealed class Wave136R81MixedFromQueryDefFkTests
         Assert.False(oneToOneTextFk.Succeeded);
         Assert.True(oneToOneTextFk.Failure!.IsNotModelled);
 
-        Assert.True(ActionExecutor.Execute("INSERT INTO FxWide (CcyCode) VALUES ('USD')", db).Succeeded);
-        ActionOutcome populatedTextFk = ActionExecutor.Execute(
-            "ALTER TABLE FxWide ADD CONSTRAINT FK_Pop FOREIGN KEY (CcyCode) REFERENCES Currencies (CcyCode)",
+        // evidence/r-q128-ddl-targeted/fk-create-and-alter-{dao,ado}-{accdb,mdb} now records populated Text/DateTime/Currency/Double/Guid ALTER FK;
+        // populated Short ALTER FK stays refused by name.
+        Assert.True(ActionExecutor.Execute("CREATE TABLE PopShortParent (S SHORT CONSTRAINT PK_PSP PRIMARY KEY)", db).Succeeded);
+        Assert.True(ActionExecutor.Execute("INSERT INTO PopShortParent (S) VALUES (1)", db).Succeeded);
+        Assert.True(ActionExecutor.Execute("CREATE TABLE PopShortChild (ID LONG CONSTRAINT PK_PSC PRIMARY KEY, S SHORT)", db).Succeeded);
+        Assert.True(ActionExecutor.Execute("INSERT INTO PopShortChild (ID, S) VALUES (1, 1)", db).Succeeded);
+        ActionOutcome populatedShortFk = ActionExecutor.Execute(
+            "ALTER TABLE PopShortChild ADD CONSTRAINT FK_PopShort FOREIGN KEY (S) REFERENCES PopShortParent (S)",
             db,
             options: 128);
-        Assert.False(populatedTextFk.Succeeded);
-        Assert.True(populatedTextFk.Failure!.IsNotModelled);
+        Assert.False(populatedShortFk.Succeeded);
+        Assert.True(populatedShortFk.Failure!.IsNotModelled);
 
         // Finding 3: cascading parent TEXT(5) -> child TEXT(3) refuses when new key exceeds child width.
         Assert.True(ActionExecutor.Execute("CREATE TABLE WideParent (Code TEXT(5) CONSTRAINT PK_WP PRIMARY KEY)", db).Succeeded);
