@@ -298,12 +298,13 @@ public sealed unsafe class Wave165AdoBatchAndRq94ComTests : IDisposable
             AssertInvokeDaoError(rs, "MoveLast", unchecked((int)0x800A0D5D), "Data type conversion error.", expectErrorInfo: true, RawByRef(VarType.Bstr, (nint)(&bstrBad)));
             Assert.Equal(1, Int32Val(Get(rs, "Collect", 0)));
 
-            // Unrecorded MoveLast ByRef and by-value VarTypes stay refused as NotModelled.MoveLastOptionsType.
-            AssertInvokeNotModelled(rs, "MoveLast", "NotModelled.MoveLastOptionsType", RawByRef(VarType.I2, (nint)(&zeroI2)));
+            // evidence/r-q127-dao-ado-cursor/dao-position-dynaset-select-edges-accdb, -mdb (calls 359..361, 412..414):
+            // MoveLast(ByRef I2 0), MoveLast(Empty), and MoveLast("0") succeed; unrecorded ByRef R4 / ByRef Null stay refused.
+            AssertInvokeOk(rs, "MoveLast", RawByRef(VarType.I2, (nint)(&zeroI2)));
+            AssertInvokeOk(rs, "MoveLast", varEmpty);
+            AssertInvokeOk(rs, "MoveLast", varBstrZero);
             AssertInvokeNotModelled(rs, "MoveLast", "NotModelled.MoveLastOptionsType", RawByRef(VarType.R4, (nint)(&zeroR4)));
             AssertInvokeNotModelled(rs, "MoveLast", "NotModelled.MoveLastOptionsType", RawByRef(VarType.Variant, (nint)(&varNull)));
-            AssertInvokeNotModelled(rs, "MoveLast", "NotModelled.MoveLastOptionsType", varEmpty);
-            AssertInvokeNotModelled(rs, "MoveLast", "NotModelled.MoveLastOptionsType", varBstrZero);
 
             // Jet 4 MDB (and ACCDB) ByRef I4 Move(1), Move(1 var), Move(0), Move(0 var), Move(-1), Move(1, Missing).
             OkVoid(Method(rs, "MoveFirst"));

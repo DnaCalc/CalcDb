@@ -346,30 +346,17 @@ internal sealed unsafe class IdentityRecordsetObject : DaoObject, IDatabaseRecor
     private CallResult Collect(nint item)
     {
         // evidence/r-q97-ready-gate/xproc-catalog-visibility-and-relation-type-pairs-accdb-mdb
-        // (e0c88af29b.a1 ACCDB calls 226, 237; Jet 4 MDB calls 388, 399):
-        // Recordset.Collect(VT_I4 0) on an open non-EOF DAO SELECT @@IDENTITY snapshot returns VT_I4 _value.
+        // (e0c88af29b.a1 ACCDB calls 226, 237; Jet 4 MDB calls 388, 399) and
+        // evidence/r-q127-dao-ado-cursor/dao-collect-get-accdb, dao-collect-get-mdb (calls 347..359):
+        // index resolution runs before EOF check (missing/Null/Empty/Missing/out-of-range -> 3265 DAO.Fields,
+        // VT_DISPATCH -> 3421 DAO.Fields, no IErrorInfo); at EOF ordinal 0 fails 3021 DAO.Recordset without IErrorInfo.
+        if (!DaoChunkReader.TryResolveIdentityCollectOrdinal(item, this, out CallResult indexError))
+        {
+            return indexError;
+        }
         if (_eof)
         {
-            return CallResult.Fail(Failure.NotModelled("NotModelled.IdentityCollectAtEof", "Recordset.Collect at EOF on DAO SELECT @@IDENTITY is not recorded"));
-        }
-        if (item == 0)
-        {
-            return CallResult.Fail(Failure.NotModelled("NotModelled.IdentityCollectIndex", "Recordset.Collect with omitted index on DAO SELECT @@IDENTITY is not recorded"));
-        }
-        Values.NativeVariant* raw = Args.Cell(item);
-        if (((Foundation.VarType)raw->Vt & Foundation.VarType.ByRef) != 0 && raw->Pointer == 0)
-        {
-            return CallResult.Fail(Failure.NotModelled("NotModelled.IdentityCollectIndex", "Recordset.Collect with null ByRef index on DAO SELECT @@IDENTITY is not recorded"));
-        }
-        Values.NativeVariant deref = ByRefValues.Dereference(raw);
-        if ((Foundation.VarType)deref.Vt != Foundation.VarType.I4)
-        {
-            return CallResult.Fail(Failure.NotModelled("NotModelled.IdentityCollectIndex", $"Recordset.Collect with {(Foundation.VarType)deref.Vt} index on DAO SELECT @@IDENTITY is not recorded"));
-        }
-        int ordinal = (int)deref.Int64;
-        if (ordinal != 0)
-        {
-            return CallResult.Fail(Failure.NotModelled("NotModelled.IdentityCollectIndex", $"Recordset.Collect({ordinal}) on DAO SELECT @@IDENTITY is not recorded (only ordinal 0 is recorded)"));
+            return Fail(3021, DaoErrors.NoCurrentRecord);
         }
         return Int32(_value);
     }

@@ -83,20 +83,26 @@ public sealed unsafe class Wave25ComDaoAdoBehTests : IDisposable
         // Wave 24 Slot 1 Gate 4 Finding #2: PositionTag.BeforeAndAfter sync in Recordset.Moved/Move and SelectRecordset.Moved.
         DatabaseObject db = OpenDao(DefCursorMainAccdb, readOnly: false);
 
+        // evidence/r-q127-dao-ado-cursor/dao-position-dynaset-select-edges-accdb, -mdb (calls 165, 194, 223, 252):
+        // Move(1) from BeforeAndAfter recovers onto row 0 (BOF=False, EOF=False); Move(int.MinValue) remains NotModelled.
         RecordsetObject tableRs = Recover<RecordsetObject>(Ok(Method(db, "OpenRecordset", "T", 1)));
         Ok(Method(tableRs, "MoveLast"));
         Ok(Method(tableRs, "MoveNext")); // PositionTag.After (EOF)
         Ok(Method(tableRs, "Move", -100)); // negative Move from After past BOF -> PositionTag.BeforeAndAfter
-        AssertNotModelled(Method(tableRs, "Move", 1), "NotModelled.BeforeAndAfterMove");
         AssertNotModelled(Method(tableRs, "Move", int.MinValue), "NotModelled.BeforeAndAfterMove");
+        Ok(Method(tableRs, "Move", 1));
+        Assert.False(BoolValue(Ok(Get(tableRs, "BOF"))));
+        Assert.False(BoolValue(Ok(Get(tableRs, "EOF"))));
         Ok(Method(tableRs, "Close"));
 
         SelectRecordsetObject dynRs = Recover<SelectRecordsetObject>(Ok(Method(db, "OpenRecordset", "SELECT ID, N FROM T ORDER BY ID", 2)));
         Ok(Method(dynRs, "MoveLast"));
         Ok(Method(dynRs, "MoveNext")); // PositionTag.After (EOF)
         Ok(Method(dynRs, "Move", -100)); // negative Move from After past BOF -> PositionTag.BeforeAndAfter
-        AssertNotModelled(Method(dynRs, "Move", 1), "NotModelled.BeforeAndAfterMove");
         AssertNotModelled(Method(dynRs, "Move", int.MinValue), "NotModelled.BeforeAndAfterMove");
+        Ok(Method(dynRs, "Move", 1));
+        Assert.False(BoolValue(Ok(Get(dynRs, "BOF"))));
+        Assert.False(BoolValue(Ok(Get(dynRs, "EOF"))));
         Ok(Method(dynRs, "Close"));
     }
 
@@ -279,7 +285,10 @@ public sealed unsafe class Wave25ComDaoAdoBehTests : IDisposable
         Ok(Method(rsPos, "Move", -100)); // EOF crossing BOF -> BeforeAndAfter
         Assert.True(BoolValue(Ok(Get(rsPos, "BOF"))));
         Assert.True(BoolValue(Ok(Get(rsPos, "EOF"))));
-        AssertNotModelled(Method(rsPos, "Move", 1), "NotModelled.BeforeAndAfterMove");
+        AssertNotModelled(Method(rsPos, "Move", int.MinValue), "NotModelled.BeforeAndAfterMove");
+        Ok(Method(rsPos, "Move", 1));
+        Assert.False(BoolValue(Ok(Get(rsPos, "BOF"))));
+        Assert.False(BoolValue(Ok(Get(rsPos, "EOF"))));
         Ok(Method(rsPos, "Close"));
 
         // 2. Replays r-q2-cat-txn-lock/cat-v-requery-after-parameter-change (#3..#58).

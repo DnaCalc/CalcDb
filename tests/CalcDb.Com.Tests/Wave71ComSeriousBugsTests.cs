@@ -200,7 +200,11 @@ public sealed unsafe class Wave71ComSeriousBugsTests : ComManagedTestBase
             Assert.Equal(3421, fPct.Number);
             Assert.True(fPct.PublishesErrorInfo);
         }
-        Assert.StartsWith("NotModelled.AbsolutePositionArgumentConversion", Fail(Put(tblDyn, "AbsolutePosition", 1e20)).Description, StringComparison.Ordinal);
+        // evidence/r-q127-dao-ado-cursor/dao-position-dynaset-select-edges-accdb, -mdb (call 331):
+        // table-opened dynaset AbsolutePosition = 1e20 fails DAO 3001 with IErrorInfo.
+        Failure tblOverflow = Fail(Put(tblDyn, "AbsolutePosition", 1e20));
+        Assert.Equal(3001, tblOverflow.Number);
+        Assert.True(tblOverflow.PublishesErrorInfo);
         Ok(Method(tblDyn, "MoveLast"));
         Ok(Put(tblDyn, "AbsolutePosition", Empty()));
         Assert.Equal(0, Int32Value(Ok(Get(tblDyn, "AbsolutePosition"))));
