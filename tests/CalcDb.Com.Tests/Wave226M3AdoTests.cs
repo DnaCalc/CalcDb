@@ -643,7 +643,7 @@ public sealed unsafe class Wave226M3AdoTests : ComManagedTestBase
         // (evidence/r-dao-1-err-1/ado-connection-errors calls 63-66).
         Failure closedAgain = Fail(Method(cn, "Close"));
         Assert.Equal(unchecked((int)0x800A0E78), closedAgain.Scode);
-        Assert.Equal(0, Int32Value(Ok(Get(cn.ErrorsCollection, "Count"))));
+        Assert.Equal(0, Int32Value(Ok(Get(Recover<DispatchObject>(Ok(Get(cn, "Errors"))), "Count"))));
     }
 
     [Fact]
