@@ -258,18 +258,20 @@ public sealed class Wave139QueryDefUnionDelIdentityTests
         Assert.Equal(3128, bareStarInner.Failure.Number);
         Assert.Equal("Specify the table containing the records you want to delete.", bareStarInner.Failure.Message);
 
-        // Unrecorded bare-star joined-delete neighbours stay honestly refused as NotModelled.JoinedAction.
-        string[] unrecordedNeighbours =
+        // Sealed in r-q125-sql-clauses/action-joined-delete-{accdb,mdb} (d01..d05):
+        // bare-star joined DELETE across LEFT JOIN, comma FROM, and parenthesized JOIN all fail ACE 3128.
+        string[] bareStarJoined =
         [
             "DELETE * FROM Prices LEFT JOIN Adjustments ON Prices.Sku = Adjustments.Sku WHERE Adjustments.Sku = 1",
             "DELETE * FROM Prices, Adjustments WHERE Prices.Sku = Adjustments.Sku",
             "DELETE * FROM (Prices INNER JOIN Adjustments ON Prices.Sku = Adjustments.Sku) WHERE Adjustments.Sku = 1",
         ];
-        foreach (string sql in unrecordedNeighbours)
+        foreach (string sql in bareStarJoined)
         {
             ActionOutcome refused = ActionExecutor.Execute(sql, db, options: 128);
             Assert.False(refused.Succeeded);
-            Assert.Equal("NotModelled.JoinedAction", refused.Failure?.NotModelled);
+            Assert.False(refused.Failure!.IsNotModelled);
+            Assert.Equal(3128, refused.Failure.Number);
         }
     }
 

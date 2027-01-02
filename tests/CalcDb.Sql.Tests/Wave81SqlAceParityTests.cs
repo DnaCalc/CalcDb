@@ -118,13 +118,13 @@ public sealed unsafe class Wave81SqlAceParityTests
         Assert.Equal((ushort)VarType.I8, row2Val.Vt);
         Assert.Equal(0L, row2Val.Int64);
 
-        // Unprobed neighbour: BigInt * DecimalLiteral stays honestly refused as NotModelled.Scalar.BigIntWithDecimal.
+        // Sealed in r-q129-expr-funcs/scalar-decimal-and-null-args-accdb (bg_mul): BigInt * Decimal evaluates in Decimal.
         using BoundSelect? mulPlan = BoundSelect.Prepare("SELECT ID, LL * 0.5 AS v FROM Big ORDER BY ID", db, out SqlFailure? mulBindFail);
         Assert.Null(mulBindFail);
         using SelectCursor? mulRs = SelectCursor.Open(mulPlan!, db, ResultKind.Snapshot, out SqlFailure? mulOpenFail);
         Assert.Null(mulOpenFail);
-        Assert.False(mulRs!.Read(1, out _, out SqlFailure? mulReadFail));
-        Assert.Equal("NotModelled.Scalar.BigIntWithDecimal", mulReadFail?.NotModelled);
+        Assert.True(mulRs!.Read(1, out NativeVariant mulVal, out SqlFailure? mulReadFail), mulReadFail?.ToString());
+        Assert.Equal((ushort)VarType.Decimal, mulVal.Vt);
     }
 
     // 1.5 r-expr-1/b-plus-versus-concat (b0f05ab3a9.a1 calls 102, 110, 125, 133, 148, 156):

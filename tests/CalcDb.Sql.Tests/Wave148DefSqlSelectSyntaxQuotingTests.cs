@@ -47,25 +47,26 @@ public sealed unsafe class Wave148DefSqlSelectSyntaxQuotingTests
         // multiple positional '?' markers bind as distinct undeclared parameters -> 3061 "Too few parameters. Expected 2.".
         AssertAceFailure(db, "SELECT ID FROM Dm WHERE ID = ? AND G = ?", 3061, "Too few parameters. Expected 2.");
 
-        // Negative boundaries for foreign parameter markers: multiple @/: markers, supplied values to @/:, UNION, subquery, mixed/declared @/:, ORDER BY, @@IDENTITY, bare @/:, @p(...).
-        AssertNotModelled(db, "SELECT @ID, :ID FROM Dm", "NotModelled.ParameterMarker");
-        AssertNotModelled(db, "SELECT ? FROM One UNION SELECT ? FROM One", "NotModelled.ParameterMarker");
-        AssertNotModelled(db, "SELECT ID FROM Dm WHERE ID IN (SELECT ID FROM Dm WHERE ID = @p)", "NotModelled.ParameterMarker");
-        AssertNotModelled(db, "SELECT ID FROM Dm WHERE ID = @p AND G = [x]", "NotModelled.ParameterMarker");
-        AssertNotModelled(db, "PARAMETERS [@p] Long; SELECT ID FROM Dm WHERE ID = @p", "NotModelled.ParameterMarker");
-        AssertNotModelled(db, "SELECT ID FROM Dm ORDER BY @p", "NotModelled.ParameterMarker");
-        AssertNotModelled(db, "SELECT @@IDENTITY FROM One", "NotModelled.ParameterMarker");
-        AssertNotModelled(db, "SELECT @ FROM Dm", "NotModelled.ParameterMarker");
-        AssertNotModelled(db, "SELECT : FROM Dm", "NotModelled.ParameterMarker");
-        AssertNotModelled(db, "SELECT @f(1) FROM Dm", "NotModelled.ParameterMarker");
+        // Sealed in r-q129-expr-funcs/param-markers-contexts-{accdb,mdb} (sq_2at..sq_union_q, lx_bare_at, lx_bare_col, lx_at_call, qd_w_at):
+        AssertAceFailure(db, "SELECT @ID, :ID FROM Dm", 3061, "Too few parameters. Expected 2.");
+        AssertAceFailure(db, "SELECT ? FROM One UNION SELECT ? FROM One", 3061, "Too few parameters. Expected 2.");
+        AssertAceFailure(db, "SELECT ID FROM Dm WHERE ID IN (SELECT ID FROM Dm WHERE ID = @p)", 3061, "Too few parameters. Expected 1.");
+        AssertAceFailure(db, "SELECT ID FROM Dm WHERE ID = @p AND G = [x]", 3061, "Too few parameters. Expected 2.");
+        AssertAceFailure(db, "PARAMETERS [@p] Long; SELECT ID FROM Dm WHERE ID = @p", 3061, "Too few parameters. Expected 1.");
+        AssertAceFailure(db, "SELECT ID FROM Dm ORDER BY @p", 3061, "Too few parameters. Expected 1.");
+        AssertNotModelled(db, "SELECT @@IDENTITY FROM One", "NotModelled.IdentityQuery");
+        AssertAceFailure(db, "SELECT @ FROM Dm", 3061, "Too few parameters. Expected 1.");
+        AssertAceFailure(db, "SELECT : FROM Dm", 3061, "Too few parameters. Expected 1.");
+        AssertAceFailure(db, "SELECT @f(1) FROM Dm", 3085, "Undefined function '@f' in expression.");
         using (BoundSelect? markerPlan = BoundSelect.Prepare("SELECT ID FROM Dm WHERE ID = @p", db, out SqlFailure? markerBindFail))
         {
             Assert.Null(markerBindFail);
             Assert.NotNull(markerPlan);
             NativeVariant?[] supplied = [new NativeVariant { Vt = (ushort)VarType.I4, Int64 = 1 }];
             using SelectCursor? cur = SelectCursor.Open(markerPlan!, db, ResultKind.Snapshot, supplied, out SqlFailure? suppliedFail);
-            Assert.Null(cur);
-            Assert.Equal("NotModelled.ParameterMarker", suppliedFail?.NotModelled);
+            Assert.Null(suppliedFail);
+            Assert.NotNull(cur);
+            Assert.False(cur!.Eof);
         }
 
         // Call 56: SELECT $ID FROM Dm -> 3075 "Syntax error in query expression '$ID'."

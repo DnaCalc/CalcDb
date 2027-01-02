@@ -179,7 +179,7 @@ public sealed partial class BoundSelect
             column.Origin = isAggregate ? ColumnOrigin.Aggregate : ColumnOrigin.Expression;
             if (!isAggregate && (type == 20 || root is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Number, Value.Vt: (ushort)VarType.Decimal }))
             {
-                AssignStaticDecimalMetadata(column, root, result.Kind);
+                AssignStaticDecimalMetadata(column, root, result);
             }
             if (isAggregate)
             {
@@ -962,8 +962,11 @@ public sealed partial class BoundSelect
                 // evidence/r-q104-ready-gate/dao-recordcount-fetchfailure-and-fieldtype-edges-accdb-mdb (db321fee93.a1 calls 201-280, 554-588):
                 // IIf(cond, col, Null) over GUID (15, 16), Binary/VarBinary/LongBinary (9, 0), Decimal(18,4) -> Double (7, 8),
                 // BigInt (16, 8), DateTime2 (26, 42); and IIf(IsNull(G), {guid}, G) -> GUID (15, 16).
-                OperandKind.Guid when kind == ConditionalKind.IIf => new(OperandKind.Guid, 15, hasNullValueArm && innerMatches),
-                OperandKind.Binary or OperandKind.LongBinary when kind == ConditionalKind.IIf && hasNullValueArm => new(OperandKind.Binary, 9, innerMatches),
+                // evidence/r-q125-sql-clauses/groupby-having-orderby-{accdb,mdb} (o15_bin_iif_pos, o16_gid_iif_pos):
+                // IIf(Flag, B1, B2) -> Binary (9, Size 0); IIf(Flag, U1, U2) -> GUID (15, Size 16).
+                OperandKind.Guid when kind == ConditionalKind.IIf => new(OperandKind.Guid, 15, innerMatches),
+                OperandKind.Binary when kind == ConditionalKind.IIf => new(OperandKind.Binary, 9, innerMatches),
+                OperandKind.LongBinary when kind == ConditionalKind.IIf && hasNullValueArm => new(OperandKind.Binary, 9, innerMatches),
                 OperandKind.StoredDecimal when kind == ConditionalKind.IIf && hasNullValueArm => new(OperandKind.Double, 7, false),
                 OperandKind.BigInt when kind == ConditionalKind.IIf && hasNullValueArm => new(OperandKind.BigInt, 16, innerMatches),
                 OperandKind.DateTime2 when kind == ConditionalKind.IIf && hasNullValueArm => new(OperandKind.DateTime2, 26, false),
@@ -1280,10 +1283,35 @@ public sealed partial class BoundSelect
             };
         }
 
+        private static bool IsDecimalCompatibleScalar(OperandKind k) => k is
+            OperandKind.BooleanLiteral or OperandKind.YesNo
+            or OperandKind.Byte or OperandKind.CByte
+            or OperandKind.Integer or OperandKind.LongLiteral or OperandKind.Long;
+
+        private static bool IsDecimalWideningScalar(OperandKind k) => k is
+            OperandKind.Date or OperandKind.Text;
+
+        private static StaticTypeResult CombineStoredDecimals(StaticTypeResult left, StaticTypeResult right, bool bothInner)
+        {
+            if (left.DecimalPrecision is byte lp && left.DecimalScale is byte ls
+                && right.DecimalPrecision is byte rp && right.DecimalScale is byte rs)
+            {
+                // evidence/r-q129-expr-funcs/scalar-decimal-and-null-args-{accdb,mdb} (ars_ado_d2_d4: D2(18,2) op D4(18,4) -> Decimal(20,4)),
+                // r-q-expr-sql/dec-scale-compare (DECIMAL(28,4) op DECIMAL(28,20) -> combPrec 44 > 28 -> Double Type 7):
+                int maxScale = Math.Max(ls, rs);
+                int combPrec = Math.Max(lp - ls, rp - rs) + maxScale;
+                return combPrec <= 28
+                    ? new(OperandKind.StoredDecimal, 20, bothInner, DecimalPrecision: (byte)combPrec, DecimalScale: (byte)maxScale)
+                    : new(OperandKind.Double, 7, false);
+            }
+            return new(OperandKind.StoredDecimal, 20, bothInner);
+        }
+
         private static StaticTypeResult StaticPower(StaticTypeResult left, StaticTypeResult right, bool bothInner) => (left.Kind, right.Kind) switch
         {
             // r-expr-1b/num-power-operator, r-expr-1b/meta-conversion-field-types, r-expr-1b/op-precedence,
-            // r-expr-1b/op-plus-amp-precedence-and-types, r-expr-1/inv-number-conversion-financial, r-def-expr-sql/expr-operator-spellings:
+            // r-expr-1b/op-plus-amp-precedence-and-types, r-expr-1/inv-number-conversion-financial, r-def-expr-sql/expr-operator-spellings,
+            // r-q129-expr-funcs/scalar-decimal-and-null-args-{accdb,mdb} (dec_d2_pow_d4, dec_lit_pow, dec_r_pow_lit):
             // ^ produces 7 (Double, VT_R8 via VarPow) for every decided pair.
             (OperandKind.LongLiteral, OperandKind.LongLiteral)
                 or (OperandKind.LongLiteral, OperandKind.DecimalLiteral)
@@ -1297,7 +1325,10 @@ public sealed partial class BoundSelect
                 or (OperandKind.BooleanLiteral, OperandKind.LongLiteral)
                 or (OperandKind.Text, OperandKind.LongLiteral)
                 or (OperandKind.LongLiteral, OperandKind.Text)
-                or (OperandKind.Text, OperandKind.Text) => new(OperandKind.Double, 7, bothInner),
+                or (OperandKind.Text, OperandKind.Text)
+                or (OperandKind.StoredDecimal, OperandKind.StoredDecimal) => new(OperandKind.Double, 7, bothInner),
+            (OperandKind.StoredDecimal, var rk) when IsDecimalCompatibleScalar(rk) || IsDecimalWideningScalar(rk) || rk is OperandKind.Single or OperandKind.Double or OperandKind.Currency => new(OperandKind.Double, 7, bothInner),
+            (var lk, OperandKind.StoredDecimal) when IsDecimalCompatibleScalar(lk) || IsDecimalWideningScalar(lk) || lk is OperandKind.Single or OperandKind.Double or OperandKind.Currency => new(OperandKind.Double, 7, bothInner),
             _ => StaticTypeResult.Unknown,
         };
 
@@ -1323,12 +1354,26 @@ public sealed partial class BoundSelect
                 or (OperandKind.Text, OperandKind.Text) => new(OperandKind.Double, 7, bothInner),
             // r-expr-1b/arith-overflow-promotion: CSng(1) / CSng(3) is 7 (Double), inner is VT_R4.
             (OperandKind.Single, OperandKind.Single) => new(OperandKind.Double, 7, false),
-            // r-q47-bigint-expr-edges/bi-select-arith-dao-ado-accdb, r-def-expr-sql/expr-bigint-stored-arith (#364/#369):
-            // B / 2 is DAO Field.Type 16 (BigInt), while inner oleaut32 VarDiv returns VT_R8 (VarType 5).
-            (OperandKind.BigInt, OperandKind.LongLiteral) => new(OperandKind.BigInt, 16, false),
-            // r-fix-wire-ado/fields-meta-decimal-expressions (x3: N / 2 -> Type 131, (18,4)),
-            // r-fix-wire-ado/create-fdec-dao-put & create-fdec-sql-literal (FDecS / 3, FDecI / 7 -> Type 20, VT_DECIMAL):
-            (OperandKind.StoredDecimal, OperandKind.LongLiteral) when left.DecimalScale is 0 or 4 => new(OperandKind.StoredDecimal, 20, bothInner, DecimalPrecision: left.DecimalPrecision, DecimalScale: left.DecimalScale),
+            // r-q47-bigint-expr-edges/bi-select-arith-dao-ado-accdb, r-def-expr-sql/expr-bigint-stored-arith (#364/#369),
+            // r-q129-expr-funcs/scalar-decimal-and-null-args-accdb (bg_div: CBig / D2 -> Type 16 BigInt, inner VarType 14):
+            (OperandKind.BigInt, OperandKind.LongLiteral)
+                or (OperandKind.BigInt, OperandKind.StoredDecimal)
+                or (OperandKind.StoredDecimal, OperandKind.BigInt) => new(OperandKind.BigInt, 16, false),
+            // r-q129-expr-funcs/scalar-decimal-and-null-args-{accdb,mdb} (dm_sng_div, dm_dbl_div, dm_cur_div):
+            // StoredDecimal / (Single | Double | Currency) projects Field.Type 7 (Double), inner VarType 14 (Decimal).
+            (OperandKind.StoredDecimal, OperandKind.Single or OperandKind.Double or OperandKind.Currency)
+                or (OperandKind.Single or OperandKind.Double or OperandKind.Currency, OperandKind.StoredDecimal) => new(OperandKind.Double, 7, false),
+            // r-q129-expr-funcs/scalar-decimal-and-null-args-{accdb,mdb} (dec_d2_div_d4, dec_d4_div_d2, ars_ado_d2_d4):
+            (OperandKind.StoredDecimal, OperandKind.StoredDecimal) => CombineStoredDecimals(left, right, bothInner),
+            // r-fix-wire-ado/fields-meta-decimal-expressions (x3: N / 2), r-q129 (dm_byte/int/lng/bool/dt/txtnum_div, dp_div/ldiv, dec_lit_div):
+            (OperandKind.StoredDecimal, var rk) when IsDecimalCompatibleScalar(rk) =>
+                new(OperandKind.StoredDecimal, 20, bothInner, DecimalPrecision: left.DecimalPrecision, DecimalScale: left.DecimalScale),
+            (var lk, OperandKind.StoredDecimal) when IsDecimalCompatibleScalar(lk) =>
+                new(OperandKind.StoredDecimal, 20, bothInner, DecimalPrecision: right.DecimalPrecision, DecimalScale: right.DecimalScale),
+            (OperandKind.StoredDecimal, var rk) when IsDecimalWideningScalar(rk) =>
+                new(OperandKind.StoredDecimal, 20, bothInner, DecimalPrecision: 28, DecimalScale: left.DecimalScale),
+            (var lk, OperandKind.StoredDecimal) when IsDecimalWideningScalar(lk) =>
+                new(OperandKind.StoredDecimal, 20, bothInner, DecimalPrecision: 28, DecimalScale: right.DecimalScale),
             _ => StaticTypeResult.Unknown,
         };
 
@@ -1336,7 +1381,8 @@ public sealed partial class BoundSelect
         {
             // r-expr-1b/meta-conversion-field-types, r-expr-1/b-intdiv-mod, r-expr-1b/arith-intdiv-mod-types, r-expr-1b/op-precedence,
             // r-sql-13b/agg-expression-composition, r-expr-1/b-fixed-point-fidelity, r-fix-expr-sql/dec-fixed-point-fidelity,
-            // r-expr-1b/op-plus-amp-precedence-and-types, r-def-expr-sql/expr-operator-spellings: \ is 4 (Long).
+            // r-expr-1b/op-plus-amp-precedence-and-types, r-def-expr-sql/expr-operator-spellings,
+            // r-q129-expr-funcs/scalar-decimal-and-null-args-{accdb,mdb} (dec_d2_idiv_d4, dec_lit_idiv, dec_r_idiv_lit): \ is 4 (Long).
             (OperandKind.LongLiteral, OperandKind.LongLiteral)
                 or (OperandKind.LongLiteral, OperandKind.Long)
                 or (OperandKind.Long, OperandKind.LongLiteral)
@@ -1350,8 +1396,12 @@ public sealed partial class BoundSelect
                 or (OperandKind.Currency, OperandKind.LongLiteral)
                 or (OperandKind.Single, OperandKind.LongLiteral)
                 or (OperandKind.StoredDecimal, OperandKind.LongLiteral)
+                or (OperandKind.LongLiteral, OperandKind.StoredDecimal)
+                or (OperandKind.StoredDecimal, OperandKind.StoredDecimal)
                 or (OperandKind.LongLiteral, OperandKind.Text)
                 or (OperandKind.Text, OperandKind.Text) => new(OperandKind.Long, 4, bothInner),
+            (OperandKind.StoredDecimal, var rk) when IsDecimalCompatibleScalar(rk) || IsDecimalWideningScalar(rk) => new(OperandKind.Long, 4, bothInner),
+            (var lk, OperandKind.StoredDecimal) when IsDecimalCompatibleScalar(lk) || IsDecimalWideningScalar(lk) => new(OperandKind.Long, 4, bothInner),
             // r-expr-1b/arith-intdiv-mod-types: CByte(7) \ CByte(2) and CInt(7) \ CInt(2) are 4 (Long); oleaut32 VarIdiv returns VT_I2.
             (OperandKind.CByte, OperandKind.CByte)
                 or (OperandKind.Integer, OperandKind.Integer) => new(OperandKind.Long, 4, false),
@@ -1364,7 +1414,7 @@ public sealed partial class BoundSelect
         {
             // r-expr-1b/meta-conversion-field-types, r-expr-1/b-intdiv-mod, r-expr-1b/arith-intdiv-mod-types, r-expr-1b/op-precedence,
             // r-sql-13b/agg-expression-composition, r-sql-13b/group-expression-forms, r-expr-1b/op-plus-amp-precedence-and-types,
-            // r-def-expr-sql/expr-operator-spellings: Mod is 4 (Long).
+            // r-def-expr-sql/expr-operator-spellings, r-q129 (dec_d2_mod_d4, dec_lit_mod, dec_r_mod_lit): Mod is 4 (Long).
             (OperandKind.LongLiteral, OperandKind.LongLiteral)
                 or (OperandKind.LongLiteral, OperandKind.Long)
                 or (OperandKind.Long, OperandKind.LongLiteral)
@@ -1378,8 +1428,13 @@ public sealed partial class BoundSelect
                 or (OperandKind.BooleanLiteral, OperandKind.LongLiteral)
                 or (OperandKind.Currency, OperandKind.LongLiteral)
                 or (OperandKind.Single, OperandKind.LongLiteral)
+                or (OperandKind.StoredDecimal, OperandKind.LongLiteral)
+                or (OperandKind.LongLiteral, OperandKind.StoredDecimal)
+                or (OperandKind.StoredDecimal, OperandKind.StoredDecimal)
                 or (OperandKind.Date, OperandKind.LongLiteral)
                 or (OperandKind.Text, OperandKind.Text) => new(OperandKind.Long, 4, bothInner),
+            (OperandKind.StoredDecimal, var rk) when IsDecimalCompatibleScalar(rk) || IsDecimalWideningScalar(rk) => new(OperandKind.Long, 4, bothInner),
+            (var lk, OperandKind.StoredDecimal) when IsDecimalCompatibleScalar(lk) || IsDecimalWideningScalar(lk) => new(OperandKind.Long, 4, bothInner),
             // r-expr-1b/arith-intdiv-mod-types: CByte(7) Mod CByte(2) and CInt(7) Mod CInt(2) are 4 (Long); oleaut32 VarMod returns VT_I2.
             (OperandKind.CByte, OperandKind.CByte)
                 or (OperandKind.Integer, OperandKind.Integer) => new(OperandKind.Long, 4, false),
@@ -1467,43 +1522,36 @@ public sealed partial class BoundSelect
                 // r-expr-1b/arith-overflow-promotion: 0.1 + 0.2 and 1 + 0.5 are 20 (Decimal).
                 (OperandKind.DecimalLiteral, OperandKind.DecimalLiteral)
                     or (OperandKind.LongLiteral, OperandKind.DecimalLiteral) => new(OperandKind.DecimalLiteral, 20, true),
-                // r-expr-1/b-mixed-precedence, r-fix-expr-sql/dec-mixed-precedence, r-fix-expr-sql/dec-fixed-point-fidelity:
-                // M + D and D + M are 7 (Double); inner VarAdd with Decimal can be VT_DECIMAL.
-                (OperandKind.StoredDecimal, OperandKind.Double)
-                    or (OperandKind.Double, OperandKind.StoredDecimal) => new(OperandKind.Double, 7, false),
-                // r-fix-wire-ado/fields-meta-decimal-expressions (x1: N + 1, x5: N + N -> Type 131, (18,4)),
-                // r-fix-wire-ado/create-fdec-dao-put & create-fdec-sql-literal (FDecS + 1, FDecS + FDecS, FDecI + 1 -> Type 20, VT_DECIMAL),
-                // r-fix-expr-sql/dec-mixed-precedence (M + L, M + C, C + M -> Type 20, VT_DECIMAL),
-                // r-fix-expr-sql/dec-fixed-point-fidelity (M + 0, M + C -> Type 20, VT_DECIMAL):
-                (OperandKind.StoredDecimal, OperandKind.LongLiteral)
-                    or (OperandKind.StoredDecimal, OperandKind.Long)
-                    when left.DecimalScale is 0 or 4 =>
-                    new(OperandKind.StoredDecimal, 20, bothInner, DecimalPrecision: left.DecimalPrecision, DecimalScale: left.DecimalScale),
-                // r-fix-expr-sql/dec-mixed-precedence (M Decimal(28,4) + C / C + M -> Type 20, VT_DECIMAL):
-                (OperandKind.StoredDecimal, OperandKind.Currency)
-                    when left.DecimalScale == 4 =>
-                    new(OperandKind.StoredDecimal, 20, bothInner, DecimalPrecision: left.DecimalPrecision, DecimalScale: left.DecimalScale),
-                (OperandKind.Currency, OperandKind.StoredDecimal)
-                    when right.DecimalScale == 4 =>
-                    new(OperandKind.StoredDecimal, 20, bothInner, DecimalPrecision: right.DecimalPrecision, DecimalScale: right.DecimalScale),
+                // r-q129-expr-funcs/scalar-decimal-and-null-args-accdb (bg_add, bg_radd): BigInt + StoredDecimal -> Type 16 (BigInt), inner VarType 14.
+                (OperandKind.BigInt, OperandKind.StoredDecimal)
+                    or (OperandKind.StoredDecimal, OperandKind.BigInt) => new(OperandKind.BigInt, 16, false),
+                // r-expr-1/b-mixed-precedence, r-fix-expr-sql/dec-mixed-precedence, r-fix-expr-sql/dec-fixed-point-fidelity,
+                // r-q129-expr-funcs/scalar-decimal-and-null-args-{accdb,mdb} (dm_sng_add, dm_dbl_add):
+                // StoredDecimal + Single/Double is 7 (Double); inner VarAdd with Decimal is VT_DECIMAL.
+                (OperandKind.StoredDecimal, OperandKind.Single or OperandKind.Double)
+                    or (OperandKind.Single or OperandKind.Double, OperandKind.StoredDecimal) => new(OperandKind.Double, 7, false),
                 // r-expr-1/b-mixed-precedence (calls 10[0].1[14].1, 10[0].1[15].1: M Decimal(38,0) + C / C + M -> Type 20;
                 // Vals.M is Null in that record, so InnerMatchesDao stays false and static DecimalScale stays unset):
                 (OperandKind.StoredDecimal, OperandKind.Currency)
-                    when left.DecimalScale == 0 =>
+                    when left.DecimalPrecision > 28 =>
                     new(OperandKind.Unknown, 20, false),
                 (OperandKind.Currency, OperandKind.StoredDecimal)
-                    when right.DecimalScale == 0 =>
+                    when right.DecimalPrecision > 28 =>
                     new(OperandKind.Unknown, 20, false),
-                (OperandKind.StoredDecimal, OperandKind.StoredDecimal)
-                    when (left.DecimalPrecision, left.DecimalScale) is (18, 4) or (28, 28)
-                    && left.DecimalPrecision == right.DecimalPrecision
-                    && left.DecimalScale == right.DecimalScale
-                    => new(OperandKind.StoredDecimal, 20, bothInner, DecimalPrecision: left.DecimalPrecision, DecimalScale: left.DecimalScale),
-                // r-q-expr-sql/dec-scale-compare (a + b: DECIMAL(28,4) + DECIMAL(28,20) -> Double Type 7):
-                (OperandKind.StoredDecimal, OperandKind.StoredDecimal)
-                    when left.DecimalPrecision == 28 && right.DecimalPrecision == 28
-                    && ((left.DecimalScale == 4 && right.DecimalScale == 20) || (left.DecimalScale == 20 && right.DecimalScale == 4))
-                    => new(OperandKind.Double, 7, false),
+                // r-fix-expr-sql/dec-mixed-precedence, r-q129 (dm_cur_add, dm_byte/int/lng/bool/dt/txtnum_add):
+                (OperandKind.StoredDecimal, OperandKind.Currency) =>
+                    new(OperandKind.StoredDecimal, 20, bothInner, DecimalPrecision: 28, DecimalScale: (byte)Math.Max(left.DecimalScale ?? 0, (byte)4)),
+                (OperandKind.Currency, OperandKind.StoredDecimal) =>
+                    new(OperandKind.StoredDecimal, 20, bothInner, DecimalPrecision: 28, DecimalScale: (byte)Math.Max(right.DecimalScale ?? 0, (byte)4)),
+                (OperandKind.StoredDecimal, OperandKind.StoredDecimal) => CombineStoredDecimals(left, right, bothInner),
+                (OperandKind.StoredDecimal, var rk) when IsDecimalCompatibleScalar(rk) =>
+                    new(OperandKind.StoredDecimal, 20, bothInner, DecimalPrecision: left.DecimalPrecision, DecimalScale: left.DecimalScale),
+                (var lk, OperandKind.StoredDecimal) when IsDecimalCompatibleScalar(lk) =>
+                    new(OperandKind.StoredDecimal, 20, bothInner, DecimalPrecision: right.DecimalPrecision, DecimalScale: right.DecimalScale),
+                (OperandKind.StoredDecimal, var rk) when IsDecimalWideningScalar(rk) =>
+                    new(OperandKind.StoredDecimal, 20, bothInner, DecimalPrecision: 28, DecimalScale: left.DecimalScale),
+                (var lk, OperandKind.StoredDecimal) when IsDecimalWideningScalar(lk) =>
+                    new(OperandKind.StoredDecimal, 20, bothInner, DecimalPrecision: 28, DecimalScale: right.DecimalScale),
                 // r-expr-1/b-mixed-precedence, r-fix-expr-sql/dec-mixed-precedence, r-expr-1b/op-plus-amp-precedence-and-types,
                 // r-expr-1/c-date-payloads, r-def-expr-sql/expr-literals-date-forms: Date + number/Date/Text is 8 (Date).
                 (OperandKind.Date, OperandKind.LongLiteral)
@@ -1575,11 +1623,32 @@ public sealed partial class BoundSelect
                     or (OperandKind.LongLiteral, OperandKind.Double)
                     or (OperandKind.Double, OperandKind.LongLiteral)
                     or (OperandKind.Single, OperandKind.LongLiteral) => new(OperandKind.Double, 7, bothInner),
-                // r-q-expr-sql/dec-scale-compare (a - b: DECIMAL(28,4) - DECIMAL(28,20) -> Double Type 7):
-                (OperandKind.StoredDecimal, OperandKind.StoredDecimal)
-                    when left.DecimalPrecision == 28 && right.DecimalPrecision == 28
-                    && ((left.DecimalScale == 4 && right.DecimalScale == 20) || (left.DecimalScale == 20 && right.DecimalScale == 4))
-                    => new(OperandKind.Double, 7, false),
+                // r-q129-expr-funcs/scalar-decimal-and-null-args-accdb (bg_sub): BigInt - StoredDecimal -> Type 16 (BigInt), inner VarType 14.
+                (OperandKind.BigInt, OperandKind.StoredDecimal)
+                    or (OperandKind.StoredDecimal, OperandKind.BigInt) => new(OperandKind.BigInt, 16, false),
+                // r-q129-expr-funcs/scalar-decimal-and-null-args-{accdb,mdb} (dm_sng_sub, dm_dbl_sub):
+                (OperandKind.StoredDecimal, OperandKind.Single or OperandKind.Double)
+                    or (OperandKind.Single or OperandKind.Double, OperandKind.StoredDecimal) => new(OperandKind.Double, 7, false),
+                // r-q-expr-sql/dec-scale-compare, r-q129 (dec_d2_sub_d4, dec_d4_sub_d2, dm_cur/byte/int/lng/bool/dt/txtnum_sub, dp_sub/lsub, dec_lit_sub):
+                (OperandKind.StoredDecimal, OperandKind.StoredDecimal) => CombineStoredDecimals(left, right, bothInner),
+                (OperandKind.StoredDecimal, OperandKind.Currency)
+                    when left.DecimalPrecision > 28 =>
+                    new(OperandKind.Unknown, 20, false),
+                (OperandKind.Currency, OperandKind.StoredDecimal)
+                    when right.DecimalPrecision > 28 =>
+                    new(OperandKind.Unknown, 20, false),
+                (OperandKind.StoredDecimal, OperandKind.Currency) =>
+                    new(OperandKind.StoredDecimal, 20, bothInner, DecimalPrecision: 28, DecimalScale: (byte)Math.Max(left.DecimalScale ?? 0, (byte)4)),
+                (OperandKind.Currency, OperandKind.StoredDecimal) =>
+                    new(OperandKind.StoredDecimal, 20, bothInner, DecimalPrecision: 28, DecimalScale: (byte)Math.Max(right.DecimalScale ?? 0, (byte)4)),
+                (OperandKind.StoredDecimal, var rk) when IsDecimalCompatibleScalar(rk) =>
+                    new(OperandKind.StoredDecimal, 20, bothInner, DecimalPrecision: left.DecimalPrecision, DecimalScale: left.DecimalScale),
+                (var lk, OperandKind.StoredDecimal) when IsDecimalCompatibleScalar(lk) =>
+                    new(OperandKind.StoredDecimal, 20, bothInner, DecimalPrecision: right.DecimalPrecision, DecimalScale: right.DecimalScale),
+                (OperandKind.StoredDecimal, var rk) when IsDecimalWideningScalar(rk) =>
+                    new(OperandKind.StoredDecimal, 20, bothInner, DecimalPrecision: 28, DecimalScale: left.DecimalScale),
+                (var lk, OperandKind.StoredDecimal) when IsDecimalWideningScalar(lk) =>
+                    new(OperandKind.StoredDecimal, 20, bothInner, DecimalPrecision: 28, DecimalScale: right.DecimalScale),
                 // r-expr-1/b-mixed-precedence, r-fix-expr-sql/dec-mixed-precedence, r-expr-1b/arith-overflow-promotion,
                 // r-expr-1/c-date-payloads, r-def-expr-sql/expr-literals-date-forms: Date - Date is 7 (Double).
                 (OperandKind.Date, OperandKind.Date) => new(OperandKind.Double, 7, bothInner),
@@ -1638,10 +1707,15 @@ public sealed partial class BoundSelect
                 // r-expr-1/b-mixed-precedence, r-fix-expr-sql/dec-mixed-precedence: Currency * Double is 7 (Double).
                 (OperandKind.Currency, OperandKind.Double)
                     or (OperandKind.Double, OperandKind.Currency) => new(OperandKind.Double, 7, bothInner),
-                // r-expr-1b/arith-overflow-promotion, r-fix-expr-sql/dec-fixed-point-fidelity: Currency * Decimal is 7 (Double);
-                // oleaut32 VarMul with Decimal returns VT_DECIMAL.
+                // r-q129-expr-funcs/scalar-decimal-and-null-args-accdb (bg_mul): BigInt * StoredDecimal -> Type 16 (BigInt), inner VarType 14.
+                (OperandKind.BigInt, OperandKind.StoredDecimal)
+                    or (OperandKind.StoredDecimal, OperandKind.BigInt) => new(OperandKind.BigInt, 16, false),
+                // r-expr-1b/arith-overflow-promotion, r-fix-expr-sql/dec-fixed-point-fidelity,
+                // r-q129-expr-funcs/scalar-decimal-and-null-args-{accdb,mdb} (dm_sng_mul, dm_dbl_mul, dm_cur_mul):
+                // StoredDecimal * (Single | Double | Currency) projects Field.Type 7 (Double), inner VarType 14 (Decimal).
                 (OperandKind.Currency, OperandKind.DecimalLiteral)
-                    or (OperandKind.StoredDecimal, OperandKind.Currency) => new(OperandKind.Double, 7, false),
+                    or (OperandKind.StoredDecimal, OperandKind.Single or OperandKind.Double or OperandKind.Currency)
+                    or (OperandKind.Single or OperandKind.Double or OperandKind.Currency, OperandKind.StoredDecimal) => new(OperandKind.Double, 7, false),
                 // r-expr-1/b-mixed-precedence, r-fix-expr-sql/dec-mixed-precedence, r-expr-1/b-floating-fidelity,
                 // r-expr-1b/arith-overflow-promotion, r-expr-1b/op-precedence, r-expr-1b/rnd-seeded-sequences:
                 // floating products are 7 (Double).
@@ -1663,18 +1737,16 @@ public sealed partial class BoundSelect
                 (OperandKind.StoredDecimal, OperandKind.DecimalLiteral) when left.DecimalScale == 4 => new(OperandKind.Double, 7, false),
                 // r-q-expr-sql/dec-scale-compare (c * 1: DECIMAL(28,28) * 1 -> Double Type 7):
                 (OperandKind.StoredDecimal, OperandKind.LongLiteral) when left.DecimalScale == 28 => new(OperandKind.Double, 7, false),
-                // r-fix-wire-ado/create-fdec-dao-put & create-fdec-sql-literal (FDecS * 3, FDecI * 2 -> Type 20, VT_DECIMAL),
-                // r-fix-expr-sql/dec-mixed-precedence (M * L -> Type 20, VT_DECIMAL),
-                // r-fix-expr-sql/dec-fixed-point-fidelity (M * 1 -> Type 20, VT_DECIMAL):
-                (OperandKind.StoredDecimal, OperandKind.LongLiteral)
-                    or (OperandKind.StoredDecimal, OperandKind.Long)
-                    when left.DecimalScale is 0 or 4
-                    => new(OperandKind.StoredDecimal, 20, bothInner, DecimalPrecision: left.DecimalPrecision, DecimalScale: left.DecimalScale),
-                // r-q-expr-sql/dec-scale-compare (a * b: DECIMAL(28,4) * DECIMAL(28,20) -> Double Type 7):
-                (OperandKind.StoredDecimal, OperandKind.StoredDecimal)
-                    when left.DecimalPrecision == 28 && right.DecimalPrecision == 28
-                    && ((left.DecimalScale == 4 && right.DecimalScale == 20) || (left.DecimalScale == 20 && right.DecimalScale == 4))
-                    => new(OperandKind.Double, 7, false),
+                // r-fix-wire-ado/create-fdec-dao-put, r-fix-expr-sql/dec-mixed-precedence, r-q129 (dec_d2_mul_d4, dm_byte/int/lng/bool/dt/txtnum_mul, dec_lit_mul):
+                (OperandKind.StoredDecimal, OperandKind.StoredDecimal) => CombineStoredDecimals(left, right, bothInner),
+                (OperandKind.StoredDecimal, var rk) when IsDecimalCompatibleScalar(rk) =>
+                    new(OperandKind.StoredDecimal, 20, bothInner, DecimalPrecision: left.DecimalPrecision, DecimalScale: left.DecimalScale),
+                (var lk, OperandKind.StoredDecimal) when IsDecimalCompatibleScalar(lk) =>
+                    new(OperandKind.StoredDecimal, 20, bothInner, DecimalPrecision: right.DecimalPrecision, DecimalScale: right.DecimalScale),
+                (OperandKind.StoredDecimal, var rk) when IsDecimalWideningScalar(rk) =>
+                    new(OperandKind.StoredDecimal, 20, bothInner, DecimalPrecision: 28, DecimalScale: left.DecimalScale),
+                (var lk, OperandKind.StoredDecimal) when IsDecimalWideningScalar(lk) =>
+                    new(OperandKind.StoredDecimal, 20, bothInner, DecimalPrecision: 28, DecimalScale: right.DecimalScale),
                 // r-expr-1b/arith-overflow-promotion: #1/1/2000# * 2 is 7 (Double).
                 (OperandKind.Date, OperandKind.LongLiteral) => new(OperandKind.Double, 7, bothInner),
                 // r-expr-1/b-plus-versus-concat, r-expr-1b/op-plus-amp-precedence-and-types, r-def-expr-sql/expr-operator-spellings:
@@ -1984,8 +2056,9 @@ public sealed partial class BoundSelect
         /// Compute static ADO/OLE DB Decimal Precision &amp; NumericScale for expression shapes decided by retained records
         /// (r-fix-wire-ado/fields-meta-decimal-expressions, r-ado-1b/fields-meta-expressions), never inspecting runtime row values.
         /// </summary>
-        private static void AssignStaticDecimalMetadata(ResultColumn column, SyntaxNode root, OperandKind resultKind)
+        private static void AssignStaticDecimalMetadata(ResultColumn column, SyntaxNode root, StaticTypeResult result)
         {
+            OperandKind resultKind = result.Kind;
             // Bare Decimal literal (e.g. 1.5 -> Precision=28, Scale=1; r-ado-1b/fields-meta-expressions e14).
             if (root is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Number, Value.Vt: (ushort)VarType.Decimal }
                 && TryDecimalLiteralScale(root.Text, out byte litScale))
@@ -1994,30 +2067,39 @@ public sealed partial class BoundSelect
                 column.DecimalScale = litScale;
                 return;
             }
-            // Stored Decimal unary negation (-N) or binary arithmetic over stored Decimal column(s) with identical (P, S)
-            // (r-fix-wire-ado/fields-meta-decimal-expressions x1/x3/x4/x5: Precision=18, Scale=4).
-            if (resultKind == OperandKind.StoredDecimal && column.Program.Fields.Count > 0)
+            // Stored Decimal unary negation (-N) or binary arithmetic over stored Decimal column(s)
+            // (r-fix-wire-ado/fields-meta-decimal-expressions x1/x3/x4/x5, r-q129 ars_ado_d2_d4 / ars_ado_d2_mix):
+            if (resultKind == OperandKind.StoredDecimal)
             {
-                ColumnDescriptor? stored = null;
-                foreach (ColumnBinding fb in column.Program.Fields)
+                if (result.DecimalPrecision is byte rp && result.DecimalScale is byte rs)
                 {
-                    if (fb.Column.TypeCode != NativeTypes.Numeric || fb.Column.CalculatedResultType is not null)
-                    {
-                        continue;
-                    }
-                    if (stored is null)
-                    {
-                        stored = fb.Column;
-                    }
-                    else if (stored.NumericPrecision != fb.Column.NumericPrecision || stored.NumericScale != fb.Column.NumericScale)
-                    {
-                        return; // mixed precision/scale not recorded
-                    }
+                    column.DecimalPrecision = rp;
+                    column.DecimalScale = rs;
+                    return;
                 }
-                if (stored is not null)
+                if (column.Program.Fields.Count > 0)
                 {
-                    column.DecimalPrecision = stored.NumericPrecision;
-                    column.DecimalScale = stored.NumericScale;
+                    ColumnDescriptor? stored = null;
+                    foreach (ColumnBinding fb in column.Program.Fields)
+                    {
+                        if (fb.Column.TypeCode != NativeTypes.Numeric || fb.Column.CalculatedResultType is not null)
+                        {
+                            continue;
+                        }
+                        if (stored is null)
+                        {
+                            stored = fb.Column;
+                        }
+                        else if (stored.NumericPrecision != fb.Column.NumericPrecision || stored.NumericScale != fb.Column.NumericScale)
+                        {
+                            return;
+                        }
+                    }
+                    if (stored is not null)
+                    {
+                        column.DecimalPrecision = stored.NumericPrecision;
+                        column.DecimalScale = stored.NumericScale;
+                    }
                 }
                 return;
             }

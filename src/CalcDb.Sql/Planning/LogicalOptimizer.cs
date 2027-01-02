@@ -372,7 +372,7 @@ public static class LogicalOptimizer
         List<RewriteDecision> decisions,
         HashSet<string> seenKeys)
     {
-        if (node is LogicalFilter filter && !filter.IsHaving && filter.Child is LogicalJoin join && !join.IsSubqueryJoin)
+        if (node is LogicalFilter filter && !filter.IsHaving && !filter.IsHavingPreFilter && filter.Child is LogicalJoin join && !join.IsSubqueryJoin)
         {
             // Only derive transitive predicates from PureTotal conjuncts BEFORE any non-PureTotal conjunct!
             var allPurePreds = new List<LogicalPredicate>();
@@ -492,7 +492,7 @@ public static class LogicalOptimizer
         {
             CollectLeadingPureTotalPredicates(scan.PushedPredicates, target);
         }
-        else if (node is LogicalFilter f && !f.IsHaving)
+        else if (node is LogicalFilter f && !f.IsHaving && !f.IsHavingPreFilter)
         {
             CollectLeadingPureTotalPredicates(f.Predicates, target);
             CollectInnerJoinPredicates(f.Child, target);
@@ -741,7 +741,7 @@ public static class LogicalOptimizer
         List<RewriteDecision> decisions,
         HashSet<string> seenKeys)
     {
-        if (node is LogicalFilter filter && !filter.IsHaving)
+        if (node is LogicalFilter filter && !filter.IsHaving && !filter.IsHavingPreFilter)
         {
             LogicalNode child = PushFiltersAndReduceOuterJoins(
                 filter.Child, sources, enableOuterReduction, enablePushdown, ref nextId, decisions, seenKeys);

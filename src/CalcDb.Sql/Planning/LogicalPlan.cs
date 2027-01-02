@@ -180,10 +180,11 @@ public sealed record LogicalFilter(
     SemanticContract Contract,
     LogicalNode Child,
     ImmutableArray<LogicalPredicate> Predicates,
-    bool IsHaving = false)
+    bool IsHaving = false,
+    bool IsHavingPreFilter = false)
     : LogicalNode(NodeId, Contract, Child.OutputSlots)
 {
-    public override string OperatorName => IsHaving ? "HavingFilter" : "Filter";
+    public override string OperatorName => IsHaving ? "HavingFilter" : (IsHavingPreFilter ? "HavingPreFilter" : "Filter");
     public override IReadOnlyList<LogicalNode> Children => [Child];
 
     public override string FormatHeader()

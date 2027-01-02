@@ -216,13 +216,23 @@ public sealed class StaticFieldTypeTests
     }
 
     [Theory]
-    [InlineData("SELECT M + M28 AS v FROM T")]
-    [InlineData("SELECT M28_20 * 1 AS v FROM T")]
-    [InlineData("SELECT 1 + M AS v FROM T")]
-    [InlineData("SELECT M28_4 - M28_4 AS v FROM T")]
-    [InlineData("SELECT M28_4 * M28_4 AS v FROM T")]
-    [InlineData("SELECT M / C AS v FROM T")]
-    [InlineData("SELECT M - L AS v FROM T")]
+    [InlineData("SELECT M + M28 AS v FROM T", 7, ColumnTypeRule.NotModelled)]
+    [InlineData("SELECT M28_20 * 1 AS v FROM T", 20, ColumnTypeRule.Bound)]
+    [InlineData("SELECT 1 + M AS v FROM T", 20, ColumnTypeRule.Bound)]
+    [InlineData("SELECT M28_4 - M28_4 AS v FROM T", 20, ColumnTypeRule.Bound)]
+    [InlineData("SELECT M28_4 * M28_4 AS v FROM T", 20, ColumnTypeRule.Bound)]
+    [InlineData("SELECT M / C AS v FROM T", 7, ColumnTypeRule.NotModelled)]
+    [InlineData("SELECT M - L AS v FROM T", 20, ColumnTypeRule.Bound)]
+    public void StoredDecimal_arithmetic_combinations_resolve_decided_static_field_types(string sql, int expectedType, ColumnTypeRule expectedRule)
+    {
+        // Sealed in evidence/r-q129-expr-funcs/scalar-decimal-and-null-args-{accdb,mdb}.
+        using BoundSelect plan = Prepare(sql);
+        ResultColumn col = Assert.Single(plan.Columns);
+        Assert.Equal(expectedType, col.FieldType);
+        Assert.Equal(expectedRule, col.TypeRule);
+    }
+
+    [Theory]
     [InlineData("SELECT MemoCol + MemoCol AS v FROM T")]
     [InlineData("SELECT DT * DT AS v FROM T")]
     [InlineData("SELECT Y + Y AS v FROM T")]

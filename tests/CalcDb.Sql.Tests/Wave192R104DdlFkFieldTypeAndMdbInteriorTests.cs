@@ -478,8 +478,13 @@ public sealed unsafe class Wave192R104DdlFkFieldTypeAndMdbInteriorTests
             Assert.Single(cntRows);
             Assert.Equal(new object?[] { 3, 2, 2, 2, 2, 2, 2, 2, 2 }, cntRows[0]);
 
-            // Negative boundaries & r-q126 m29 (IIf(Bin16, G) -> Text 10).
-            AssertBindNotModelled(db, "SELECT ID, IIf(ID = 1, G, Null) AS IG FROM FT ORDER BY 2", "NotModelled.OrderByNumber");
+            // Sealed in r-q125-sql-clauses/groupby-having-orderby-{accdb,mdb} (o16_gid_iif_pos):
+            // positional ORDER BY 2 over a GUID IIf projection (Field.Type 15) is admitted and sorts NULL before GUIDs.
+            List<object?[]> ordGuidIif = ReadRows(db, "SELECT ID, IIf(ID = 1, G, Null) AS IG FROM FT ORDER BY 2, 1");
+            Assert.Equal(3, ordGuidIif.Count);
+            Assert.Null(ordGuidIif[0][1]);
+            Assert.Null(ordGuidIif[1][1]);
+            Assert.NotNull(ordGuidIif[2][1]);
             AssertBindNotModelled(db, "SELECT DISTINCT IIf(ID = 1, LBin, Null) AS ILB FROM FT", "NotModelled.FieldType");
             using (BoundSelect pBinGuid = Prepare(db, "SELECT ID, IIf(ID = 1, Bin16, G) AS Mixed FROM FT"))
             {

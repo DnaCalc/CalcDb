@@ -36,6 +36,7 @@ public sealed class DerivedScopeOp : IPhysicalOperator, IKnownRowCountOperator
 
     private SelectCursor? _childCursor;
     private List<NativeVariant[]>? _materializedRows;
+    private List<RowId?>? _materializedBaseRowIds;
     private bool _ownsMaterializedRows;
     private bool _anyReferenced;
     private int _width;
@@ -43,6 +44,7 @@ public sealed class DerivedScopeOp : IPhysicalOperator, IKnownRowCountOperator
     private long _streamIndex;
     private bool _childUnordered;
     private bool _lastRowUnordered;
+    private RowId _lastRowBaseRowId;
     private SqlFailure? _lastRowUnionMoveFailure;
     private UnionRowFailureDetail? _lastRowUnionFailureDetail;
     private bool _eof;
@@ -100,6 +102,9 @@ public sealed class DerivedScopeOp : IPhysicalOperator, IKnownRowCountOperator
     /// <summary>Whether the most recently pulled row came from an unordered inner run.</summary>
     public bool LastRowUnordered => _lastRowUnordered;
 
+    /// <summary>Underlying base table <see cref="RowId"/> of the most recently pulled row for single-base-table derived queries.</summary>
+    public RowId LastRowBaseRowId => _lastRowBaseRowId;
+
     /// <summary>Number of columns in each materialized derived row.</summary>
     public int ColumnWidth => _width;
 
@@ -126,6 +131,16 @@ public sealed class DerivedScopeOp : IPhysicalOperator, IKnownRowCountOperator
         _ownsMaterializedRows = false;
         return _materializedRows;
     }
+
+    internal List<RowId?>? TakeMaterializedBaseRowIds() => _materializedBaseRowIds;
+
+    private bool TracksBaseRowIds() =>
+        !_innerSelect.Grouped
+        && !_innerSelect.IsUnion
+        && !_innerSelect.IsCrosstab
+        && _innerSelect.Predicate != SelectPredicate.Distinct
+        && _innerSelect.Sources.Count == 1
+        && _innerSelect.Sources[0].Subquery is null;
 
     public static RowId EncodeDerivedRowId(long rowIndex) =>
         new((uint)(rowIndex >> 8), (byte)(rowIndex & 0xFF));
@@ -173,6 +188,7 @@ public sealed class DerivedScopeOp : IPhysicalOperator, IKnownRowCountOperator
         // Materialize all derived rows upfront so RowCount is known immediately for smaller-side hash build
         // and INLJ outer driving, closing the inner cursor as early as possible.
         var rows = new List<NativeVariant[]>();
+        List<RowId?>? baseRowIds = TracksBaseRowIds() ? [] : null;
         bool anyUnordered = false;
         try
         {
@@ -192,6 +208,9 @@ public sealed class DerivedScopeOp : IPhysicalOperator, IKnownRowCountOperator
                     ClearOwnedRows(rows);
                     return false;
                 }
+                RowId? thisBaseRowId = baseRowIds is not null && child.TryStandCurrentRowId(0, out RowId innerRid)
+                    ? innerRid
+                    : null;
                 var rowVals = new NativeVariant[_width];
                 bool rowDeleted = false;
                 if (_anyReferenced)
@@ -231,6 +250,7 @@ public sealed class DerivedScopeOp : IPhysicalOperator, IKnownRowCountOperator
                     continue;
                 }
                 rows.Add(rowVals);
+                baseRowIds?.Add(thisBaseRowId);
                 child.MoveNext();
             }
             if (child.FetchFailure is { } last)
@@ -240,6 +260,7 @@ public sealed class DerivedScopeOp : IPhysicalOperator, IKnownRowCountOperator
                 return false;
             }
             _materializedRows = rows;
+            _materializedBaseRowIds = baseRowIds;
             _ownsMaterializedRows = true;
             _childUnordered = anyUnordered;
             _pos = 0;
@@ -328,6 +349,9 @@ public sealed class DerivedScopeOp : IPhysicalOperator, IKnownRowCountOperator
             }
             bool thisRowUnordered = false;
             bool rowDeleted = false;
+            RowId thisBaseRowId = TracksBaseRowIds() && child.TryStandCurrentRowId(0, out RowId innerRid)
+                ? innerRid
+                : default;
             NativeVariant[] rowVals = _anyReferenced ? new NativeVariant[_width] : [];
             if (_anyReferenced)
             {
@@ -366,6 +390,7 @@ public sealed class DerivedScopeOp : IPhysicalOperator, IKnownRowCountOperator
             {
                 continue;
             }
+            _lastRowBaseRowId = thisBaseRowId;
 
             long idx = _streamIndex++;
             _lastRowUnordered = thisRowUnordered;
@@ -566,7 +591,7 @@ public sealed class DerivedScopeOp : IPhysicalOperator, IKnownRowCountOperator
                 }
             }
 
-            var row = new ResultRow(default, -1, roots.Count, derivedIdx);
+            var row = new ResultRow(op.LastRowBaseRowId, -1, roots.Count, derivedIdx);
             SqlFailure? rowUnionFail = propagateUnionRowFailures ? op.LastRowUnionMoveFailure : null;
             bool? whereResult;
             if (rowUnionFail is not null && plan.Where is not null)
@@ -706,6 +731,10 @@ public sealed class DerivedScopeOp : IPhysicalOperator, IKnownRowCountOperator
 
         List<NativeVariant[]> rows = op.TakeMaterializedRows()!;
         host.JoinedDerived[sourceIndex] = rows;
+        if (host.JoinedDerivedBaseRowIds is not null)
+        {
+            host.JoinedDerivedBaseRowIds[sourceIndex] = op.TakeMaterializedBaseRowIds();
+        }
         host.JoinedDerivedOrdered![sourceIndex] = op.IsOrdered;
         return rows;
     }

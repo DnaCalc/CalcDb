@@ -848,6 +848,13 @@ public static class SqlParser
             {
                 syntax.Dispose();
                 fragment = null;
+                int clauseEnd = ScanClauseExpressionEnd(start);
+                if (ContainsUnquotedIdentityToken(s, start, clauseEnd))
+                {
+                    // ACE supports @@IDENTITY (last inserted AutoNumber; r-fix-fmt-sort/fmt2b-au-reseed-ladder),
+                    // whereas arbitrary @@FOO fails ACE 3075 (r-q129 lx_at2_foo). Keep @@IDENTITY honestly NotModelled.
+                    return Open("NotModelled.IdentityQuery", "SELECT @@IDENTITY is not modelled");
+                }
                 if (!f.IsNotModelled && Depth(start, s.Length) >= 31)
                 {
                     return new SqlFailure(SqlPhase.Parse, 3075, SqlFailure.TruncateAceDescription($"Expression too complex{SqlFailure.QueryExpression}{s[start..].TrimEnd()}'.")) { ExcerptExact = false };
@@ -861,7 +868,7 @@ public static class SqlParser
                 }
                 if (f.Message == ExpressionMessages.CommaSyntax || f.FullClauseExcerpt)
                 {
-                    int spanEnd = ScanClauseExpressionEnd(start);
+                    int spanEnd = clauseEnd;
                     if (f.Message == ExpressionMessages.SyntaxError && spanEnd < s.Length && s[spanEnd] == ';')
                     {
                         spanEnd++;
@@ -874,6 +881,59 @@ public static class SqlParser
             statement.Fragments.Add(fragment);
             _p = end;
             return Complexity(fragment);
+        }
+
+        private static bool ContainsUnquotedIdentityToken(string source, int start, int end)
+        {
+            const string token = "@@IDENTITY";
+            int p = start;
+            char quote = '\0';
+            while (p < end)
+            {
+                char c = source[p];
+                if (quote != '\0')
+                {
+                    if (quote == '[')
+                    {
+                        if (c == ']')
+                        {
+                            quote = '\0';
+                        }
+                    }
+                    else if (c == quote)
+                    {
+                        if (quote is '\'' or '"' && p + 1 < end && source[p + 1] == quote)
+                        {
+                            p += 2;
+                            continue;
+                        }
+                        quote = '\0';
+                    }
+                    p++;
+                    continue;
+                }
+                if (c == '#' && TrySkipClosedDateLiteral(source, start, p, out int afterDate) && afterDate <= end)
+                {
+                    p = afterDate;
+                    continue;
+                }
+                if (c is '\'' or '"' or '[' or '`')
+                {
+                    quote = c;
+                    p++;
+                    continue;
+                }
+                if (c == '@'
+                    && p + token.Length <= end
+                    && source.AsSpan(p, token.Length).Equals(token, StringComparison.OrdinalIgnoreCase)
+                    && (p == start || (!IsWordPart(source[p - 1]) && source[p - 1] != '@'))
+                    && (p + token.Length == end || !IsWordPart(source[p + token.Length])))
+                {
+                    return true;
+                }
+                p++;
+            }
+            return false;
         }
 
         private static bool TryRewriteBareBracedGuids(
@@ -2045,7 +2105,7 @@ public static class SqlParser
             }
             do
             {
-                if (Item(statement, allowWith, allowInto, allowForeignParameterMarkers: !allowPivot) is { } itemFailure)
+                if (Item(statement, allowWith, allowInto, allowForeignParameterMarkers: true) is { } itemFailure)
                 {
                     return itemFailure;
                 }
@@ -2135,7 +2195,7 @@ public static class SqlParser
                     // r-def-expr-sql/sql-text-framing-forms call 147: "SELECT 1 AS v FROM ONE WHERE" -> 3145.
                     return SqlFailure.Ace(SqlPhase.Parse, 3145, "Syntax error in WHERE clause.");
                 }
-                if (Clause(statement, out Fragment? where, allowForeignParameterMarkers: !allowPivot, whereFollowers) is { } f)
+                if (Clause(statement, out Fragment? where, allowForeignParameterMarkers: true, whereFollowers) is { } f)
                 {
                     return f;
                 }
@@ -2159,7 +2219,7 @@ public static class SqlParser
                 }
                 do
                 {
-                    if (Clause(statement, out Fragment? key, groupFollowers) is { } f)
+                    if (Clause(statement, out Fragment? key, allowForeignParameterMarkers: true, groupFollowers) is { } f)
                     {
                         return f;
                     }
@@ -2170,7 +2230,7 @@ public static class SqlParser
             if (TakeWord("HAVING"))
             {
                 string[] havingFollowers = allowPivot ? ["ORDER", "PIVOT"] : allowWith ? ["ORDER", "WITH"] : ["ORDER"];
-                if (Clause(statement, out Fragment? having, havingFollowers) is { } f)
+                if (Clause(statement, out Fragment? having, allowForeignParameterMarkers: true, havingFollowers) is { } f)
                 {
                     return f;
                 }
@@ -2192,7 +2252,7 @@ public static class SqlParser
                 }
                 do
                 {
-                    if (Clause(statement, out Fragment? key, orderFollowers) is { } f)
+                    if (Clause(statement, out Fragment? key, allowForeignParameterMarkers: true, orderFollowers) is { } f)
                     {
                         return f;
                     }

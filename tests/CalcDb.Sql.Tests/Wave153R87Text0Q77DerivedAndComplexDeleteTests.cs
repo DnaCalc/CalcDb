@@ -174,27 +174,29 @@ public sealed class Wave153R87Text0Q77DerivedAndComplexDeleteTests
             Assert.Equal("Id", bSameSource.Parameters[0].Name);
         }
 
-        // Negative boundaries for joined UPDATE with derived subquery: non-grouped, LEFT JOIN, and 3-table joins stay refused.
+        // Sealed in r-q125-sql-clauses/action-joined-update-{accdb,mdb} (u07-join-der, u08-join-der-agg, u09-join-qagg):
+        // non-grouped derived subquery binds (hitting duplicate-target guard when JC has multiple rows per PId),
+        // while LEFT JOIN and 3-table joins with a grouped derived subquery fail ACE 3073 ("Operation must use an updateable query.").
         ActionOutcome nonGrouped = ActionExecutor.Execute(
             "UPDATE JP INNER JOIN (SELECT PId, V FROM JC) AS s ON JP.Id = s.PId SET JP.Tot = s.V",
             db,
             options: 128);
         Assert.False(nonGrouped.Succeeded);
-        Assert.Equal("NotModelled.JoinedAction", nonGrouped.Failure?.NotModelled);
+        Assert.Equal("NotModelled.DuplicateJoinedUpdateTarget", nonGrouped.Failure?.NotModelled);
 
         ActionOutcome leftJoinGrouped = ActionExecutor.Execute(
             "UPDATE JP LEFT JOIN (SELECT PId, SUM(V) AS SV FROM JC GROUP BY PId) AS s ON JP.Id = s.PId SET JP.Tot = s.SV",
             db,
             options: 128);
         Assert.False(leftJoinGrouped.Succeeded);
-        Assert.Equal("NotModelled.JoinedAction", leftJoinGrouped.Failure?.NotModelled);
+        Assert.Equal(3073, leftJoinGrouped.Failure?.Number);
 
         ActionOutcome threeTableGrouped = ActionExecutor.Execute(
             "UPDATE (JP LEFT JOIN T1 ON JP.Id = T1.Id) INNER JOIN (SELECT PId, SUM(V) AS SV FROM JC GROUP BY PId) AS s ON JP.Id = s.PId SET JP.Tot = s.SV",
             db,
             options: 128);
         Assert.False(threeTableGrouped.Succeeded);
-        Assert.Equal("NotModelled.JoinedAction", threeTableGrouped.Failure?.NotModelled);
+        Assert.Equal(3073, threeTableGrouped.Failure?.Number);
     }
 
     [Fact]

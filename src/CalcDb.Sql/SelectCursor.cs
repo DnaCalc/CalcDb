@@ -204,6 +204,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         _plan.Where is { } where ? (_whereEvaluator ??= where.CreateEvaluator()) : null;
     private readonly int _derivedWidth;
     private readonly List<NativeVariant[]>?[]? _joinedDerived;
+    private readonly List<RowId?>?[]? _joinedDerivedBaseRowIds;
     private readonly long[]? _joinedDerivedRow;
     private readonly List<NativeVariant> _complexSlots;
     private readonly int _complexWidth;
@@ -428,6 +429,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         _derivedSlots = prepared.DerivedSlots;
         _derivedWidth = prepared.DerivedWidth;
         _joinedDerived = prepared.JoinedDerived;
+        _joinedDerivedBaseRowIds = prepared.JoinedDerivedBaseRowIds;
         _joinedDerivedRow = prepared.JoinedDerived is null ? null : new long[readers.Length];
         if (_joinedDerivedRow is not null)
         {
@@ -525,6 +527,20 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         }
         ResultRow row = _store[ordinal];
         Stand(row);
+        if ((uint)sourceIndex < (uint)_plan.Sources.Count && _plan.Sources[sourceIndex].Subquery is not null)
+        {
+            if (_readers.Length > 1)
+            {
+                long dIdx = _joinedDerivedRow is not null ? _joinedDerivedRow[sourceIndex] : -1;
+                List<RowId?>? baseIds = _joinedDerivedBaseRowIds?[sourceIndex];
+                rowId = dIdx >= 0 && baseIds is not null && dIdx < baseIds.Count ? baseIds[(int)dIdx] : null;
+            }
+            else
+            {
+                rowId = sourceIndex == 0 && row.Root != default ? row.Root : null;
+            }
+            return true;
+        }
         if (row.Tuple >= 0 && _readers.Length > 1)
         {
             rowId = _tuples[(row.Tuple * _readers.Length) + sourceIndex];
@@ -864,11 +880,8 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.NestedTransactionSelect", $"SELECT {kind} open at transaction depth {actionDb.Workspace.Depth} (> {TransactionCoordinator.MaxWriteDepth}) is not recorded");
             return null;
         }
-        if ((plan.HasForeignParameterMarker || plan.HasNonWhereQuestionParameterMarker) && parameters is not null)
-        {
-            failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.ParameterMarker", "supplying parameter values to a foreign parameter marker (@/:) or non-WHERE positional marker (?) is not recorded (evidence/r-def-expr-sql/sql-foreign-identifier-quoting, evidence/r-q102-ready-gate/querydef-mvf-join-delimited-and-params-accdb)");
-            return null;
-        }
+        // evidence/r-q129-expr-funcs/param-markers-contexts-{accdb,mdb} (qd_sel_at..qd_in_q):
+        // supplying parameter values to foreign (@/:) and non-WHERE positional (?) markers opens and projects normally.
         int missing = 0;
         for (int i = 0; i < plan.Parameters.Count; i++)
         {
@@ -1023,6 +1036,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             && plan.Grouped
             && plan.Keys.Count == 0
             && plan.Having is null
+            && plan.HavingPreFilter is null
             && plan.ComplexExpansionList.Count == 0
             && plan.Aggregates.Count == 1
             && plan.Parameters.Count == 0
@@ -1142,11 +1156,8 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             failure = unionFail;
             return null;
         }
-        if (plan.HasForeignParameterMarker && parameters.Length > 0)
-        {
-            failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.ParameterMarker", "supplying parameter values to a foreign parameter marker (@/:/?) in a subquery is not recorded");
-            return null;
-        }
+        // evidence/r-q129-expr-funcs/param-markers-contexts-{accdb,mdb} (qd_sub_at, qd_sub_q):
+        // supplying parameter values to foreign (@/:) and positional (?) markers inside subqueries opens normally.
         if (!SelectOpenValidator.CheckBigIntParameters(plan, out failure))
         {
             return null;

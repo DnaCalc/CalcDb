@@ -120,9 +120,14 @@ public sealed class Wave208DomainTypesAndCriteriaTests
         AssertDouble(cur, 4, 12.784267675545596);
         AssertDouble(cur, 5, 163.4375);
 
-        // Unprobed DStDevP / DVarP over Currency and Decimal stay honestly refused.
-        AssertOpenNotModelled(db, $"SELECT DStDevP('{col}','TDom') FROM TDom WHERE ID = 1", "NotModelled.DomainStatCurrencyDecimal", ansi92Like);
-        AssertOpenNotModelled(db, $"SELECT DVarP('{col}','TDom') FROM TDom WHERE ID = 1", "NotModelled.DomainStatCurrencyDecimal", ansi92Like);
+        // Sealed in r-q129-expr-funcs/domain-functions-core-{accdb,mdb} (ty_DStDevP_CCur, ty_DVarP_CCur, dec_DStDevP_*, dec_DVarP_*):
+        // DStDevP / DVarP over Currency and Decimal return population Double statistics.
+        using (BoundSelect pPop = Prepare(db, $"SELECT DStDevP('{col}','TDom') AS Sdp, DVarP('{col}','TDom') AS Vp FROM TDom WHERE ID = 1", ansi92Like))
+        using (SelectCursor cPop = OpenSnapshot(db, pPop))
+        {
+            AssertDouble(cPop, 0, Math.Sqrt(163.4375 * 3.0 / 4.0));
+            AssertDouble(cPop, 1, 163.4375 * 3.0 / 4.0);
+        }
     }
 
     [Theory]

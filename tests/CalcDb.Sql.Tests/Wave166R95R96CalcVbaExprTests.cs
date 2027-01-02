@@ -706,11 +706,19 @@ public sealed class Wave166R95R96CalcVbaExprTests(ITestOutputHelper output)
             Assert.NotNull(sngDef);
             Assert.True(sngDef!.Sample(out _, out string? sErr), sErr);
         }
+        // Sealed in r-q129-expr-funcs/func-availability-contexts-{accdb,mdb}: Binary clock defaults bind cleanly;
+        // ExtendedDateTime clock defaults remain refused by name.
         ColumnDescriptor binCol = MakeCol("Bin", NativeTypes.Binary, 8);
-        Assert.Null(binder.BindDefault(null!, binCol, "Now()", out string? binRefusal));
-        Assert.StartsWith("NotModelled.Function:", binRefusal);
+        using (IFieldDefault? binDef = binder.BindDefault(null!, binCol, "Now()", out string? binRefusal))
+        {
+            Assert.Null(binRefusal);
+            Assert.NotNull(binDef);
+        }
         ColumnDescriptor dt2Col = MakeCol("DT2", NativeTypes.ExtendedDateTime, 42);
-        Assert.Null(binder.BindDefault(null!, dt2Col, "Date()", out string? dt2Refusal));
-        Assert.StartsWith("NotModelled.ExtendedDateTimeClockDefault:", dt2Refusal);
+        using (IFieldDefault? dt2Def = binder.BindDefault(null!, dt2Col, "Date()", out string? dt2Refusal))
+        {
+            Assert.Null(dt2Refusal);
+            Assert.NotNull(dt2Def);
+        }
     }
 }

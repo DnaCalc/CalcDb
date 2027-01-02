@@ -802,13 +802,18 @@ public sealed class Wave190R102JoinedTxnDdlQueryDefTests(ITestOutputHelper outpu
         Assert.False(aliasQd.Succeeded);
         Assert.Equal("NotModelled.QueryDefDelimitedIdentifier", aliasQd.Failure?.NotModelled);
 
-        // Multiple foreign @ markers remain NotModelled.ParameterMarker.
-        Assert.Null(BoundSelect.Prepare("SELECT ID FROM PData WHERE Cat = @a AND Amt = @b", db, out SqlFailure? multiAt));
-        Assert.Equal("NotModelled.ParameterMarker", multiAt?.NotModelled);
-
-        // Positional ? inside subquery remains NotModelled.ParameterMarker.
-        Assert.Null(BoundSelect.Prepare("SELECT ID FROM PData WHERE ID IN (SELECT ID FROM PData WHERE Amt = ?)", db, out SqlFailure? subQ));
-        Assert.Equal("NotModelled.ParameterMarker", subQ?.NotModelled);
+        // Sealed in r-q129-expr-funcs/param-markers-contexts-{accdb,mdb} (sq_2at, sq_sub_q):
+        // multiple foreign @ markers and positional ? inside a subquery bind cleanly (2 and 1 parameters).
+        using (BoundSelect? multiAtPlan = BoundSelect.Prepare("SELECT ID FROM PData WHERE Cat = @a AND Amt = @b", db, out SqlFailure? multiAt))
+        {
+            Assert.Null(multiAt);
+            Assert.Equal(2, multiAtPlan!.Parameters.Count);
+        }
+        using (BoundSelect? subQPlan = BoundSelect.Prepare("SELECT ID FROM PData WHERE ID IN (SELECT ID FROM PData WHERE Amt = ?)", db, out SqlFailure? subQ))
+        {
+            Assert.Null(subQ);
+            Assert.Single(subQPlan!.Parameters);
+        }
 
         // 3-part MVF .Value outside JOIN ON on a non-MVF join remains NotModelled.MvfJoinClause.
         Assert.Null(BoundSelect.Prepare("SELECT T1.ID, T1.Tags.Value FROM T1 INNER JOIN PData ON T1.ID = PData.ID", db, out SqlFailure? nonMvfJoin));
@@ -857,7 +862,8 @@ public sealed class Wave190R102JoinedTxnDdlQueryDefTests(ITestOutputHelper outpu
             Assert.Contains("NotModelled.QueryDefMvfJoin", badRes.Refused?.NotWritten ?? "");
         }
 
-        // Gate 4 Major #4: supplying parameter values to non-WHERE '?' (projection) stays refused as NotModelled.ParameterMarker.
+        // Sealed in r-q129-expr-funcs/param-markers-contexts-{accdb,mdb} (qd_sel_q):
+        // supplying parameter values to non-WHERE '?' (projection) opens and projects the supplied value.
         using (BoundSelect? projQ = BoundSelect.Prepare("SELECT ? FROM PData", db, out SqlFailure? projFail))
         {
             Assert.Null(projFail);
@@ -866,8 +872,8 @@ public sealed class Wave190R102JoinedTxnDdlQueryDefTests(ITestOutputHelper outpu
             Assert.Null(omitted);
             Assert.Equal(3061, omitFail?.Number);
             using SelectCursor? supplied = SelectCursor.Open(projQ, db, ResultKind.Snapshot, [MakeInt32Variant(1)], out SqlFailure? supFail);
-            Assert.Null(supplied);
-            Assert.Equal("NotModelled.ParameterMarker", supFail?.NotModelled);
+            Assert.Null(supFail);
+            Assert.NotNull(supplied);
         }
 
         // Gate 4 Major #1: depth-2 DROP TABLE of a depth-1-created table stays refused and does not corrupt parent TxnCreatedTables.

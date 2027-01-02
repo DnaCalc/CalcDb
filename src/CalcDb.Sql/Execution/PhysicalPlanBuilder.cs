@@ -709,7 +709,7 @@ public static class PhysicalPlanBuilder
                         trackUnordered: true,
                         materializeAllAtOpen: true,
                         explicitParameters: host?.CopyNullableParameters());
-                    return new DerivedScopeBindingOp(derivedOp, slot, joinedDerived, joinedDerivedOrdered);
+                    return new DerivedScopeBindingOp(derivedOp, slot, joinedDerived, joinedDerivedOrdered, host?.JoinedDerivedBaseRowIds);
                 }
 
             case PhysicalOperatorKind.Filter:
@@ -1494,7 +1494,8 @@ public static class PhysicalPlanBuilder
                         return child;
                     }
                     ExpressionProgram? predProg = node.PredicateProgram ?? bound.Where;
-                    if (predProg is null || state.ChildPredicateAlreadyFused)
+                    bool isHavingPreFilter = bound.HavingPreFilter is not null && ReferenceEquals(predProg, bound.HavingPreFilter);
+                    if (predProg is null || (state.ChildPredicateAlreadyFused && !isHavingPreFilter))
                     {
                         return child;
                     }

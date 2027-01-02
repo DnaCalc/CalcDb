@@ -211,7 +211,7 @@ internal static unsafe class CompositeIndexSeek
 
         candidates = matched.Count == 0 ? [] : [.. matched];
         inIndexOrder = keepIndexOrder;
-        exactFullWhere = best.IsExactFullWhere;
+        exactFullWhere = best.IsExactFullWhere && plan.HavingPreFilter is null;
         return true;
     }
 

@@ -302,12 +302,14 @@ public sealed unsafe class SqlHostExtensionTests
                 Assert.Equal(3085, actFail.Number);
             }
 
-            // Unregistered custom UDF under standalone null context -> NotModelled.Function.
+            // Sealed in r-q129-expr-funcs/func-availability-contexts-{accdb,mdb} (sel_unknown):
+            // unregistered custom UDF under standalone null context fails ACE 3085 ("Undefined function ...").
             using (BoundSelect? udfStandalone = BoundSelect.Prepare("SELECT HostDouble(V) FROM H1", db, out SqlFailure? udfFail))
             {
                 Assert.Null(udfStandalone);
                 Assert.NotNull(udfFail);
-                Assert.True(udfFail.IsNotModelled);
+                Assert.False(udfFail!.IsNotModelled);
+                Assert.Equal(3085, udfFail.Number);
             }
 
             // Unknown function when opt-in hostContext IS attached -> ACE 3085.

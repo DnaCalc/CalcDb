@@ -235,11 +235,13 @@ public sealed class FilterOp : IPhysicalOperator
 {
     private readonly IPhysicalOperator _child;
     private readonly ExpressionProgram _predicateProgram;
+    private readonly ExpressionProgram? _secondaryPredicateProgram;
     private readonly TableDefinition? _table;
     private readonly RowReader? _externalReader;
     private readonly bool _childCarriesComplexSlots;
 
     private ExpressionEvaluator? _evaluator;
+    private ExpressionEvaluator? _secondaryEvaluator;
     private RowReader? _ownedReader;
     private RowReader? _activeReader;
     private OperatorExpressionRow? _evalRow;
@@ -251,7 +253,8 @@ public sealed class FilterOp : IPhysicalOperator
         ExpressionProgram predicateProgram,
         TableDefinition? table = null,
         RowReader? sharedReader = null,
-        bool childCarriesComplexSlots = false)
+        bool childCarriesComplexSlots = false,
+        ExpressionProgram? secondaryPredicateProgram = null)
     {
         ArgumentNullException.ThrowIfNull(metadata);
         ArgumentNullException.ThrowIfNull(child);
@@ -259,6 +262,7 @@ public sealed class FilterOp : IPhysicalOperator
         Metadata = metadata;
         _child = child;
         _predicateProgram = predicateProgram;
+        _secondaryPredicateProgram = secondaryPredicateProgram;
         _table = table;
         _externalReader = sharedReader;
         _childCarriesComplexSlots = childCarriesComplexSlots;
@@ -276,10 +280,15 @@ public sealed class FilterOp : IPhysicalOperator
 
         _evaluator?.Dispose();
         _evaluator = _predicateProgram.CreateEvaluator();
+        _secondaryEvaluator?.Dispose();
+        _secondaryEvaluator = _secondaryPredicateProgram?.CreateEvaluator();
         _evalRow = new OperatorExpressionRow(context);
 
         // Open a base-table RowReader when the predicate reads base fields or evaluates correlated subqueries.
-        if (_predicateProgram.Fields.Count > 0 || _predicateProgram.UsesSubqueries)
+        if (_predicateProgram.Fields.Count > 0
+            || _predicateProgram.UsesSubqueries
+            || _secondaryPredicateProgram is { Fields.Count: > 0 }
+            || _secondaryPredicateProgram is { UsesSubqueries: true })
         {
             if (_externalReader is not null)
             {
@@ -342,6 +351,12 @@ public sealed class FilterOp : IPhysicalOperator
             }
 
             RowTest verdict = TestPredicateRaw(_activeReader, _evaluator, _evalRow, context, out ExpressionFailure? exprFail);
+            ExpressionEvaluator activeEval = _evaluator;
+            if (verdict == RowTest.Match && _secondaryEvaluator is not null)
+            {
+                activeEval = _secondaryEvaluator;
+                verdict = TestPredicateRaw(_activeReader, _secondaryEvaluator, _evalRow, context, out exprFail);
+            }
             switch (verdict)
             {
                 case RowTest.Match:
@@ -367,7 +382,7 @@ public sealed class FilterOp : IPhysicalOperator
                     }
                     SqlPhase errPhase = context.IsSubquery
                         || context.BoundSelect.IsDomainAggregate
-                        || _evaluator.LastFailureWasSubqueryOrDomain
+                        || activeEval.LastFailureWasSubqueryOrDomain
                         ? SqlPhase.Open
                         : SqlPhase.Fetch;
                     string src = context.BoundSelect.Source;
@@ -427,6 +442,8 @@ public sealed class FilterOp : IPhysicalOperator
         _disposed = true;
         _evaluator?.Dispose();
         _evaluator = null;
+        _secondaryEvaluator?.Dispose();
+        _secondaryEvaluator = null;
         _ownedReader?.Dispose();
         _ownedReader = null;
         _activeReader = null;

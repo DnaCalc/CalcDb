@@ -70,6 +70,8 @@ internal sealed class Prepared
 
     public List<NativeVariant[]>?[]? JoinedDerived { get; init; }
 
+    public List<RowId?>?[]? JoinedDerivedBaseRowIds { get; init; }
+
     public required List<NativeVariant> ComplexSlots { get; init; }
 
     public int ComplexWidth { get; init; }

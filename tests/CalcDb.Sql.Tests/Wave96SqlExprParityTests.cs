@@ -190,8 +190,15 @@ public sealed unsafe class Wave96SqlExprParityTests
             Assert.Equal(0L, v.Int64);
         }
 
-        // Unprobed neighbour stays NotModelled.Function.
-        AssertBindNotModelled(db, "SELECT [Len](1) AS v FROM One", "NotModelled.Function");
+        // Sealed in r-q129-expr-funcs/func-availability-contexts-{accdb,mdb} (sel_brk_len):
+        // bracketed [Len](1) fails ACE 3085 ("Undefined function 'Len' in expression.").
+        using (BoundSelect? brkLen = BoundSelect.Prepare("SELECT [Len](1) AS v FROM One", db, out SqlFailure? brkFail))
+        {
+            Assert.Null(brkLen);
+            Assert.NotNull(brkFail);
+            Assert.False(brkFail!.IsNotModelled);
+            Assert.Equal(3085, brkFail.Number);
+        }
     }
 
     // ---- Rule 4: r-fix-expr-sql/nz-free-forms -----------------------------------------------------------------------

@@ -188,14 +188,16 @@ public sealed partial class BoundSelect
             if (target.ConditionalPlan is not null)
             {
                 keyRoot = target.Root ?? o.Expression.Syntax.Root!;
-                if (target.FieldType == 10)
+                if (target.FieldType is 9 or 10 or 15)
                 {
                     // evidence/r-q126-order-agg-union/mixed-order-group-distinct-{accdb,mdb} (m28, m29, m31):
-                    // positional ORDER BY referencing a mixed Binary/GUID -> Text (Field.Type 10) IIf projection.
+                    // positional ORDER BY referencing a mixed Binary/GUID -> Text (Field.Type 10) IIf projection;
+                    // evidence/r-q125-sql-clauses/groupby-having-orderby-{accdb,mdb} (o15_bin_iif_pos, o16_gid_iif_pos):
+                    // positional ORDER BY referencing a Binary (Field.Type 9) or GUID (Field.Type 15) IIf projection.
                     key = target.Program;
                     return null;
                 }
-                return Open("NotModelled.OrderByNumber", "ORDER BY position referencing a Binary/LongBinary/GUID IIf projection is not recorded");
+                return Open("NotModelled.OrderByNumber", "ORDER BY position referencing an unrecorded conditional IIf projection");
             }
             if (target.Program.BareField is { } bf)
             {
@@ -386,11 +388,22 @@ public sealed partial class BoundSelect
                 }
                 else
                 {
-                    bool allowBareBinaryKey = Field(k.Syntax.Root!) is { TypeCode: NativeTypes.Binary };
-                    bool allowBareGuidKey = Field(k.Syntax.Root!) is { TypeCode: NativeTypes.Guid };
+                    bool allowBareBinaryKey = Field(k.Syntax.Root!) is { TypeCode: NativeTypes.Binary }
+                        || IsBareDerivedFieldType(k.Syntax.Root!, 9);
+                    bool allowBareGuidKey = Field(k.Syntax.Root!) is { TypeCode: NativeTypes.Guid }
+                        || IsBareDerivedFieldType(k.Syntax.Root!, 15);
+                    bool prevDerivedBinGuid = _scope.AllowDerivedDistinctBinaryGuid;
                     _scope.TreatAliasesAsParameters = true;
-                    kf = Program(k, _scope, out key, allowBareBinary: allowBareBinaryKey, allowBareGuid: allowBareGuidKey);
-                    _scope.TreatAliasesAsParameters = false;
+                    _scope.AllowDerivedDistinctBinaryGuid = prevDerivedBinGuid || allowBareBinaryKey || allowBareGuidKey;
+                    try
+                    {
+                        kf = Program(k, _scope, out key, allowBareBinary: allowBareBinaryKey, allowBareGuid: allowBareGuidKey);
+                    }
+                    finally
+                    {
+                        _scope.TreatAliasesAsParameters = false;
+                        _scope.AllowDerivedDistinctBinaryGuid = prevDerivedBinGuid;
+                    }
                     if (kf is not null)
                     {
                         return kf;
@@ -426,24 +439,22 @@ public sealed partial class BoundSelect
                         return SqlFailure.Ace(SqlPhase.Bind, 3464, SqlMessages.DataTypeMismatch);
                     }
                     // r-q53-conv-abspos-subq-loc/groupby-expr-decagg-dao-*, subq-grp-decagg-ado-*,
-                    // r-sql-13b/group-expression-forms, r-q126-order-agg-union/mixed-order-group-distinct-{accdb,mdb} (m04, m17, m24, m33):
+                    // r-sql-13b/group-expression-forms, r-q126-order-agg-union/mixed-order-group-distinct-{accdb,mdb} (m04, m17, m24, m33),
+                    // r-q125-sql-clauses/groupby-having-orderby-{accdb,mdb} (g01..g04, g07..g11):
                     // admit non-subquery GROUP BY expressions; projected static-type check runs only if the key is projected in SELECT.
                     StaticTypeResult st = StaticTypeOf(k.Syntax.Root!, null);
-                    // evidence/r-q77-lab-ready-gate/compactor-complex-self-fk-insert-select-and-group-expr (354891b4ce.a1 calls 199-205):
-                    // admit projected GROUP BY DatePart(...) (DAO Field.Type = 4 Long; SelectCursor projects VT_I2 -> VT_I4).
-                    bool isDatePart = k.Syntax.Root is { Kind: SyntaxKind.Call, Text: { } fn }
-                        && fn.Equals("DatePart", StringComparison.OrdinalIgnoreCase)
-                        && st.FieldType == 4;
+                    bool isNullKey = k.Syntax.Root is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Null };
+                    if (isNullKey)
+                    {
+                        // evidence/r-q125-sql-clauses/groupby-having-orderby-{accdb,mdb} (g11_null_key):
+                        // SELECT Null AS N, Count(*) FROM G GROUP BY Null projects Field.Type = 0, Size = 0, VT_NULL.
+                        st = new StaticTypeResult(OperandKind.Unknown, 0, true);
+                    }
                     // evidence/r-q108-ready-gate & evidence/r-q126-order-agg-union/mixed-order-group-distinct-{accdb,mdb} (m04, m33):
                     // GROUP BY mixed Text conditional coerces group keys to Text (FieldType 10).
                     bool isMixedTextGroupKey = IsMixedTextOrderConditional(k.Syntax.Root!) && st.FieldType == 10;
-                    bool isMixedConditional = k.Syntax.Root is { Kind: SyntaxKind.Call, Text: { } cfn }
-                        && (cfn.Equals("IIf", StringComparison.OrdinalIgnoreCase)
-                            || cfn.Equals("Switch", StringComparison.OrdinalIgnoreCase)
-                            || cfn.Equals("Choose", StringComparison.OrdinalIgnoreCase))
-                        && st.FieldType is 3 or 4 or 5 or 7 or 8 or 10 or 16;
-                    bool knownProjected = st.FieldType is int ft and (3 or 4 or 5 or 7 or 8 or 10 or 16)
-                        && (st.InnerMatchesDao || isDatePart || isMixedTextGroupKey || isMixedConditional)
+                    bool knownProjected = (isNullKey
+                            || st.FieldType is int ft and (1 or 2 or 3 or 4 or 5 or 6 or 7 or 8 or 9 or 10 or 15 or 16 or 20))
                         && (keyConditional is not null || !key!.UsesSlots);
                     bool derivedMemoPrefix = false;
                     if (!knownProjected
@@ -456,17 +467,31 @@ public sealed partial class BoundSelect
                         && bound.SourceList[kSrc].Subquery is { } derivedSubq)
                     {
                         ResultColumn inner = derivedSubq.Columns[kCol];
-                        // r-q2-expr-sql/fold-many-FG calls 19, 23[0].1[0]: grouping by and projecting a Double aggregate from a derived subquery (Type 7, Size 8).
-                        if (inner.TypeRule == ColumnTypeRule.Bound && inner.FieldType == 7 && inner.Origin == ColumnOrigin.Aggregate)
+                        // r-q2-expr-sql/fold-many-FG, r-sql-13b/memo-distinct-scope,
+                        // r-q125-sql-clauses/groupby-having-orderby-{accdb,mdb} (g07_der_bool, g08_der_guid, g09_der_bin):
+                        // grouping by a derived column of any recorded scalar type (YesNo, Byte, Int, Long, Currency, Single,
+                        // Double, Date, Binary, Text, GUID, BigInt, Decimal) or plain base-column Memo.
+                        if (inner.TypeRule == ColumnTypeRule.Bound
+                            && inner.FieldType is int dft and (1 or 2 or 3 or 4 or 5 or 6 or 7 or 8 or 9 or 10 or 15 or 16 or 20))
                         {
-                            st = new StaticTypeResult(OperandKind.Double, 7, true);
-                            knownProjected = true;
-                        }
-                        // r-sql-13b/memo-distinct-scope call 15: grouping by and projecting a Long base column from a derived subquery
-                        // (`SELECT p, Count(*) AS n FROM (SELECT DISTINCT p, m FROM MMP) GROUP BY p ORDER BY p`, Type 4, Size 4).
-                        else if (inner.TypeRule == ColumnTypeRule.Bound && inner.FieldType == 4 && inner.Origin == ColumnOrigin.BaseColumn)
-                        {
-                            st = new StaticTypeResult(OperandKind.Long, 4, true);
+                            OperandKind dKind = dft switch
+                            {
+                                1 => OperandKind.YesNo,
+                                2 => OperandKind.Byte,
+                                3 => OperandKind.Integer,
+                                4 => OperandKind.Long,
+                                5 => OperandKind.Currency,
+                                6 => OperandKind.Single,
+                                7 => OperandKind.Double,
+                                8 => OperandKind.Date,
+                                9 => OperandKind.Binary,
+                                10 => OperandKind.Text,
+                                15 => OperandKind.Guid,
+                                16 => OperandKind.BigInt,
+                                20 => OperandKind.StoredDecimal,
+                                _ => OperandKind.Unknown,
+                            };
+                            st = new StaticTypeResult(dKind, dft, true, DecimalPrecision: inner.DecimalPrecision, DecimalScale: inner.DecimalScale);
                             knownProjected = true;
                         }
                         // evidence/r-q100-ready-gate/sql-mixed-order-subquery-and-distinct-memo-accdb (d1cd977115.a1 calls 201-204):
@@ -487,14 +512,21 @@ public sealed partial class BoundSelect
                     bound.KeyConditionalPlans.Add(keyConditional);
                     bound.KeyReferenced.Add(false);
                     keys.Add(k.Syntax.Root!);
-                    keyTypes.Add((knownProjected ? (st.FieldType switch { 3 => VarType.I2, 4 => VarType.I4, 5 => VarType.Currency, 7 => VarType.R8, 8 => VarType.Date, 16 => VarType.I8, _ => VarType.Bstr }) : VarType.Empty, StaticType.Value));
+                    VarType keyVt = !knownProjected ? VarType.Empty
+                        : isNullKey ? VarType.Null
+                        : DeclaredVarTypeOfFieldType(st.FieldType);
+                    keyTypes.Add((keyVt, st.FieldType == 1 ? StaticType.Boolean : StaticType.Value));
                     keyFieldTypes.Add(null);
                     keyStaticTypes.Add(knownProjected ? st : default);
                 }
                 else
                 {
                     _ = key!.ReleaseHostFunctions();
-                    return Open("NotModelled.GroupByExpression", "a GROUP BY key containing a subquery");
+                    // evidence/r-q125-sql-clauses/groupby-having-orderby-{accdb,mdb} (g06_subq_key):
+                    // GROUP BY (SELECT ...) fails ACE 3075 ("Syntax error in query expression ...").
+                    string rawKey = k.Text(syntax.Source).Trim();
+                    string excerpt = rawKey.EndsWith(')') ? rawKey[..^1] : rawKey;
+                    return SqlFailure.Ace(SqlPhase.Bind, 3075, $"Syntax error in query expression '{excerpt}'.");
                 }
             }
             return null;
@@ -549,12 +581,13 @@ public sealed partial class BoundSelect
                     {
                         // r-sql-13b/pivot-clause-forms #155, r-sql-13b/memo-distinct-scope #15,
                         // r-fix-expr-sql/eq-decimal-bigint-groups #76..#130,
-                        // evidence/r-q100-ready-gate/sql-mixed-order-subquery-and-distinct-memo-accdb (d1cd977115.a1 calls 201-204):
+                        // evidence/r-q100-ready-gate/sql-mixed-order-subquery-and-distinct-memo-accdb (d1cd977115.a1 calls 201-204),
+                        // evidence/r-q125-sql-clauses/groupby-having-orderby-{accdb,mdb} (g07_der_bool, g08_der_guid, g09_der_bin):
                         // a GROUP BY key drawn directly from a derived table inherits its derived column's type and size
-                        // for recorded scalar types and base-column Memo (OLE/Binary/unprobed types stay refused).
+                        // for recorded scalar types and base-column Memo (OLE stays refused).
                         ResultColumn innerCol = keySubq.Columns[mCol];
                         bool isRecordedDerivedGroupKey = innerCol.TypeRule == ColumnTypeRule.Bound
-                            && (innerCol.FieldType is (3 or 4 or 5 or 7 or 10 or 20)
+                            && (innerCol.FieldType is (1 or 2 or 3 or 4 or 5 or 6 or 7 or 8 or 9 or 10 or 15 or 16 or 20)
                                 || (innerCol.FieldType == 12
                                     && innerCol.Origin == ColumnOrigin.BaseColumn
                                     && innerCol.SourceColumn?.Column.CalculatedResultType is null));
@@ -606,7 +639,8 @@ public sealed partial class BoundSelect
                     else
                     {
                         // r-q53-conv-abspos-subq-loc/groupby-expr-decagg-dao-*, subq-grp-decagg-ado-*,
-                        // r-sql-13b/group-expression-forms: projected GROUP BY expression key.
+                        // r-sql-13b/group-expression-forms, r-q125-sql-clauses/groupby-having-orderby-{accdb,mdb} (g01..g04, g10, g11):
+                        // projected GROUP BY expression key.
                         StaticTypeResult st = keyStaticTypes[slot];
                         if (st.FieldType is not int ft)
                         {
@@ -617,7 +651,19 @@ public sealed partial class BoundSelect
                         column.TypeRule = ColumnTypeRule.Bound;
                         column.FieldType = ft;
                         column.TypeOpen = null;
-                        column.Size = ft switch { 3 => 2, 4 => 4, 5 or 7 or 8 or 16 => 8, 10 => 0, _ => null };
+                        column.Size = ft switch
+                        {
+                            0 => 0,
+                            1 or 2 => 1,
+                            3 => 2,
+                            4 or 6 => 4,
+                            5 or 7 or 8 or 16 => 8,
+                            9 or 10 => 0,
+                            15 or 20 => 16,
+                            _ => null,
+                        };
+                        column.DecimalPrecision = st.DecimalPrecision;
+                        column.DecimalScale = st.DecimalScale;
                         column.SourceTable = "";
                         column.SourceField = "";
                     }
@@ -837,30 +883,62 @@ public sealed partial class BoundSelect
             output.Item = null;
             if (syntax.Having is { } having)
             {
-                bool hasAggregate = Walk(having.Syntax.Root!).Any(n => AggregateOf(n) is not null);
-                if (keys.Count == 0 && !hasAggregate && Walk(having.Syntax.Root!).Any(n => n.Kind == SyntaxKind.Name))
+                if (keys.Count == 0)
                 {
-                    if (syntax.Where is not null)
+                    // r-sql-13b/group-aggregate-placement call 45 (SELECT Count(*) FROM GA HAVING v > 3),
+                    // r-q125-sql-clauses/groupby-having-orderby-{accdb,mdb} (h01..h03, h05_whr_havfld, h06_mix_fld_agg):
+                    // without GROUP BY, aggregate-free source-field conjuncts in HAVING apply as pre-aggregation row filters
+                    // (stored in bound.HavingPreFilter without re-binding syntax.Where), while aggregate/parameter/constant
+                    // conjuncts filter the aggregated row.
+                    var havConjuncts = new List<SyntaxNode>();
+                    Conjuncts(having.Syntax.Root!, havConjuncts);
+                    var preAggNodes = new List<SyntaxNode>();
+                    var postAggNodes = new List<SyntaxNode>();
+                    foreach (SyntaxNode c in havConjuncts)
                     {
-                        return Open("NotModelled.HavingField", "HAVING over a field without GROUP BY alongside a WHERE clause");
+                        bool cHasAgg = Walk(c).Any(n => AggregateOf(n) is not null);
+                        bool cHasField = HasUngroupedSourceField(c);
+                        if (cHasAgg && cHasField)
+                        {
+                            return Open("NotModelled.HavingField", "HAVING without GROUP BY mixing a source field and an aggregate in one conjunct (ACE's answer not recorded)");
+                        }
+                        if (!cHasAgg && cHasField)
+                        {
+                            preAggNodes.Add(c);
+                        }
+                        else
+                        {
+                            postAggNodes.Add(c);
+                        }
                     }
-                    // r-sql-13b/group-aggregate-placement call 45: SELECT Count(*) AS n FROM GA HAVING v > 3
-                    // applies the aggregate-free HAVING predicate as a pre-aggregation row filter (returns n = 6).
-                    _scope.InWhere = true;
-                    SqlFailure? hwf = Program(having, _scope, out ExpressionProgram? hw);
-                    _scope.InWhere = false;
-                    if (hwf is not null)
+                    if (preAggNodes.Count > 0)
                     {
-                        return hwf;
+                        SyntaxNode preRoot = Conjoin(preAggNodes);
+                        _scope.InWhere = true;
+                        SqlFailure? hwf = Program(preRoot, having, _scope, out ExpressionProgram? hw);
+                        _scope.InWhere = false;
+                        if (hwf is not null)
+                        {
+                            return hwf;
+                        }
+                        bound.SetHavingPreFilter(hw!, preRoot);
                     }
-                    bound.SetWhere(hw!);
+                    if (postAggNodes.Count > 0)
+                    {
+                        SyntaxNode postRoot = Conjoin(postAggNodes);
+                        output.Item = having.Text(syntax.Source);
+                        _scope.TreatAliasesAsParameters = true;
+                        SqlFailure? hf = Program(postRoot, having, output, out ExpressionProgram? h);
+                        _scope.TreatAliasesAsParameters = false;
+                        if (hf is not null)
+                        {
+                            return hf;
+                        }
+                        bound.SetHaving(h!);
+                    }
                 }
                 else
                 {
-                    if (keys.Count == 0 && Walk(having.Syntax.Root!).Any(n => n.Kind == SyntaxKind.Name && !Walk(having.Syntax.Root!).Any(a => AggregateOf(a) is not null && Walk(a).Contains(n))))
-                    {
-                        return Open("NotModelled.HavingField", "HAVING mixing an ungrouped field and an aggregate without GROUP BY");
-                    }
                     output.Item = having.Text(syntax.Source);
                     _scope.TreatAliasesAsParameters = true;
                     SqlFailure? hf = Program(having, output, out ExpressionProgram? h);
@@ -873,6 +951,81 @@ public sealed partial class BoundSelect
                 }
             }
             return BindOrderClause(keys, output);
+        }
+
+        private bool HasUngroupedSourceField(SyntaxNode node)
+        {
+            if (AggregateOf(node) is not null)
+            {
+                return false;
+            }
+            if (!node.IsParameterMarker
+                && node.Kind == SyntaxKind.Name
+                && node.Text is { } name
+                && _scope.Slot(name) is not null
+                && !_scope.IsDeclaredParameter(name))
+            {
+                return true;
+            }
+            if (node.Left is not null && HasUngroupedSourceField(node.Left))
+            {
+                return true;
+            }
+            if (node.Right is not null && HasUngroupedSourceField(node.Right))
+            {
+                return true;
+            }
+            foreach (SyntaxNode item in node.Items)
+            {
+                if (HasUngroupedSourceField(item))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private bool IsBareDerivedFieldType(SyntaxNode node, int daoFieldType)
+        {
+            if (node.Kind != SyntaxKind.Name || node.Text is not { } name)
+            {
+                return false;
+            }
+            if (_scope.Slot(name) is int src && src >= 0 && src < bound.SourceList.Count
+                && bound.SourceList[src].Subquery is { } sub)
+            {
+                string colName = UnbracketIdent(ExtractUnqualifiedIdentPart(name));
+                int colIdx = bound.SourceList[src].SubqueryColumn(colName);
+                return colIdx >= 0 && sub.Columns[colIdx].FieldType == daoFieldType;
+            }
+            return false;
+        }
+
+        private static string ExtractUnqualifiedIdentPart(string name)
+        {
+            bool inBracket = false;
+            int lastDot = -1;
+            for (int i = 0; i < name.Length; i++)
+            {
+                char ch = name[i];
+                if (inBracket)
+                {
+                    if (ch == ']')
+                    {
+                        inBracket = false;
+                    }
+                    continue;
+                }
+                if (ch == '[')
+                {
+                    inBracket = true;
+                }
+                else if (ch == '.')
+                {
+                    lastDot = i;
+                }
+            }
+            return lastDot >= 0 ? name[(lastDot + 1)..] : name;
         }
 
         private SqlFailure? BindCrosstab()
@@ -996,11 +1149,11 @@ public sealed partial class BoundSelect
                         ?? (pSub.Columns[pCol].SourceColumn?.Column is { } pSrcCol ? ColumnFacts.DaoType(pSrcCol) : null))
                     : StaticTypeOf(xtab.Pivot.Syntax.Root!, null).FieldType;
 
-            // r-sql-13b/pivot-parameter-positions #142/#144/#155: crosstab queries do not infer undeclared parameters;
-            // unresolved names fail 3070 ("does not recognize '<name>' as a valid field name or expression.").
+            // r-sql-13b/pivot-parameter-positions #142/#144/#155, r-q129-expr-funcs/param-markers-contexts-{accdb,mdb} (sq_xtab_at, sq_xtab_q):
+            // crosstab queries do not infer undeclared named/@/: parameters (ACE 3070), while positional '?' stays a parameter (ACE 3061 when unbound).
             foreach (QueryParameter p in bound.ParameterList)
             {
-                if (!p.Declared)
+                if (!p.Declared && p.Name != "?")
                 {
                     _ = transformProgram!.ReleaseHostFunctions();
                     _ = pivotProgram.ReleaseHostFunctions();

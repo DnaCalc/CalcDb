@@ -247,10 +247,8 @@ public sealed partial class BoundSelect
             }
             arm.Portability = arm.ComputePortability();
         }
-        if (Arms.Any(a => a.HasForeignParameterMarker || a.HasQuestionParameterMarker))
-        {
-            return SqlFailure.Open(SqlPhase.Bind, "NotModelled.ParameterMarker", "foreign parameter marker (@/:/?) in a UNION query is not recorded");
-        }
+        // evidence/r-q129-expr-funcs/param-markers-contexts-{accdb,mdb} (sq_union_at, sq_union_q):
+        // foreign (@/:) and positional (?) parameter markers in UNION arms are admitted and behave as regular parameters.
         int width = Arms[0].ColumnList.Count;
         if (Arms.Any(a => a.ColumnList.Count != width))
         {
@@ -376,7 +374,10 @@ public sealed partial class BoundSelect
                     }
                     return SqlFailure.Ace(SqlPhase.Bind, 3070, $"The Microsoft Access database engine does not recognize '{o.Expression.Text(Source).Trim()}' as a valid field name or expression.");
                 }
-                return SqlFailure.Open(SqlPhase.Bind, "NotModelled.OrderByNumber", "ORDER BY a non-integer number over a union");
+                // evidence/r-q125-sql-clauses/groupby-having-orderby-{accdb,mdb} (o11_union_1p5):
+                // non-integer number in UNION ORDER BY (e.g. ORDER BY 1.5) fails ACE 3351.
+                string nonIntCompacted = CompactExpressionQuote(o.Expression.Text(Source).Trim());
+                return SqlFailure.Ace(SqlPhase.Bind, 3351, $"The ORDER BY expression ({nonIntCompacted}) includes fields that are not selected by the query. Only those fields requested in the first query can be included in an ORDER BY expression.");
             }
             if (o.Expression.Syntax.Root is not { Kind: SyntaxKind.Name })
             {
@@ -590,29 +591,15 @@ public sealed partial class BoundSelect
             {
                 return distinctFailure;
             }
-            if (bound.SourceList.Any(s => s.Subquery?.HasForeignParameterMarker == true || s.Subquery?.HasQuestionParameterMarker == true)
-                || bound.Subqueries.Any(q => q.Plan.HasForeignParameterMarker || q.Plan.HasQuestionParameterMarker))
+            // evidence/r-q129-expr-funcs/param-markers-contexts-{accdb,mdb} (sq_2at..sq_in_q, qd_sel_at..qd_in_q):
+            // foreign (@/:) and positional (?) markers are admitted across multi-marker, mixed, derived, subquery,
+            // UNION, and crosstab (? only; @/: in crosstab fails ACE 3070 at parse/bind) queries.
+            if (_scope.ForeignParameterMarkerCount > 0)
             {
-                return Open("NotModelled.ParameterMarker", "foreign parameter marker (@/:/?) inside a derived table or subquery is not recorded");
-            }
-            if (_scope.ForeignParameterMarkerCount > 1)
-            {
-                return Open("NotModelled.ParameterMarker", "multiple foreign parameter markers (@/:) in one SELECT (not recorded)");
-            }
-            if (_scope.ForeignParameterMarkerCount == 1)
-            {
-                if (bound.ParameterList.Count > 1 || syntax.Parameters.Count > 0 || outerChain is not null || bound.IsCrosstab)
-                {
-                    return Open("NotModelled.ParameterMarker", "foreign parameter marker (@/:) combined with other parameters, subqueries, or crosstab is not recorded");
-                }
                 bound.HasForeignParameterMarker = true;
             }
             if (_scope.QuestionParameterMarkerCount > 0)
             {
-                if (outerChain is not null || bound.IsCrosstab)
-                {
-                    return Open("NotModelled.ParameterMarker", "positional parameter marker (?) inside a subquery or crosstab is not recorded");
-                }
                 bound.HasQuestionParameterMarker = true;
                 if (_scope.HasNonWhereQuestionParameterMarker)
                 {
@@ -1250,6 +1237,7 @@ public sealed partial class BoundSelect
                     {
                         return posBindFail;
                     }
+                    orderConditional = target.ConditionalPlan;
                     outputColumnIndex = pos - 1;
                 }
                 else
@@ -1367,7 +1355,11 @@ public sealed partial class BoundSelect
                     return Open("NotModelled.MixedOrderTypes", "ORDER BY over mixed BigInt and StoredDecimal conditional expression is not modelled (r-q126 m44)");
                 }
                 bool coerceToText = IsMixedTextOrderConditional(keyRoot);
-                bool isGuid = key.BareField?.Column.TypeCode == NativeTypes.Guid || derivedFieldType == 15 || complexFieldType == 15;
+                bool isGuid = key.BareField?.Column.TypeCode == NativeTypes.Guid
+                    || derivedFieldType == 15
+                    || complexFieldType == 15
+                    || (outputColumnIndex >= 0 && bound.ColumnList[outputColumnIndex].FieldType == 15)
+                    || (orderConditional is not null && StaticTypeOf(keyRoot, null).FieldType == 15);
                 bound.Order.Add(new OrderKey(key!, o.Descending, memoPrefix, coerceToText, isGuid, outputColumnIndex, orderConditional));
             }
             return null;

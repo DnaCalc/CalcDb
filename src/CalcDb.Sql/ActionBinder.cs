@@ -406,12 +406,16 @@ public sealed class BoundAction : IDisposable
             _insertColumns.AddRange(TargetTable.Columns);
         }
 
-        // Top-level subqueries in VALUES (...) fail ACE 3067 at parse time (r-def-expr-sql/sql-insert-values-forms call 143);
-        // nested subqueries in VALUES have no retained ACE record and stay refused as NotModelled.Subquery.
+        // Top-level and nested subqueries in VALUES (...) fail ACE 3067
+        // (r-def-expr-sql/sql-insert-values-forms call 143; evidence/r-q125-sql-clauses/action-subqueries-{accdb,mdb} ins-val-subq, ins-val-nest).
         var scope = new BoundSelect.SourceScope([], [], ParameterList, Source);
         for (int i = 0; i < _syntax.Values.Count; i++)
         {
             Fragment value = _syntax.Values[i];
+            if (HasSubquerySyntax(value.Syntax.Root!))
+            {
+                return SqlFailure.Ace(SqlPhase.Bind, 3067, "Query input must contain at least one table or query.");
+            }
             bool allowBareBinary = _insertColumns[i].TypeCode is NativeTypes.Binary or NativeTypes.Ole;
             if (BindExpression(value, scope, out ExpressionProgram? expr, allowBareBinary) is { } ef)
             {
@@ -487,8 +491,8 @@ public sealed class BoundAction : IDisposable
         }
 
         // FROM-less constant SELECT inside INSERT (r-def-expr-sql/sql-insert-values-forms: INSERT INTO U (ID, K) SELECT 602, 'y').
-        // Embedded subqueries in FROM-less INSERT ... SELECT have no retained ACE record (ACE fails 3067 on VALUES scalar
-        // subqueries) and stay refused as NotModelled.Subquery until probed.
+        // Embedded subqueries in FROM-less INSERT ... SELECT fail ACE 3067
+        // (evidence/r-q125-sql-clauses/action-subqueries-{accdb,mdb} ins-const-sel).
         var scope = new BoundSelect.SourceScope([], [], ParameterList, Source);
         var projectedNames = new List<string>(select.Items.Count);
         foreach (SelectItem item in select.Items)
@@ -496,6 +500,10 @@ public sealed class BoundAction : IDisposable
             if (item.Star || item.Expression is null)
             {
                 return SqlFailure.Open(SqlPhase.Bind, "NotModelled.InsertConstantSelectStar", "SELECT * without FROM in INSERT INTO");
+            }
+            if (HasSubquerySyntax(item.Expression.Syntax.Root!))
+            {
+                return SqlFailure.Ace(SqlPhase.Bind, 3067, "Query input must contain at least one table or query.");
             }
             if (BindExpression(item.Expression, scope, out ExpressionProgram? expr) is { } ef)
             {
@@ -587,6 +595,12 @@ public sealed class BoundAction : IDisposable
                 // r-sql-2-3/act-upd-assign: UPDATE T SET V = 1, V = 2 -> 3063 Duplicate output destination 'V'.
                 return SqlFailure.Ace(SqlPhase.Bind, 3063, SqlMessages.DuplicateDestination(a.Column));
             }
+            if (HasSubquerySyntax(a.Value.Syntax.Root!))
+            {
+                // evidence/r-q125-sql-clauses/action-subqueries-{accdb,mdb} (upd-set-corr, upd-set-uncorr, upd-set-noagg):
+                // subqueries in UPDATE SET fail ACE 3073 ("Operation must use an updateable query.").
+                return SqlFailure.Ace(SqlPhase.Bind, 3073, SqlMessages.NotUpdateable);
+            }
             bool allowBareBinary = col.TypeCode is NativeTypes.Binary or NativeTypes.Ole;
             bool allowBareGuid = col.TypeCode == NativeTypes.Guid;
             if (BindExpression(a.Value, scope, out ExpressionProgram? rhs, allowBareBinary, allowBareGuid) is { } rf)
@@ -630,6 +644,12 @@ public sealed class BoundAction : IDisposable
         {
             ParametersFailure ??= pf;
         }
+        if (_syntax.Where is not null && HasPreservedOnFilter(boundFrom.Tree))
+        {
+            // evidence/r-q125-sql-clauses/outer-join-preserved-on-{accdb,mdb} (p15_par_where):
+            // parenthesized outer-join preserved-side ON predicate combined with a WHERE clause fails ACE 3072.
+            return SqlFailure.Ace(SqlPhase.Bind, 3072, "Invalid argument to function.");
+        }
 
         var scope = new BoundSelect.SourceScope(
             boundFrom.SourceList,
@@ -666,12 +686,18 @@ public sealed class BoundAction : IDisposable
                 }
                 if (matchedSlot!.Subquery is not null)
                 {
-                    return SqlFailure.Open(SqlPhase.Bind, "NotModelled.JoinedAction", "UPDATE targeting a derived subquery source is not recorded");
+                    if (!TryResolveDerivedUpdateColumn(matchedSlot, a.Column, out col, out SqlFailure? derivedTargetFail))
+                    {
+                        return derivedTargetFail;
+                    }
                 }
-                col = matchedSlot.Column(a.Column);
-                if (col is null)
+                else
                 {
-                    return SqlFailure.Open(SqlPhase.Bind, "NotModelled.UnknownUpdateColumn", $"UPDATE SET target column '{qual}.{a.Column}' is not a column of '{matchedSlot.TableName}'");
+                    col = matchedSlot.Column(a.Column);
+                    if (col is null)
+                    {
+                        return SqlFailure.Open(SqlPhase.Bind, "NotModelled.UnknownUpdateColumn", $"UPDATE SET target column '{qual}.{a.Column}' is not a column of '{matchedSlot.TableName}'");
+                    }
                 }
             }
             else
@@ -713,7 +739,10 @@ public sealed class BoundAction : IDisposable
                 }
                 if (matchedSlot!.Subquery is not null)
                 {
-                    return SqlFailure.Open(SqlPhase.Bind, "NotModelled.JoinedAction", "UPDATE targeting a derived subquery source is not recorded");
+                    if (!TryResolveDerivedUpdateColumn(matchedSlot, a.Column, out col, out SqlFailure? derivedTargetFail))
+                    {
+                        return derivedTargetFail;
+                    }
                 }
             }
 
@@ -724,6 +753,10 @@ public sealed class BoundAction : IDisposable
             if (!seen.Add((matchedSlot!.Index, col.Ordinal)))
             {
                 return SqlFailure.Ace(SqlPhase.Bind, 3063, SqlMessages.DuplicateDestination(a.Column));
+            }
+            if (HasSubquerySyntax(a.Value.Syntax.Root!))
+            {
+                return SqlFailure.Ace(SqlPhase.Bind, 3073, SqlMessages.NotUpdateable);
             }
             bool allowBareBinary = col.TypeCode is NativeTypes.Binary or NativeTypes.Ole;
             bool allowBareGuid = col.TypeCode == NativeTypes.Guid;
@@ -751,18 +784,12 @@ public sealed class BoundAction : IDisposable
             }
             return SqlFailure.Open(SqlPhase.Bind, "NotModelled.UnknownUpdateColumn", $"UPDATE SET target column '{unknownUnqualifiedColumn}' is not a column of any source table");
         }
-        if (boundFrom.Tree is JoinNode { Kind: JoinKind.Inner, Left: TableNode, Right: TableNode }
-            && boundFrom.ComplexExpansionList.Count == 0
-            && boundFrom.SourceList.Any(static s => s.Subquery is { Grouped: true, IsUnion: false, IsCrosstab: false }))
+        if (boundFrom.SourceList.Any(static s => s.Subquery is { } sub && IsNonUpdateableActionSubquery(sub)))
         {
-            // evidence/r-q77-lab-ready-gate/sql-replace-default-dt2-forms-and-guid-where (c92cc58be8.a1 call 184):
-            // 2-table UPDATE JP INNER JOIN (SELECT PId, SUM(V) AS SV FROM JC GROUP BY PId) AS s ON JP.Id = s.PId SET JP.Tot = s.SV
-            // fails DAO 3073 ("Operation must use an updateable query.").
+            // evidence/r-q77-lab-ready-gate/sql-replace-default-dt2-forms-and-guid-where (c92cc58be8.a1 call 184),
+            // evidence/r-q125-sql-clauses/action-joined-update-{accdb,mdb} (u08-join-der-agg, u09-join-qagg):
+            // UPDATE involving a grouped/DISTINCT/UNION/crosstab derived or saved subquery fails ACE 3073.
             return SqlFailure.Ace(SqlPhase.Bind, 3073, SqlMessages.NotUpdateable);
-        }
-        if (boundFrom.SourceList.Any(static s => s.Subquery is not null))
-        {
-            return SqlFailure.Open(SqlPhase.Bind, "NotModelled.JoinedAction", "joined UPDATE involving a derived subquery source is not recorded");
         }
         if (boundFrom.ComplexExpansionList.Count > 0)
         {
@@ -771,9 +798,77 @@ public sealed class BoundAction : IDisposable
 
         SourceSlot targetSlot = boundFrom.SourceList[_assignments[0].SourceSlot];
         UpdateTargetSlot = targetSlot.Index;
-        TargetTable = targetSlot.Table;
-        TargetName = targetSlot.TableName;
+        if (targetSlot.Subquery is { Sources: [SourceSlot subBase] })
+        {
+            TargetTable = subBase.Table;
+            TargetName = subBase.TableName;
+        }
+        else
+        {
+            TargetTable = targetSlot.Table;
+            TargetName = targetSlot.TableName;
+        }
         return null;
+    }
+
+    private static bool IsNonUpdateableActionSubquery(BoundSelect sub) =>
+        sub.Grouped
+        || sub.IsUnion
+        || sub.IsCrosstab
+        || sub.Predicate == SelectPredicate.Distinct
+        || sub.Sources.Any(static s => s.Subquery is { } inner && IsNonUpdateableActionSubquery(inner));
+
+    private static bool HasPreservedOnFilter(SourceNode? node) => node switch
+    {
+        JoinNode j => j.PreservedOnFilter is not null || HasPreservedOnFilter(j.Left) || HasPreservedOnFilter(j.Right),
+        CrossNode c => c.Items.Any(HasPreservedOnFilter),
+        _ => false,
+    };
+
+    private static bool TryResolveDerivedUpdateColumn(
+        SourceSlot slot,
+        string columnName,
+        out ColumnDescriptor? column,
+        out SqlFailure? failure)
+    {
+        column = null;
+        failure = null;
+        BoundSelect sub = slot.Subquery!;
+        int colIdx = slot.SubqueryColumn(columnName);
+        if (colIdx < 0)
+        {
+            failure = SqlFailure.Open(SqlPhase.Bind, "NotModelled.UnknownUpdateColumn", $"UPDATE SET target column '{slot.ScopeName}.{columnName}' is not a column of '{slot.ScopeName}'");
+            return false;
+        }
+        if (IsNonUpdateableActionSubquery(sub)
+            || sub.Sources.Count != 1
+            || sub.Sources[0].Subquery is not null)
+        {
+            failure = SqlFailure.Ace(SqlPhase.Bind, 3073, SqlMessages.NotUpdateable);
+            return false;
+        }
+        ResultColumn rc = sub.Columns[colIdx];
+        if (rc.Origin != ColumnOrigin.BaseColumn || rc.SourceColumn is null)
+        {
+            failure = SqlFailure.Ace(SqlPhase.Bind, 3073, SqlMessages.NotUpdateable);
+            return false;
+        }
+        // evidence/r-q125-sql-clauses/action-joined-update-{accdb,mdb} (u06-target-der, u10-join-set-der):
+        // UPDATE targeting a base column of an ungrouped single-table derived subquery writes through to that base table.
+        column = rc.SourceColumn.Column;
+        return true;
+    }
+
+    private static bool HasSubquerySyntax(SyntaxNode root)
+    {
+        foreach (SyntaxNode n in BoundSelect.Walk(root))
+        {
+            if (n.Kind is SyntaxKind.Subquery or SyntaxKind.Exists or SyntaxKind.InSubquery or SyntaxKind.QuantifiedComparison)
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     private SqlFailure? BindDelete(ISqlDatabase database)
@@ -790,29 +885,11 @@ public sealed class BoundAction : IDisposable
             {
                 ParametersFailure ??= pf;
             }
-            if (boundFrom.SourceList.Any(static s => s.Subquery is not null))
+            if (_syntax.Where is not null && HasPreservedOnFilter(boundFrom.Tree))
             {
-                bool isRecordedGroupedSavedQueryJoin = boundFrom.Tree is JoinNode { Kind: JoinKind.Inner, Left: TableNode, Right: TableNode }
-                    && boundFrom.ComplexExpansionList.Count == 0
-                    && boundFrom.SourceList.Count == 2
-                    && boundFrom.SourceList[0].Subquery is null
-                    && boundFrom.SourceList[1] is { SavedQueryName: not null, Subquery: { Grouped: true, IsUnion: false, IsCrosstab: false } }
-                    && string.Equals(boundFrom.SourceList[0].ScopeName, _syntax.DeleteQualifier, StringComparison.OrdinalIgnoreCase);
-                if (isRecordedGroupedSavedQueryJoin)
-                {
-                    // evidence/r-q102-ready-gate/action-joined-readonly-and-external-in-accdb-mdb (8d25b5407e.a1
-                    // calls 129/138 ACCDB & 364/365 MDB):
-                    // DELETE A_Del4.* FROM A_Del4 INNER JOIN Q_BGrp ON A_Del4.ID = Q_BGrp.ID fails DAO 3086
-                    // ("Could not delete from specified tables."), while DELETE DISTINCTROW A_Del4.* succeeds.
-                    if (!_syntax.DeleteDistinctRow)
-                    {
-                        return SqlFailure.Ace(SqlPhase.Bind, 3086, SqlMessages.CouldNotDeleteFromTables);
-                    }
-                }
-                else
-                {
-                    return SqlFailure.Open(SqlPhase.Bind, "NotModelled.JoinedAction", "joined DELETE involving a derived subquery source is not recorded");
-                }
+                // evidence/r-q125-sql-clauses/outer-join-preserved-on-{accdb,mdb} (p15_par_where):
+                // parenthesized outer-join preserved-side ON predicate combined with a WHERE clause fails ACE 3072.
+                return SqlFailure.Ace(SqlPhase.Bind, 3072, "Invalid argument to function.");
             }
             if (boundFrom.ComplexExpansionList.Count > 0)
             {
@@ -831,13 +908,30 @@ public sealed class BoundAction : IDisposable
             }
             if (qualMatches == 0)
             {
-                return SqlFailure.Open(SqlPhase.Bind, "NotModelled.JoinedAction", $"DELETE target qualifier '{qual}' does not match any FROM source");
+                // evidence/r-q125-sql-clauses/action-joined-delete-{accdb,mdb} (d07-del-badqual):
+                // DELETE NoSuch.* FROM T INNER JOIN SPk ... fails ACE 3070 ("does not recognize 'NoSuch.*'").
+                return SqlFailure.Ace(SqlPhase.Bind, 3070, $"The Microsoft Access database engine does not recognize '{qual}.*' as a valid field name or expression.");
             }
             if (qualMatches > 1)
             {
                 return SqlFailure.Ace(SqlPhase.Bind, 3079, $"The specified field '{qual}.*' could refer to more than one table listed in the FROM clause of your SQL statement.");
             }
-            UpdateTargetSlot = matchedSlot!.Index;
+            if (matchedSlot!.Subquery is not null)
+            {
+                return SqlFailure.Ace(SqlPhase.Bind, 3086, SqlMessages.CouldNotDeleteFromTables);
+            }
+            if (boundFrom.SourceList.Any(static s => s.Subquery is { } sub && IsNonUpdateableActionSubquery(sub)))
+            {
+                // evidence/r-q102-ready-gate/action-joined-readonly-and-external-in-accdb-mdb (calls 129/138 ACCDB & 364/365 MDB),
+                // evidence/r-q125-sql-clauses/action-joined-delete-{accdb,mdb} (d12..d15):
+                // joined DELETE with a grouped/DISTINCT/UNION derived or saved subquery fails ACE 3086 without DISTINCTROW
+                // and succeeds with DISTINCTROW; ungrouped derived subqueries succeed both with and without DISTINCTROW.
+                if (!_syntax.DeleteDistinctRow)
+                {
+                    return SqlFailure.Ace(SqlPhase.Bind, 3086, SqlMessages.CouldNotDeleteFromTables);
+                }
+            }
+            UpdateTargetSlot = matchedSlot.Index;
             TargetTable = matchedSlot.Table;
             TargetName = matchedSlot.TableName;
             if (TargetTable.Columns.Any(static c => c.TypeCode == NativeTypes.Complex))

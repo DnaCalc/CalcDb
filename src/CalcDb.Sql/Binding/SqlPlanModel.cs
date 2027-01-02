@@ -1219,6 +1219,10 @@ public sealed partial class BoundSelect : IDisposable
 
     internal List<AggregateSpec> Aggregates { get; } = [];
 
+    internal ExpressionProgram? HavingPreFilter { get; private set; }
+
+    internal SyntaxNode? HavingPreFilterSyntax { get; private set; }
+
     internal ExpressionProgram? Having { get; private set; }
 
     internal List<OrderKey> Order { get; } = [];
@@ -1739,6 +1743,10 @@ public sealed partial class BoundSelect : IDisposable
         {
             acc = acc.Union(Where.Portability);
         }
+        if (HavingPreFilter is not null)
+        {
+            acc = acc.Union(HavingPreFilter.Portability);
+        }
         if (Having is not null)
         {
             acc = acc.Union(Having.Portability);
@@ -1788,7 +1796,10 @@ public sealed partial class BoundSelect : IDisposable
 
         static PortabilityRequirements TreePortability(SourceNode node) => node switch
         {
-            JoinNode j => TreePortability(j.Left).Union(TreePortability(j.Right)).Union(j.On?.Portability),
+            JoinNode j => TreePortability(j.Left).Union(TreePortability(j.Right))
+                .Union(j.On?.Portability)
+                .Union(j.PreservedOnFilter?.Portability)
+                .Union(j.CrossSideOn?.Portability),
             CrossNode c => PortabilityRequirements.UnionAll(c.Items.Select(TreePortability)),
             _ => PortabilityRequirements.Portable,
         };
@@ -1904,6 +1915,7 @@ public sealed partial class BoundSelect : IDisposable
             Tree = null;
         }
         ReleaseProgram(Where, ref firstEx);
+        ReleaseProgram(HavingPreFilter, ref firstEx);
         ReleaseProgram(Having, ref firstEx);
         foreach (ExpressionProgram k in Keys)
         {
@@ -2066,6 +2078,12 @@ public sealed partial class BoundSelect : IDisposable
     internal void SetTwoTable(TwoTableJoin two) => TwoTable = two;
 
     internal void SetSingleWhereOrder(SingleTableWhereOrder order) => SingleWhereOrder = order;
+
+    internal void SetHavingPreFilter(ExpressionProgram filter, SyntaxNode? syntaxRoot = null)
+    {
+        HavingPreFilter = filter;
+        HavingPreFilterSyntax = syntaxRoot;
+    }
 
     internal void SetHaving(ExpressionProgram having) => Having = having;
 

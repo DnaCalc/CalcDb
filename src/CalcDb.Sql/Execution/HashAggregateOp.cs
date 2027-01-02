@@ -1572,6 +1572,7 @@ public sealed class HashAggregateOp : IPhysicalOperator
         int keys = plan.Keys.Count;
         if (keys != 1
             || plan.Where is not null
+            || plan.HavingPreFilter is not null
             || plan.Tree is not null
             || plan.IsUnion
             || plan.IsCrosstab

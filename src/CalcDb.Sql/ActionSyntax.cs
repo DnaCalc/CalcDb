@@ -690,7 +690,7 @@ public static class ActionParser
                         action.Dispose();
                         return null;
                     }
-                    if (Expression(action, out Fragment? value) is { } vf)
+                    if (Expression(action, out Fragment? value, allowSubqueries: true) is { } vf)
                     {
                         failure = vf;
                         action.Dispose();
@@ -869,7 +869,7 @@ public static class ActionParser
                 }
                 Skip();
                 int rhsStart = _p;
-                if (Expression(action, out Fragment? rhs) is { } rf)
+                if (Expression(action, out Fragment? rhs, allowSubqueries: true) is { } rf)
                 {
                     failure = rf;
                     action.Dispose();
@@ -986,16 +986,12 @@ public static class ActionParser
             string? alias = null;
             if (IsSymbol('('))
             {
-                if (!hasTargetSpec)
+                if (!hasTargetSpec || !isQualifiedStar)
                 {
-                    // evidence/r-q76-lab-ready-gate/calc-decimal00-avg-currency-and-joined-delete call 136:
-                    // joined DELETE without target table specifier -> 3128.
+                    // evidence/r-q76-lab-ready-gate/calc-decimal00-avg-currency-and-joined-delete call 136,
+                    // evidence/r-q125-sql-clauses/action-joined-delete-{accdb,mdb} (d05-del-par-col):
+                    // joined DELETE without target.* (bare DELETE, DELETE *, or DELETE T.Col) fails ACE 3128.
                     failure = SqlFailure.Ace(SqlPhase.Parse, 3128, SqlMessages.SpecifyDeleteTable);
-                    return null;
-                }
-                if (!isQualifiedStar)
-                {
-                    failure = Open("NotModelled.JoinedAction", "joined DELETE without target.* (single-table actions only except DELETE target.*)");
                     return null;
                 }
                 deleteFrom = SqlParser.ParseDeleteFrom(s, ref _p, parameters, out failure);
@@ -1038,19 +1034,17 @@ public static class ActionParser
                 }
                 if (IsSymbol(',') || IsJoinStart())
                 {
-                    if (!hasTargetSpec || (deleteTargetIsBareStar && IsWord("INNER")))
+                    if (!hasTargetSpec || !isQualifiedStar)
                     {
                         // r-def-expr-sql/sql-delete-forms: DELETE FROM Dm, One -> 3128;
                         // evidence/r-q76-lab-ready-gate/calc-decimal00-avg-currency-and-joined-delete call 136: DELETE FROM T INNER JOIN P ... -> 3128;
-                        // evidence/r-q83-ready-gate/sql-joined-delete-inner-join-accdb (e290aeb894.a1 call 46): DELETE * FROM Prices INNER JOIN Adjustments ... -> 3128.
+                        // evidence/r-q83-ready-gate/sql-joined-delete-inner-join-accdb (e290aeb894.a1 call 46): DELETE * FROM Prices INNER JOIN Adjustments ... -> 3128;
+                        // evidence/r-q125-sql-clauses/action-joined-delete-{accdb,mdb} (d01..d03): DELETE *, DELETE, DELETE T.Id on joined FROM -> 3128.
                         failure = SqlFailure.Ace(SqlPhase.Parse, 3128, SqlMessages.SpecifyDeleteTable);
                         return null;
                     }
-                    if (!isQualifiedStar || IsSymbol(','))
-                    {
-                        failure = Open("NotModelled.JoinedAction", "joined/multi-table DELETE (only DELETE target.* FROM ... JOIN ... is recorded)");
-                        return null;
-                    }
+                    // evidence/r-q125-sql-clauses/action-joined-delete-{accdb,mdb} (d04, d06):
+                    // both explicit JOIN and comma-FROM DELETE T.* parse via ParseDeleteFrom.
                     _p = fromStart;
                     deleteFrom = SqlParser.ParseDeleteFrom(s, ref _p, parameters, out failure);
                     if (deleteFrom is null)

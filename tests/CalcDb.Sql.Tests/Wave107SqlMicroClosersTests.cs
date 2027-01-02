@@ -84,9 +84,12 @@ public sealed unsafe class Wave107SqlMicroClosersTests
             Assert.Equal([1, 2], ReadSingleColumnInts(db, commaDerived, []));
         }
 
-        using BoundSelect? multi = BoundSelect.Prepare("SELECT a.x FROM CX AS a, (SELECT x FROM CX)", db, out SqlFailure? multiFail);
-        Assert.Null(multi);
-        Assert.Equal("NotModelled.Subquery", multiFail?.NotModelled);
+        // Sealed in r-q125-sql-clauses/groupby-having-orderby-{accdb,mdb} (o18_der_unali_c):
+        // unaliased derived table in comma FROM is admitted and cross-joins with CX.
+        using (BoundSelect multi = Prepare(db, "SELECT a.x FROM CX AS a, (SELECT x FROM CX) ORDER BY a.x"))
+        {
+            Assert.Equal([1, 1, 2, 2], ReadSingleColumnInts(db, multi, []));
+        }
     }
 
     // ---- Target 2: r-fix-expr-sql/eq-decimal-bigint-groups (#76..#145) --------------------------------------------

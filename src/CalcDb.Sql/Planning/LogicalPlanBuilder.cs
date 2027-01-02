@@ -133,6 +133,24 @@ public static class LogicalPlanBuilder
                 IsHaving: false);
         }
 
+        // 4b. Pre-aggregation HAVING filter (HAVING without GROUP BY field conjuncts)
+        if (bound.HavingPreFilter is not null)
+        {
+            ImmutableArray<LogicalPredicate> havingPrePreds = ExtractPredicates(bound.HavingPreFilter, bound.HavingPreFilterSyntax, bound.Sources, bound.Parameters);
+            EffectClass havingPreEffect = CombinePredicateEffects(havingPrePreds, SemanticContractClassifier.ClassifyExpression(bound.HavingPreFilter, bound.HavingPreFilterSyntax, bound.Sources, parameters: bound.Parameters));
+            current = new LogicalFilter(
+                NodeId: nextId++,
+                Contract: new SemanticContract(
+                    Order: current.Contract.Order,
+                    Effect: SemanticContract.Combine(current.Contract.Effect, havingPreEffect),
+                    Provenance: rootContract.Provenance,
+                    NullRejectedSlots: rootContract.NullRejectedSlots),
+                Child: current,
+                Predicates: havingPrePreds,
+                IsHaving: false,
+                IsHavingPreFilter: true);
+        }
+
         // 5. GROUP BY / Aggregates + HAVING
         if (bound.Grouped)
         {
