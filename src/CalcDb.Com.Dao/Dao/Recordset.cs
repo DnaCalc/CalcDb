@@ -649,19 +649,8 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
     /// Early-bound VBA passes the IDL default <c>Options = 0</c> via vtable as a non-null pointer to <c>VT_I4 0</c>,
     /// so omitted, <c>Missing</c>, and numeric <c>0</c> all run plain <c>MoveLast</c>.
     /// </summary>
-    internal static bool HasNonZeroMoveLastOptions(ReadOnlySpan<nint> args)
-    {
-        if (args.Length == 0 || args[0] == 0)
-        {
-            return false;
-        }
-        NativeVariant* cell = Args.Cell(args[0]);
-        if (TypedCall.IsMissing(cell))
-        {
-            return false;
-        }
-        return Args.Int32(args[0], omitted: 0) is not 0;
-    }
+    internal static bool HasNonZeroMoveLastOptions(ReadOnlySpan<nint> args) =>
+        DaoPositionController.HasNonZeroMoveLastOptions(args);
 
     /// <summary>The 32 built-ins, then the table's own stored properties (r-dao-1b/recordset-properties-table and -dynaset: Description).</summary>
     private CallResult PropertiesCollection()
@@ -773,38 +762,11 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
     /// and Jet 4 MDB Move(Rows) (I4) (evidence/r-q94-ready-gate/distinct-memo-and-w163-com-edges-accdb-mdb
     /// 8c2c193330.a1 calls 42-63, 131-166). Other MDB ByRef forms are not recorded and stay refused by name.
     /// </summary>
-    protected override bool AdmitsByRefScalarArgument(MemberDecl member, int parameter, ReadOnlySpan<nint> args)
-    {
-        if (parameter != 0)
-        {
-            return false;
-        }
-        if (member.Name == "MoveLast")
-        {
-            return (VarType)ByRefValues.Dereference(Args.Cell(args[0])).Vt is VarType.I4 or VarType.Empty or VarType.Bstr;
-        }
-        if (member.Name == "Move")
-        {
-            return !IsMdb || (VarType)ByRefValues.Dereference(Args.Cell(args[0])).Vt == VarType.I4;
-        }
-        if (member.Name is "FindFirst" or "FindLast" or "FindNext" or "FindPrevious" or "Seek")
-        {
-            // evidence/r-q119-dao-find-seek-recovery/find-empty-args-seek-accdb, find-empty-args-seek-mdb:
-            // one-level typed & Variant ByRef on Find*(Criteria) and Seek(Comparison) work identically on ACCDB and MDB.
-            return true;
-        }
-        return !IsMdb && member.Name == "PercentPosition" && member.Kind == InvokeKind.PropertyPut;
-    }
+    protected override bool AdmitsByRefScalarArgument(MemberDecl member, int parameter, ReadOnlySpan<nint> args) =>
+        DaoPositionController.AdmitsByRefScalarArgument(member, parameter, args, IsMdb, isSelectRecordset: false);
 
-    protected override Failure? ScalarArgumentRefusal(MemberDecl member, int parameter, VarType sourceType, bool fromByRef) => (member.Name, parameter) switch
-    {
-        ("MoveLast", 0) when fromByRef && sourceType is not (VarType.I4 or VarType.Empty or VarType.Bstr) =>
-            Failure.NotModelled("NotModelled.MoveLastOptionsType", $"Recordset.MoveLast with ByRef {sourceType} Options argument (only ByRef VT_I4, Empty, and BSTR are recorded)"),
-        ("MoveLast", 0) when !fromByRef && sourceType is not (VarType.I4 or VarType.I2) =>
-            Failure.NotModelled("NotModelled.MoveLastOptionsType", $"Recordset.MoveLast with {sourceType} Options argument (only omitted, Missing, VT_I4, and VT_I2 are recorded by value)"),
-        ("MoveLast", 0) => null,
-        _ => ScalarArgumentRefusal(member, parameter, sourceType),
-    };
+    protected override Failure? ScalarArgumentRefusal(MemberDecl member, int parameter, VarType sourceType, bool fromByRef) =>
+        DaoPositionController.ScalarArgumentRefusal(member, parameter, sourceType, fromByRef, isSelectRecordset: false);
 
     /// <summary>
     /// Refuse unrecorded source VarTypes before IDispatch coercion for members whose records probe only a specific subset:
@@ -817,22 +779,8 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
     /// criteria (r-wire/opt-find-criteria seq 47, 50, 53, 56; r-cursor-1b/find-empty-and-ends; ByRef:
     /// r-q35-byref-args/dao-rs-findlast).
     /// </summary>
-    protected override Failure? ScalarArgumentRefusal(MemberDecl member, int parameter, VarType sourceType) => (member.Name, parameter) switch
-    {
-        ("MoveLast", 0) when sourceType is not (VarType.I4 or VarType.I2) =>
-            Failure.NotModelled("NotModelled.MoveLastOptionsType", $"Recordset.MoveLast with {sourceType} Options argument (only omitted, Missing, VT_I4, and VT_I2 are recorded)"),
-        ("Move", 0) when sourceType is not (VarType.I4 or VarType.I2 or VarType.UI1 or VarType.Bool or VarType.Empty or VarType.Null or VarType.R8 or VarType.Bstr) =>
-            Failure.NotModelled("NotModelled.MoveArgumentType", $"Recordset.Move with {sourceType} argument (only I4, I2, UI1, Bool, Empty, Null, R8 and BSTR are recorded)"),
-        ("PercentPosition", 0) when member.Kind == InvokeKind.PropertyPut && sourceType is not (VarType.I4 or VarType.R4 or VarType.R8 or VarType.Bstr or VarType.Empty or VarType.Null) =>
-            Failure.NotModelled("NotModelled.PercentPositionArgumentType", $"Recordset.PercentPosition put with {sourceType} argument (only I4, R4, R8, BSTR, Empty and Null are recorded)"),
-        ("AbsolutePosition", 0) when member.Kind == InvokeKind.PropertyPut && sourceType is not (VarType.I4 or VarType.R8 or VarType.Bstr or VarType.Empty or VarType.Null) =>
-            Failure.NotModelled("NotModelled.AbsolutePositionArgumentType", $"Recordset.AbsolutePosition put with {sourceType} argument (only I4, R8, BSTR, Empty and Null are recorded)"),
-        ("Seek", 0) when sourceType is not (VarType.Bstr or VarType.Empty or VarType.Null or VarType.I2 or VarType.I4 or VarType.R8 or VarType.Date or VarType.Bool) =>
-            Failure.NotModelled("NotModelled.SeekComparisonType", $"Recordset.Seek comparison with {sourceType} argument (only BSTR, Empty, Null, I2, I4, R8, Date and Bool are recorded)"),
-        ("FindFirst" or "FindLast" or "FindNext" or "FindPrevious", 0) when sourceType is not (VarType.Bstr or VarType.Empty or VarType.Null or VarType.I2 or VarType.I4 or VarType.R8 or VarType.Date or VarType.Bool) =>
-            Failure.NotModelled("NotModelled.FindCriteriaType", $"Recordset.{member.Name} criteria with {sourceType} argument (only BSTR, Empty, Null, I2, I4, R8, Date and Bool are recorded)"),
-        _ => null,
-    };
+    protected override Failure? ScalarArgumentRefusal(MemberDecl member, int parameter, VarType sourceType) =>
+        DaoPositionController.ScalarArgumentRefusal(member, parameter, sourceType, fromByRef: false, isSelectRecordset: false);
 
     /// <summary>
     /// A scalar argument that fails DISP_E_TYPEMISMATCH is 3421 (CUR-POS: Move(Null) and Move("abc"),
@@ -841,14 +789,8 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
     /// publish IErrorInfo. DISP_E_OVERFLOW and other conversion HRESULTs on Recordset members have no retained record
     /// and are refused by name.
     /// </summary>
-    protected override Failure? ArgumentConversionFailure(MemberDecl member, ArgumentConversion conversion) => conversion.Reason switch
-    {
-        ArgumentConversionReason.Missing => InvalidArgumentCount(),
-        ArgumentConversionReason.TypeMismatch => Failure.Dao(3421, Source, DaoErrors.ConversionError) with { PublishesErrorInfo = true },
-        _ => Failure.NotModelled(
-            "NotModelled.RecordsetArgumentConversion",
-            $"Recordset.{member.Name} parameter {conversion.Parameter} ({conversion.SourceType}) failed coercion with 0x{conversion.HResult:X8} (not recorded)"),
-    };
+    protected override Failure? ArgumentConversionFailure(MemberDecl member, ArgumentConversion conversion) =>
+        DaoPositionController.ArgumentConversionFailure(this, member, conversion);
 
     /// <summary>Find* criteria coerces VT_BOOL as "True"/"False" (VARIANT_ALPHABOOL; R-CURSOR-1 CUR-FIND, evidence/r-q119-dao-find-seek-recovery/find-empty-args-seek-accdb, find-empty-args-seek-mdb).</summary>
     protected override ushort CoercionFlags(MemberDecl member, int parameter) =>
@@ -907,6 +849,32 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         if (_noCurrentAfterDeletedBookmark)
         {
             return CallResult.Fail(Failure.NotModelled("NotModelled.MoveAfterDeletedBookmark", $"{member} after Bookmark put failed with 3167 (not recorded)"));
+        }
+        if (forward && Cursor is PopulationCursor { IsCloneRequeried: true } cloneReqPop)
+        {
+            // evidence/r-q127-dao-ado-cursor/dao-position-dynaset-select-edges-accdb, dao-position-dynaset-select-edges-mdb
+            // (calls 280..288): MoveNext() on a clone after clone.Requery() lands on row 0 (Id = 1).
+            if (cloneReqPop.RecordCount <= 0)
+            {
+                return Fail(3021, DaoErrors.NoCurrentRecord);
+            }
+            CursorFailure? f = cloneReqPop.SetAbsolutePosition(0);
+            if (f is not null)
+            {
+                return PositionFailure(f, member);
+            }
+            _deletedTableRow = null;
+            _noCurrentAfterDeletedBookmark = false;
+            ClearStaleSetIndexFlags();
+            CaptureSeeChangesRow();
+            return CallResult.Nothing;
+        }
+        if (forward && Cursor is TableCursor { PositionTag: PositionTag.BeforeAndAfter })
+        {
+            // evidence/r-q127-dao-ado-cursor/dao-position-table-fwd-accdb (call 134),
+            // evidence/r-q127-dao-ado-cursor/dao-position-table-fwd-mdb (call 134):
+            // MoveNext() from BeforeAndAfter on dbOpenTable recovers onto row 0 (BOF=False, EOF=False).
+            return Moved(Cursor.MoveFirst());
         }
         if (HasStaleSetIndexFlags)
         {
@@ -1669,7 +1637,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         {
             return r.Fail(3420, DaoErrors.ObjectInvalid);
         }
-        if (r.Cursor is PopulationCursor { IsCloneRequeried: true })
+        if (r.Cursor is PopulationCursor { IsCloneRequeried: true } && member != "MoveNext")
         {
             return CallResult.Fail(Failure.NotModelled("NotModelled.CloneRequeryMove", $"{member} on a clone after the clone called Requery (not recorded)"));
         }
@@ -1790,6 +1758,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
 
     private bool _explicitAutoNumberInAddNew;
     private bool _noCurrentAfterDeletedBookmark;
+    private RowId? _deletedTableRow;
     private bool _frameMayHaveDeferredCounts;
 
     internal bool NoCurrentAfterDeletedBookmark => _noCurrentAfterDeletedBookmark;
@@ -1938,22 +1907,9 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
     /// </summary>
     private CallResult GetRows(nint countArg)
     {
-        int count = 1;
-        if (countArg != 0)
+        if (!DaoChunkReader.TryParseGetRowsCountArg(this, countArg, SessionLocale.Lcid, out int count, out CallResult countError))
         {
-            NativeVariant countDeref = ByRefValues.Dereference(Args.Cell(countArg));
-            if (!TypedCall.IsMissing(&countDeref))
-            {
-                if (!OwnedVariant.TryChangeScalar(&countDeref, VarType.I4, SessionLocale.Lcid, out NativeVariant converted, out _))
-                {
-                    return Fail(3421, DaoErrors.ConversionError);
-                }
-                count = (int)converted.Int64;
-                if (count <= 0)
-                {
-                    return Fail(3001, DaoErrors.InvalidArgument);
-                }
-            }
+            return countError;
         }
         if (UnpublishedRead("GetRows") is { } unpublished)
         {
@@ -2104,17 +2060,13 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
     private CallResult Collect(nint item) => CollectColumn(item, out CallResult refused) is { } column ? FieldObject.ReadValue(this, column, fromCollect: true) : refused;
 
     /// <summary>
-    /// Collect(Item) = value on a table-type, dynaset, snapshot or forward-only recordset of a table: not recorded (the
-    /// one record, r-def-cursor-dao/recordset-collect-member, puts through a SELECT dynaset), so it is named.
-    /// </summary>
-    /// <summary>
-    /// Collect(Item) = value (<c>evidence/r-q92-ready-gate/dao-collect-put-table-and-select-accdb-mdb</c> 89b44ef035.a1):
-    /// resolves the field first (missing fails 3265 from <c>DAO.Fields</c> without <c>IErrorInfo</c>);
-    /// table snapshot (4) fails 3027 from <c>DAO.Field</c> without <c>IErrorInfo</c>;
-    /// table-type (1) with no pending edit fails 3020 from <c>DAO.Field</c> without <c>IErrorInfo</c>;
-    /// table-type (1) during <c>Edit</c> or <c>AddNew</c> assigns through the shared <see cref="EditFrame"/>
-    /// (over-length fails 3163 from <c>DAO.Field</c> without <c>IErrorInfo</c>).
-    /// Table-opened dynaset (2), forward-only (8), and read-only table-type recordsets stay refused by name.
+    /// Collect(Item) = value (<c>evidence/r-q92-ready-gate/dao-collect-put-table-and-select-accdb-mdb</c>,
+    /// <c>evidence/r-q127-dao-ado-cursor/dao-collect-put-edit-accdb</c>,
+    /// <c>evidence/r-q127-dao-ado-cursor/dao-collect-put-edit-mdb</c>):
+    /// resolves the field first (missing fails 3265, <c>VT_DISPATCH</c> fails 3421 from <c>DAO.Fields</c> without
+    /// <c>IErrorInfo</c>); <c>dbOpenTable + dbReadOnly</c> fails 3020 while <c>dbOpenDynaset + dbReadOnly</c>,
+    /// <c>dbOpenSnapshot</c>, and <c>dbOpenForwardOnly</c> fail 3027 from <c>DAO.Field</c> without <c>IErrorInfo</c>;
+    /// <c>Database.ReadOnly</c> on table/dynaset stays refused by name (<c>NotModelled.CollectPutReadOnly</c>).
     /// </summary>
     private CallResult SetCollect(nint item, nint value)
     {
@@ -2122,84 +2074,37 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         {
             return FieldsObject.AfterRollbackNamed("Collect put");
         }
-        if (RecordsetType is not (1 or 4))
-        {
-            return CallResult.Fail(Failure.NotModelled(
-                "NotModelled.CollectPut",
-                $"Collect put on a type {RecordsetType} table-opened recordset (recorded on table-type 1, table snapshot 4, and SELECT dynaset/snapshot only)"));
-        }
         if (CollectColumn(item, out CallResult refused) is not { } column)
         {
             return refused;
         }
-        if (RecordsetType == 4)
-        {
-            return CallResult.Fail(Failure.Dao(MutationError.ReadOnly, "DAO.Field", "Cannot update. Database or object is read-only."));
-        }
-        if (Database.ReadOnly || ReadOnlyByOption)
+        if (Database.ReadOnly && RecordsetType is 1 or 2)
         {
             return CallResult.Fail(Failure.NotModelled(
                 "NotModelled.CollectPutReadOnly",
-                "Collect put on a read-only table-type recordset (not recorded)"));
+                $"Collect put on a Database.ReadOnly type {RecordsetType} table recordset (not recorded)"));
         }
-        if (_frame is not { Mode: EditMode.Edit or EditMode.AddNew } frame)
-        {
-            return CallResult.Fail(Failure.Dao(MutationError.NoEdit, "DAO.Field", "Update or CancelUpdate without AddNew or Edit."));
-        }
-        if (value == 0)
-        {
-            return CallResult.Fail(Failure.NotModelled(
-                "NotModelled.CollectPutFailure",
-                "Collect put with Missing argument on a table-type recordset (not recorded)"));
-        }
-        if (column.TypeCode == NativeTypes.Complex)
-        {
-            return CallResult.Fail(Failure.NotModelled(
-                "NotModelled.CollectPutFailure",
-                "Collect put on a complex column of a table-type recordset (not recorded)"));
-        }
-        NativeVariant incoming = ByRefValues.Dereference(Args.Cell(value));
-        EditOutcome outcome;
-        if (DaoLongValueChunks.TryWrapBinaryBstr(column, incoming, out OwnedVariant? binaryWrapped))
-        {
-            using (binaryWrapped)
-            {
-                outcome = frame.Assign(column, *binaryWrapped!.Pointer, allowEmptyBstrBinaryNull: true, allowDaoConversions: true);
-            }
-        }
-        else
-        {
-            outcome = frame.Assign(column, incoming, allowEmptyBstrBinaryNull: true, allowDaoConversions: true);
-        }
-        if (outcome.Succeeded)
-        {
-            if (frame.Mode == EditMode.AddNew && column.IsAutoNumber)
-            {
-                MarkExplicitAutoNumberInAddNew();
-            }
-            return CallResult.Nothing;
-        }
-        if (outcome.Error is { Number: MutationError.FieldTooSmall } tooSmall)
-        {
-            return CallResult.Fail(Failure.Dao(MutationError.FieldTooSmall, "DAO.Field", tooSmall.Describe()));
-        }
-        return CallResult.Fail(Failure.NotModelled(
-            "NotModelled.CollectPutFailure",
-            $"Collect put failure during {frame.Mode} on a table-type recordset ({outcome.Error?.Number.ToString() ?? outcome.Detail ?? outcome.Open.ToString()}; not recorded)"));
+        bool isReadOnly = RecordsetType is 4 or 8 || ReadOnlyByOption;
+        ExtendedDateTimeWriteMode dt2Mode = RecordsetType == 2
+            ? ExtendedDateTimeWriteMode.SqlUpdateOrDynaset
+            : ExtendedDateTimeWriteMode.DaoTable;
+        return DaoChunkReader.AssignCollectColumn(
+            _frame,
+            column,
+            isExpressionColumn: false,
+            isReadOnlyRecordset: isReadOnly,
+            isTableType: RecordsetType == 1,
+            value: value,
+            lcid: SessionLocale.Lcid,
+            dt2Mode: dt2Mode,
+            refusalPrefix: "NotModelled.CollectPutFailure",
+            onExplicitAutoNumber: MarkExplicitAutoNumberInAddNew);
     }
 
     private ColumnDescriptor? CollectColumn(nint item, out CallResult refused)
     {
-        refused = default;
-        int? ordinal = CollectionLookup.Find(item, FieldNames, out bool objectIndex);
-        if (objectIndex)
+        if (!DaoChunkReader.TryResolveCollectOrdinal(item, FieldNames, out int i, out refused))
         {
-            refused = CallResult.Fail(Failure.NotModelled("NotModelled.CollectObjectIndex", "Collect with an object index (not recorded)"));
-            return null;
-        }
-        if (ordinal is not int i)
-        {
-            refused = CallResult.Fail(Failure.Dao(3265, "DAO.Fields", DaoErrors.ItemNotFound));
             return null;
         }
         return Cursor.Table.Columns[i];
@@ -3168,6 +3073,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
             return unpublished;
         }
         byte[]? deletedBookmark = RecordsetType == 2 ? Cursor.GetBookmark(out _) : null;
+        RowId? deletedTableRow = Cursor is TableCursor tc ? tc.CurrentRow : null;
         UpdateOutcome deleteOutcome = Database.Workspace.Transactions.RetryUpdateWithAutoSeal(
             frame.Table.Writer?.File,
             frame.Delete(),
@@ -3179,6 +3085,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
             ReleaseExternalEditLock(transferToTransaction: false);
             _readsNullAfterAddNewMoveZero = false;
             _noCurrentAfterDeletedBookmark = false;
+            _deletedTableRow = deletedTableRow;
             if (deletedBookmark is not null)
             {
                 _family.RecordDeletedBookmark(deletedBookmark);
@@ -3201,6 +3108,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         if (outcome is MoveOutcome.Moved or MoveOutcome.ReachedBoundary)
         {
             _noCurrentAfterDeletedBookmark = false;
+            _deletedTableRow = null;
             if (outcome == MoveOutcome.Moved)
             {
                 ClearStaleSetIndexFlags();
@@ -3211,8 +3119,8 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         {
             MoveOutcome.Moved or MoveOutcome.ReachedBoundary => CallResult.Nothing,
             MoveOutcome.NoCurrentRecord => Fail(3021, DaoErrors.NoCurrentRecord),
-            // Forward-only refuses backward movement with 3219 (CUR-POS, r-cursor-1/pos-moves-forwardonly).
-            MoveOutcome.NotSupported when RecordsetType == 8 => Fail(3219, DaoErrors.InvalidOperation),
+            // Forward-only refuses backward movement with 3219 (CUR-POS, r-cursor-1/pos-moves-forwardonly, r-q127).
+            MoveOutcome.NotSupported when DaoPositionController.IsForwardOnly(RecordsetType, _options) => Fail(3219, DaoErrors.InvalidOperation),
             MoveOutcome.NotModelled => Cursor switch
             {
                 PopulationCursor { PositionTag: PositionTag.BeforeAndAfter } or TableCursor { PositionTag: PositionTag.BeforeAndAfter }
@@ -3255,11 +3163,17 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
     /// </summary>
     private CallResult SetAbsolutePosition(nint value)
     {
+        // evidence/r-q127-dao-ado-cursor/dao-position-table-fwd-accdb, dao-position-table-fwd-mdb (call 12):
+        // dbOpenTable AbsolutePosition bad-type fails 3421 (with IErrorInfo) BEFORE 3251.
+        if (!DaoPositionController.TryParseAbsolutePositionArg(this, value, SessionLocale.Lcid, out int target, out CallResult argError))
+        {
+            return argError;
+        }
         if (Cursor is TableCursor)
         {
             return Fail(3251, DaoErrors.NotSupportedForType);
         }
-        if (Cursor is PopulationCursor { ForwardOnly: true })
+        if (DaoPositionController.IsForwardOnly(RecordsetType, _options) || Cursor is PopulationCursor { ForwardOnly: true })
         {
             return Fail(3219, DaoErrors.InvalidOperation);
         }
@@ -3271,21 +3185,6 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         {
             return CallResult.Fail(Failure.NotModelled("NotModelled.CloneRequeryMove", "AbsolutePosition put on a clone after the clone called Requery (not recorded)"));
         }
-        int target = 0;
-        if (value != 0)
-        {
-            if (!OwnedVariant.TryChangeScalar(Args.Cell(value), VarType.I4, SessionLocale.Lcid, out NativeVariant converted, out int hr))
-            {
-                // r-q53-conv-abspos-subq-loc/abspos-get-put-read-accdb b7b8f5d4fd.a1 calls 278, 297:
-                // DISP_E_TYPEMISMATCH (VT_NULL, "abc") fails DAO 3421 with IErrorInfo; overflow/other HRESULTs stay refused.
-                return hr == HResults.DISP_E_TYPEMISMATCH
-                    ? Fail(3421, DaoErrors.ConversionError, publishesErrorInfo: true)
-                    : CallResult.Fail(Failure.NotModelled(
-                        "NotModelled.AbsolutePositionArgumentConversion",
-                        $"Recordset.AbsolutePosition put failed coercion with 0x{hr:X8} (not recorded)"));
-            }
-            target = (int)converted.Int64;
-        }
         CursorFailure? failure = pop.SetAbsolutePosition(target);
         if (failure is null)
         {
@@ -3294,6 +3193,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
             _readsNullAfterAddNewMoveZero = false;
             _staleEditModeAfterCloneCloseAbort = false;
             _noCurrentAfterDeletedBookmark = false;
+            _deletedTableRow = null;
             RecordMoveAfterEdit("AbsolutePosition");
             CaptureSeeChangesRow();
             return CallResult.Nothing;
@@ -3338,13 +3238,29 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
     /// </summary>
     private CallResult PercentPosition()
     {
-        if (Cursor is PopulationCursor { ForwardOnly: true })
+        if (DaoPositionController.IsForwardOnly(RecordsetType, _options) || Cursor is PopulationCursor { ForwardOnly: true })
         {
             return Fail(3219, DaoErrors.InvalidOperation);
         }
         if (_noCurrentAfterDeletedBookmark)
         {
             return Fail(3021, DaoErrors.NoCurrentRecord);
+        }
+        if (Cursor is TableCursor { PositionTag: PositionTag.Deleted } deletedTable
+            && _indexName.Length == 0
+            && _deletedTableRow is { } deletedRow)
+        {
+            ulong extent = PageAllocator.ExtentOf(StorageCache, StoragePageCount, Transactions.OverlayOf(StorageCache));
+            if (DaoPositionController.TryComputeDeletedTableStoragePercent(
+                new PageSource(StorageCache, Transactions),
+                StorageFormat,
+                deletedTable.Table,
+                extent,
+                deletedRow,
+                out float deletedPercent))
+            {
+                return CallResult.OfScalar(VarType.R4, BitConverter.SingleToUInt32Bits(deletedPercent));
+            }
         }
         CursorFailure? failure = null;
         float? value = Cursor switch
@@ -3362,17 +3278,14 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
     /// </summary>
     private CallResult SetPercentPosition(nint value)
     {
-        if (Cursor is PopulationCursor { ForwardOnly: true })
+        if (DaoPositionController.IsForwardOnly(RecordsetType, _options) || Cursor is PopulationCursor { ForwardOnly: true })
         {
             return Fail(3219, DaoErrors.InvalidOperation);
         }
-        if (!OwnedVariant.TryChangeScalar(Args.Cell(value), VarType.R4, SessionLocale.Lcid, out NativeVariant changed, out _))
+        if (!DaoPositionController.TryParsePercentPositionArg(this, value, SessionLocale.Lcid, out float percent, out CallResult argError))
         {
-            // r-cursor-1b/percent-assign 42041bcb68.a1 seqs 124, 233:
-            // PercentPosition = Null fails DAO 3421 with IErrorInfo populated.
-            return Fail(3421, DaoErrors.ConversionError, publishesErrorInfo: true);
+            return argError;
         }
-        float percent = BitConverter.Int32BitsToSingle((int)changed.Int64);
         CursorFailure? failure = Cursor switch
         {
             TableCursor t => t.SetPercentPosition(percent),
@@ -3386,6 +3299,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
             _readsNullAfterAddNewMoveZero = false;
             _staleEditModeAfterCloneCloseAbort = false;
             _noCurrentAfterDeletedBookmark = false;
+            _deletedTableRow = null;
             ClearStaleSetIndexFlags();
             RecordMoveAfterEdit("PercentPosition");
             CaptureSeeChangesRow();
@@ -3581,66 +3495,46 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
             return CallResult.Fail(Failure.NotImplemented("Move with a Rows argument that is not a number"));
         }
         bool hasStartBookmark = false;
-        if (startBookmark != 0)
+        DaoStartBookmarkKind sbKind = DaoPositionController.ClassifyStartBookmark(
+            startBookmark,
+            RecordsetType,
+            _options,
+            isSelectRecordset: false,
+            out CallResult sbRefusal);
+        switch (sbKind)
         {
-            NativeVariant sbDeref = ByRefValues.Dereference(Args.Cell(startBookmark));
-            NativeVariant* sb = &sbDeref;
-            VarType sbVt = (VarType)sb->Vt;
-            if (TypedCall.IsMissing(sb) || sbVt is VarType.Empty or VarType.Null)
-            {
-                // Treated as omitted: move relative to current position (r-cursor-1b/move-start-bookmark calls 100, 107, 114, 193, 200, 207).
-            }
-            else if (sbVt == VarType.Bstr)
-            {
-                if (!Bstrs.Chars(sb->Pointer).IsEmpty)
-                {
-                    return CallResult.Fail(Failure.NotModelled("NotModelled.MoveStartBookmarkNonEmptyBstr", "Move with a non-empty BSTR StartBookmark (not recorded)"));
-                }
-                // Empty BSTR "" is treated as omitted (r-cursor-1b/move-start-bookmark calls 86, 179).
-            }
-            else if (sbVt == VarType.I4)
-            {
-                if (Cursor is not PopulationCursor { ForwardOnly: false })
-                {
-                    return CallResult.Fail(Failure.NotModelled("NotModelled.MoveStartBookmarkCursorType", $"Move with VT_I4 StartBookmark on type {RecordsetType} recordset (only dynaset and snapshot are recorded)"));
-                }
-                // r-cursor-1b/move-start-bookmark calls 93, 186: VT_I4 fails 3159 without invalidating the current record.
+            case DaoStartBookmarkKind.InvalidBookmark3159:
                 return Fail(3159, "Not a valid bookmark.");
-            }
-            else if (sbVt == (VarType.Array | VarType.UI1) && sb->Pointer != 0 && SafeArrays.ElementType(sb->Pointer) == VarType.UI1)
-            {
-                (int Lower, int Count)[] shape = SafeArrays.Shape(sb->Pointer);
-                if (shape.Length != 1)
+            case DaoStartBookmarkKind.Refused:
+                return sbRefusal;
+            case DaoStartBookmarkKind.ByteArray:
+                if (Cursor is TableCursor tableCursor)
                 {
-                    return CallResult.Fail(Failure.NotModelled("NotModelled.MoveStartBookmarkShape", $"Move with a {shape.Length}D Byte array StartBookmark (not recorded)"));
+                    if (!IsValidTableBookmarkWithoutMoving(tableCursor, startBookmark))
+                    {
+                        return Fail(3159, "Not a valid bookmark.");
+                    }
+                    return CallResult.Fail(Failure.NotModelled(
+                        "NotModelled.MoveStartBookmarkCursorType",
+                        "Move with a valid Byte array StartBookmark on a table-type recordset (not recorded)"));
                 }
-                if (shape[0].Count > 0)
+                if (rows.Value is int.MaxValue or int.MinValue && IsValidKeysetBookmarkWithoutMoving(startBookmark))
                 {
-                    if (Cursor is not PopulationCursor { ForwardOnly: false })
-                    {
-                        return CallResult.Fail(Failure.NotModelled("NotModelled.MoveStartBookmarkCursorType", $"Move with Byte array StartBookmark on type {RecordsetType} recordset (only dynaset and snapshot are recorded)"));
-                    }
-                    if (rows.Value is int.MaxValue or int.MinValue)
-                    {
-                        return CallResult.Fail(Failure.NotModelled("NotModelled.MoveExtremeWithStartBookmark", $"Move({rows.Value}, StartBookmark) combining extreme sentinel with a StartBookmark (not recorded)"));
-                    }
-                    hasStartBookmark = true;
-                    CallResult positioned = SetBookmark(startBookmark);
-                    if (positioned.Failure is not null)
-                    {
-                        return positioned;
-                    }
+                    return CallResult.Fail(Failure.NotModelled(
+                        "NotModelled.MoveExtremeWithStartBookmark",
+                        $"Move({rows.Value}, StartBookmark) combining extreme sentinel with a StartBookmark (not recorded)"));
                 }
-                // Empty [0+0] Byte array is treated as omitted (r-cursor-1b/move-start-bookmark calls 72, 165).
-            }
-            else
-            {
-                return CallResult.Fail(Failure.NotModelled("NotModelled.MoveStartBookmarkType", $"Move with StartBookmark of type {sbVt} (not recorded)"));
-            }
+                hasStartBookmark = true;
+                CallResult positioned = SetBookmark(startBookmark);
+                if (positioned.Failure is not null)
+                {
+                    return positioned;
+                }
+                break;
         }
         if (!hasStartBookmark && rows.Value is int.MaxValue or int.MinValue)
         {
-            if (RecordsetType == 8 || Cursor is PopulationCursor { ForwardOnly: true })
+            if (DaoPositionController.IsForwardOnly(RecordsetType, _options) || Cursor is PopulationCursor { ForwardOnly: true })
             {
                 return Fail(3219, DaoErrors.InvalidOperation);
             }
@@ -3650,13 +3544,29 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
             }
             if (Cursor.Bof && Cursor.Eof)
             {
-                return CallResult.Fail(Failure.NotModelled("NotModelled.MoveExtremeOnEmpty", $"Move({rows.Value}) on an empty recordset (not recorded)"));
+                // evidence/r-q127-dao-ado-cursor/dao-position-table-fwd-accdb, dao-position-table-fwd-mdb
+                // (calls 152, 153, 167, 168, 182, 183): Move(Int32.MaxValue / Int32.MinValue) on empty table fails 3021.
+                return Fail(3021, DaoErrors.NoCurrentRecord);
             }
             return Moved(rows.Value == int.MaxValue ? Cursor.MoveLast() : Cursor.MoveFirst());
         }
         if (!hasStartBookmark && _noCurrentAfterDeletedBookmark)
         {
             return CallResult.Fail(Failure.NotModelled("NotModelled.MoveAfterDeletedBookmark", "relative Move after Bookmark put failed with 3167 (not recorded)"));
+        }
+        if (!hasStartBookmark && rows.Value == 0 && Cursor is TableCursor { PositionTag: PositionTag.Deleted })
+        {
+            // evidence/r-q127-dao-ado-cursor/dao-position-table-fwd-accdb, dao-position-table-fwd-mdb (calls 120..125):
+            // dbOpenTable Delete() followed by Move(0) succeeds (S_OK) leaving BOF=False, EOF=False and deleted anchor intact.
+            return CallResult.Nothing;
+        }
+        if (!hasStartBookmark
+            && rows.Value == 1
+            && Cursor is PopulationCursor { PositionTag: PositionTag.BeforeAndAfter })
+        {
+            // evidence/r-q127-dao-ado-cursor/dao-position-dynaset-select-edges-accdb, dao-position-dynaset-select-edges-mdb
+            // (calls 165, 194): Move(1) from BeforeAndAfter on table dynaset/snapshot recovers onto row 0 (BOF=False, EOF=False).
+            return Moved(Cursor.MoveFirst());
         }
         if (!hasStartBookmark
             && rows.Value == 0
@@ -3998,28 +3908,54 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
     /// to 32-bit <c>LONG</c>; returns <see langword="true"/> when the resulting ordinal lies in <c>[0, count]</c>
     /// (with <c>target == count</c> clamping to <c>count - 1</c> at the caller), or <see langword="false"/> for 3001.
     /// </summary>
-    internal static bool TryComputePercentPositionTarget(float percent, long count, out int target)
+    internal static bool TryComputePercentPositionTarget(float percent, long count, out int target) =>
+        DaoPositionController.TryComputePercentPositionTarget(percent, count, out target);
+
+    private bool IsValidKeysetBookmarkWithoutMoving(nint startBookmark)
     {
-        target = 0;
-        if (!float.IsFinite(percent))
+        if (Cursor is not PopulationCursor { BookmarkBase: uint bmBase } pop)
         {
             return false;
         }
-        float scaled = (percent * (float)count) / 100.0f;
-        if (!float.IsFinite(scaled))
+        NativeVariant sbDeref = ByRefValues.Dereference(Args.Cell(startBookmark));
+        if (sbDeref.Vt != (ushort)(VarType.Array | VarType.UI1) || sbDeref.Pointer == 0)
         {
             return false;
         }
-        long asInt64 = scaled >= -9223372036854775808.0f && scaled < 9223372036854775808.0f
-            ? (long)scaled
-            : long.MinValue;
-        int ordinal = unchecked((int)asInt64);
-        if (ordinal < 0 || ordinal > count)
+        (int Lower, int Count)[] shape = SafeArrays.Shape(sbDeref.Pointer);
+        if (shape.Length != 1 || shape[0].Count != 4)
         {
             return false;
         }
-        target = ordinal;
-        return true;
+        ReadOnlySpan<byte> bytes = new((byte*)SafeArrays.ElementPointer(sbDeref.Pointer, shape[0].Lower), 4);
+        return KeysetBookmark.Decode(bytes, bmBase) is int ord && ord >= 0 && ord < pop.RecordCount;
+    }
+
+    private bool IsValidTableBookmarkWithoutMoving(TableCursor tableCursor, nint startBookmark)
+    {
+        NativeVariant sbDeref = ByRefValues.Dereference(Args.Cell(startBookmark));
+        if (sbDeref.Vt != (ushort)(VarType.Array | VarType.UI1) || sbDeref.Pointer == 0)
+        {
+            return false;
+        }
+        (int Lower, int Count)[] shape = SafeArrays.Shape(sbDeref.Pointer);
+        if (shape.Length != 1 || shape[0].Count <= 0)
+        {
+            return false;
+        }
+        ReadOnlySpan<byte> bytes = new((byte*)SafeArrays.ElementPointer(sbDeref.Pointer, shape[0].Lower), shape[0].Count);
+        var source = new PageSource(StorageCache, Transactions);
+        ulong extent = PageAllocator.ExtentOf(StorageCache, StoragePageCount, Transactions.OverlayOf(StorageCache));
+        using TableCursor? probe = TableCursor.Open(source, StorageFormat, tableCursor.Table, extent, (ulong)_entry.Id, out _);
+        if (probe is null)
+        {
+            return false;
+        }
+        if (_indexName.Length > 0 && probe.SetIndex(_indexName) != IndexRefusal.None)
+        {
+            return false;
+        }
+        return probe.SetBookmark(bytes) is null;
     }
 }
 
@@ -4556,7 +4492,7 @@ internal sealed unsafe class FieldObject : DaoObject
                 }
                 if (read.Failure == CursorFailure.DeletedRecord)
                 {
-                    return FieldFailure(3167, DaoErrors.RecordDeleted);
+                    return DaoChunkReader.ReadFailure(3167, DaoErrors.RecordDeleted, fromCollect);
                 }
                 if (!read.Succeeded)
                 {

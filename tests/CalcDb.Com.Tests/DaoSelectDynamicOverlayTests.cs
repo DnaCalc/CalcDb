@@ -139,11 +139,12 @@ public sealed unsafe class DaoSelectDynamicOverlayTests : IDisposable
         Ok(Method(ws, "BeginTrans"));
         Ok(Method(db, "Execute", "DELETE FROM T WHERE ID = 1", 128));
 
-        // Base column via Field.Value gives recorded 3167 (r-txn-1b/rs-types-after-rollback calls 41[0..2]).
+        // Base column via Field.Value gives recorded 3167 (r-txn-1b/rs-types-after-rollback calls 41[0..2]);
+        // Collect gives recorded 3167 from DAO.Recordset without IErrorInfo (evidence/r-q127-dao-ado-cursor/dao-collect-put-edit-accdb, -mdb call 233).
         AssertDaoError(FieldValue(rs, "ID"), 3167, "DAO.Field", "Record is deleted.", publishesErrorInfo: true);
+        AssertDaoError(Get(rs, "Collect", 0), 3167, "DAO.Recordset", "Record is deleted.", publishesErrorInfo: false);
 
         // Neighbouring unrecorded cases stay refused by name.
-        AssertNotModelled(Get(rs, "Collect", 0), "NotModelled.CollectDeletedRow");
         AssertNotModelled(FieldValue(rs, "W"), "NotModelled.SelectDeletedRowExpression");
         AssertNotModelled(Get(GetField(rs, "Mm"), "FieldSize"), "NotModelled.FieldSizeDeletedRowInTransaction");
         AssertNotModelled(Method(GetField(rs, "Mm"), "GetChunk", 0, 4), "NotModelled.GetChunkDeletedRowInTransaction");

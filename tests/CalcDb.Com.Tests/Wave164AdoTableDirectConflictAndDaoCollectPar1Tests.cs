@@ -244,7 +244,7 @@ public sealed unsafe class Wave164AdoTableDirectConflictAndDaoCollectPar1Tests :
             OkVoid(Method(db, "Close"));
         }
 
-        // MDB SELECT dynaset AddNew Collect GET remains refused by name.
+        // MDB SELECT dynaset AddNew Collect GET reads VT_NULL (evidence/r-q127-dao-ado-cursor/dao-collect-put-edit-mdb calls 161..170).
         DatabaseObject mdb = Recover<DatabaseObject>(Ok(Method(eng, "CreateDatabase", mdbPath, ";LANGID=0x0409;CP=1252;COUNTRY=0", 64)));
         try
         {
@@ -252,7 +252,7 @@ public sealed unsafe class Wave164AdoTableDirectConflictAndDaoCollectPar1Tests :
             OkVoid(Method(mdb, "Execute", "INSERT INTO T1 (ID, S) VALUES (1, 'one')", 128));
             SelectRecordsetObject rsMdb = Recover<SelectRecordsetObject>(Ok(Method(mdb, "OpenRecordset", "SELECT ID, S FROM T1", 2)));
             OkVoid(Method(rsMdb, "AddNew"));
-            AssertNotModelled(Get(rsMdb, "Collect", 0), "NotModelled.CollectDuringEdit");
+            Assert.True(IsNullVal(Get(rsMdb, "Collect", 0)));
             OkVoid(Method(rsMdb, "CancelUpdate"));
             OkVoid(Method(rsMdb, "Close"));
         }

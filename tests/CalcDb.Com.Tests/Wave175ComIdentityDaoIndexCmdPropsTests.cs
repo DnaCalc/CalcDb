@@ -116,17 +116,34 @@ public sealed unsafe class Wave175ComIdentityDaoIndexCmdPropsTests : ComManagedT
         IdentityRecordsetObject rs = Recover<IdentityRecordsetObject>(Ok(Method(db, "OpenRecordset", "SELECT @@IDENTITY AS LastId", DbOpenSnapshot)));
         Assert.Equal(1, Int32Value(Ok(Get(rs, "Collect", 0))));
 
-        // Unrecorded index forms refuse cleanly by name.
-        Assert.Contains("NotModelled.IdentityCollectIndex", Fail(Get(rs, "Collect", 1)).Description);
-        Assert.Contains("NotModelled.IdentityCollectIndex", Fail(Get(rs, "Collect", -1)).Description);
-        Assert.Contains("NotModelled.IdentityCollectIndex", Fail(Get(rs, "Collect", "LastId")).Description);
-        Assert.Contains("NotModelled.IdentityCollectIndex", Fail(Get(rs, "Collect", (short)0)).Description);
-        Assert.Contains("NotModelled.IdentityCollectIndex", Fail(Get(rs, "Collect")).Description);
+        // evidence/r-q127-dao-ado-cursor/dao-collect-get-accdb, dao-collect-get-mdb (calls 347..359):
+        // out-of-range/omitted -> 3265 DAO.Fields (no IErrorInfo); VT_I2 0 & aliased name -> 1; Collect put stays NotModelled.
+        Failure f1 = Fail(Get(rs, "Collect", 1));
+        Assert.Equal(3265, f1.Number);
+        Assert.Equal("DAO.Fields", f1.Source);
+        Assert.False(f1.PublishesErrorInfo);
+        Failure fNeg = Fail(Get(rs, "Collect", -1));
+        Assert.Equal(3265, fNeg.Number);
+        Assert.Equal("DAO.Fields", fNeg.Source);
+        Assert.False(fNeg.PublishesErrorInfo);
+        Assert.Equal(1, Int32Value(Ok(Get(rs, "Collect", "LastId"))));
+        Assert.Equal(1, Int32Value(Ok(Get(rs, "Collect", (short)0))));
+        Failure fOmitted = Fail(Get(rs, "Collect"));
+        Assert.Equal(3265, fOmitted.Number);
+        Assert.Equal("DAO.Fields", fOmitted.Source);
+        Assert.False(fOmitted.PublishesErrorInfo);
         Assert.Contains("NotModelled.IdentityRecordsetMember", Fail(Put(rs, "Collect", 0, 99)).Description);
 
-        // At EOF refuses cleanly by name.
+        // At EOF ordinal 0 fails 3021 DAO.Recordset without IErrorInfo; missing name fails 3265 DAO.Fields.
         Ok(Method(rs, "MoveNext"));
-        Assert.Contains("NotModelled.IdentityCollectAtEof", Fail(Get(rs, "Collect", 0)).Description);
+        Failure fEof = Fail(Get(rs, "Collect", 0));
+        Assert.Equal(3021, fEof.Number);
+        Assert.Equal("DAO.Recordset", fEof.Source);
+        Assert.False(fEof.PublishesErrorInfo);
+        Failure fEofMiss = Fail(Get(rs, "Collect", "NoSuch"));
+        Assert.Equal(3265, fEofMiss.Number);
+        Assert.Equal("DAO.Fields", fEofMiss.Source);
+        Assert.False(fEofMiss.PublishesErrorInfo);
 
         // Closed recordset fails DAO 3420.
         Ok(Method(rs, "Close"));

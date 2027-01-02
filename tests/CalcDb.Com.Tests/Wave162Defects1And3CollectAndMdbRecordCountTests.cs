@@ -745,21 +745,32 @@ public sealed unsafe class Wave162Defects1And3CollectAndMdbRecordCountTests : Co
         NativeVariant vExtra = BstrVar("EXTRA");
         try
         {
-            // Table-opened dynaset (2) and forward-only (8) Collect put & MoveLast(1) stay refused.
+            // Table-opened dynaset (2) without Edit fails 3020, forward-only (8) fails 3027 (DAO.Field, no IErrorInfo;
+            // evidence/r-q127-dao-ado-cursor/dao-collect-put-edit-mdb calls 28, 95); MoveLast(1) stays refused.
             RecordsetObject tblDyn = Recover<RecordsetObject>(Ok(Method(mdb, "OpenRecordset", "Groups", 2)));
-            AssertNotModelled(Put(tblDyn, "Collect", "Code", "X"), "NotModelled.CollectPut");
+            Failure tblDynPut = Fail(Put(tblDyn, "Collect", "Code", "X"));
+            Assert.Equal(3020, tblDynPut.Number);
+            Assert.Equal("DAO.Field", tblDynPut.Source);
+            Assert.False(tblDynPut.PublishesErrorInfo);
             Assert.Equal(FailureKind.NotImplemented, Fail(Method(tblDyn, "MoveLast", 1)).Kind);
             Ok(Method(tblDyn, "Close"));
 
             RecordsetObject tblFwd = Recover<RecordsetObject>(Ok(Method(mdb, "OpenRecordset", "Groups", 8)));
-            AssertNotModelled(Put(tblFwd, "Collect", "Code", "X"), "NotModelled.CollectPut");
+            Failure tblFwdPut = Fail(Put(tblFwd, "Collect", "Code", "X"));
+            Assert.Equal(3027, tblFwdPut.Number);
+            Assert.Equal("DAO.Field", tblFwdPut.Source);
+            Assert.False(tblFwdPut.PublishesErrorInfo);
             Assert.Equal(FailureKind.NotImplemented, Fail(Method(tblFwd, "MoveLast", 1)).Kind);
             Ok(Method(tblFwd, "Close"));
 
-            // SELECT forward-only (8) reports 1 at open (evidence/r-q117-dao-count-and-positions/plain-mdb);
+            // SELECT forward-only (8) reports 1 at open (evidence/r-q117-dao-count-and-positions/plain-mdb),
+            // Collect put fails 3027 DAO.Field without IErrorInfo (evidence/r-q127-dao-ado-cursor/dao-collect-put-edit-mdb call 40);
             // r-q124-getrows-ceiling: exact 3035 threshold (178_956_971) and shrunk middle-band GetRows(65_537) / GetRows(301).
             SelectRecordsetObject selFwd = Recover<SelectRecordsetObject>(Ok(Method(mdb, "OpenRecordset", "SELECT Code FROM Groups", 8)));
-            AssertNotModelled(Put(selFwd, "Collect", "Code", "X"), "NotModelled.QueryRecordsetEdit");
+            Failure selFwdPut = Fail(Put(selFwd, "Collect", "Code", "X"));
+            Assert.Equal(3027, selFwdPut.Number);
+            Assert.Equal("DAO.Field", selFwdPut.Source);
+            Assert.False(selFwdPut.PublishesErrorInfo);
             Assert.Equal(FailureKind.NotImplemented, Fail(Method(selFwd, "MoveLast", 1)).Kind);
             Assert.Equal(1, Int32Value(Ok(Get(selFwd, "RecordCount"))));
             Failure selFwd3035 = Fail(Method(selFwd, "GetRows", 178_956_971));
@@ -785,11 +796,18 @@ public sealed unsafe class Wave162Defects1And3CollectAndMdbRecordCountTests : Co
             }
             Ok(Method(selOpt256, "Close"));
 
-            // SELECT dynaset expression column Collect put stays refused both without Edit and during Edit.
+            // SELECT dynaset expression column Collect put fails 3020 without Edit and 3164 during Edit
+            // (DAO.Field, no IErrorInfo; evidence/r-q127-dao-ado-cursor/dao-collect-put-edit-mdb calls 181, 184).
             SelectRecordsetObject selExpr = Recover<SelectRecordsetObject>(Ok(Method(mdb, "OpenRecordset", "SELECT Code, Code & '!' AS Tagged FROM Groups", 2)));
-            AssertNotModelled(Put(selExpr, "Collect", "Tagged", "X"), "NotModelled.QueryRecordsetEdit");
+            Failure selExprNoEdit = Fail(Put(selExpr, "Collect", "Tagged", "X"));
+            Assert.Equal(3020, selExprNoEdit.Number);
+            Assert.Equal("DAO.Field", selExprNoEdit.Source);
+            Assert.False(selExprNoEdit.PublishesErrorInfo);
             Ok(Method(selExpr, "Edit"));
-            AssertNotModelled(Put(selExpr, "Collect", "Tagged", "X"), "NotModelled.QueryRecordsetEditCollectPut");
+            Failure selExprEdit = Fail(Put(selExpr, "Collect", "Tagged", "X"));
+            Assert.Equal(3164, selExprEdit.Number);
+            Assert.Equal("DAO.Field", selExprEdit.Source);
+            Assert.False(selExprEdit.PublishesErrorInfo);
             Ok(Method(selExpr, "CancelUpdate"));
             Ok(Method(selExpr, "Close"));
 
@@ -862,7 +880,7 @@ public sealed unsafe class Wave162Defects1And3CollectAndMdbRecordCountTests : Co
 
         Ok(Method(mdb, "Close"));
 
-        // Read-only table-type Collect put stays refused with NotModelled.CollectPutReadOnly.
+        // Read-only Database.ReadOnly table-type Collect put stays refused by name (r-q127 call 10 only recorded ReadOnly:=False + Options=dbReadOnly).
         DatabaseObject mdbRo = Recover<DatabaseObject>(Ok(Method(eng, "OpenDatabase", mdbPath, false, true)));
         RecordsetObject tblRo = Recover<RecordsetObject>(Ok(Method(mdbRo, "OpenRecordset", "Groups", 1)));
         AssertNotModelled(Put(tblRo, "Collect", "Code", "X"), "NotModelled.CollectPutReadOnly");

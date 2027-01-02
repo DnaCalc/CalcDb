@@ -729,23 +729,32 @@ public sealed unsafe class Wave162Defect5CrashAndDefect2MoveLastTests : ComManag
                     Assert.Equal(HResults.S_OK, okHr);
                     Assert.Equal(expectedLastCode, TextValue(Ok(Get(codeFld, "Value"))));
 
-                    NativeVariant[] refusedForms =
+                    // evidence/r-q127-dao-ado-cursor/dao-position-dynaset-select-edges-accdb, -mdb (calls 356..360, 409..413):
+                    // MoveLast(Empty / "0" / 0.0 / False) succeed; unrecorded VT_R4 stays refused.
+                    NativeVariant[] admittedForms =
                     [
                         new NativeVariant { Vt = (ushort)VarType.Empty },
                         new NativeVariant { Vt = (ushort)VarType.Bstr, Pointer = zeroBstr },
                         new NativeVariant { Vt = (ushort)VarType.R8, Double = 0.0 },
                         new NativeVariant { Vt = (ushort)VarType.Bool, Int64 = 0 },
                     ];
-                    foreach (NativeVariant refusedArg in refusedForms)
+                    foreach (NativeVariant admittedArg in admittedForms)
                     {
-                        (int refusedHr, NativeVariant refusedRes, ExcepInfo refusedEi) = RawDispatchInvoke(
-                            rsPtr, "MoveLast", InvokeKind.Method, refusedArg);
-                        ClearVariant(ref refusedRes);
-                        int scode = refusedEi.Scode;
-                        ClearExcepInfo(ref refusedEi);
-                        Assert.Equal(HResults.DISP_E_EXCEPTION, refusedHr);
-                        Assert.Equal(HResults.E_NOTIMPL, scode);
+                        (int okFormHr, NativeVariant okFormRes, ExcepInfo okFormEi) = RawDispatchInvoke(
+                            rsPtr, "MoveLast", InvokeKind.Method, admittedArg);
+                        ClearVariant(ref okFormRes);
+                        ClearExcepInfo(ref okFormEi);
+                        Assert.Equal(HResults.S_OK, okFormHr);
                     }
+
+                    NativeVariant refusedR4 = new() { Vt = (ushort)VarType.R4, Int64 = BitConverter.SingleToUInt32Bits(0f) };
+                    (int refusedHr, NativeVariant refusedRes, ExcepInfo refusedEi) = RawDispatchInvoke(
+                        rsPtr, "MoveLast", InvokeKind.Method, refusedR4);
+                    ClearVariant(ref refusedRes);
+                    int scode = refusedEi.Scode;
+                    ClearExcepInfo(ref refusedEi);
+                    Assert.Equal(HResults.DISP_E_EXCEPTION, refusedHr);
+                    Assert.Equal(HResults.E_NOTIMPL, scode);
                 }
                 finally
                 {

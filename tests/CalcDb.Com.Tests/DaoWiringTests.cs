@@ -350,7 +350,7 @@ public sealed unsafe class DaoWiringTests : IDisposable
         Named(Get(indexProperties, "Item", 0)); // only the Count is recorded
 
         Assert.Equal((VarType.Bool, 0L), Scalar(Get(memo, "DataUpdatable"))); // read-only open: every family False
-        Named(Put(rs, "Collect", "K")); // recorded on a SELECT dynaset only
+        Named(Put(rs, "Collect", "K")); // Database.ReadOnly dynaset Collect put stays refused by name (r-q127 call 16 only recorded ReadOnly:=False + Options=dbReadOnly)
     }
 
     /// <summary>

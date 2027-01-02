@@ -123,11 +123,11 @@ public sealed unsafe class DispatchScalarCoercionTests : IDisposable
             AssertInvokeNotModelled(memo, "GetChunk", InvokeKind.Method, "NotModelled.GetChunkArgumentType", RawInt32(0), bad);
         }
 
-        // SelectRecordsetObject.Move admits ACCDB ByRef I4 (BUG-CRB-004, matching Dao.RecordsetObject per
-        // r-q2-cursor-dao/byref-dao-move-seek call 9), while refusing unrecorded source VarTypes (R4, ByRef R4, nested ByRef).
+        // SelectRecordsetObject.Move admits ACCDB ByRef I4 and by-value R4 (evidence/r-q127-dao-ado-cursor/dao-position-dynaset-select-edges-accdb call 399),
+        // while refusing unrecorded source VarTypes (ByRef R4, nested ByRef).
         int byRefMoveBack = -1;
         AssertInvokeOk(rs, "Move", InvokeKind.Method, RawByRef(VarType.I4, (nint)(&byRefMoveBack)));
-        AssertInvokeNotModelled(rs, "Move", InvokeKind.Method, "NotModelled.MoveArgumentType", RawSingle(1.0f));
+        AssertInvokeOk(rs, "Move", InvokeKind.Method, RawSingle(1.0f));
         AssertInvokeNotModelled(rs, "Move", InvokeKind.Method, "NotModelled.MoveArgumentType", RawByRef(VarType.R4, (nint)(&byRefR4)));
         AssertInvokeNotModelled(rs, "Move", InvokeKind.Method, "NotModelled.MoveArgumentType", RawByRef(VarType.Variant, (nint)(&nestedByRefI4)));
 
@@ -154,13 +154,14 @@ public sealed unsafe class DispatchScalarCoercionTests : IDisposable
         NativeVariant nestedByRefBstr = RawByRef(VarType.Bstr, (nint)(&byRefBstr));
         try
         {
-            // Move (r-cursor-1b/move-argument-forms; ByRef of admitted types: r-q2-cursor-dao/byref-dao-move-seek call 9):
-            // unrecorded VarTypes (by value or ByRef), nested ByRef, and unrecorded overflow refused; Null -> 3421, Missing -> 3001.
+            // Move (r-cursor-1b/move-argument-forms; ByRef: r-q2-cursor-dao/byref-dao-move-seek call 9;
+            // R4/CY/Date by-value: evidence/r-q127-dao-ado-cursor/dao-position-dynaset-select-edges-accdb calls 346, 349, 352):
+            // unrecorded VarTypes (Decimal, I8, ByRef Date, nested ByRef) and unrecorded overflow refused; Null -> 3421, Missing -> 3001.
+            AssertInvokeOk(rs, "Move", InvokeKind.Method, RawSingle(1.0f));
+            AssertInvokeOk(rs, "Move", InvokeKind.Method, RawCurrency(10000));
+            AssertInvokeOk(rs, "Move", InvokeKind.Method, RawDate(1.0));
             foreach (NativeVariant bad in new[]
             {
-                RawSingle(1.0f),
-                RawCurrency(10000),
-                RawDate(1.0),
                 RawDecimal(1m),
                 RawInt64(1L),
                 RawByRef(VarType.Date, (nint)(&byRefDate)),
@@ -174,13 +175,14 @@ public sealed unsafe class DispatchScalarCoercionTests : IDisposable
             AssertInvokeDaoError(rs, "Move", InvokeKind.Method, 3421, "DAO.Recordset", publishesErrorInfo: true, expectedArgErr: 0u, RawNull());
             AssertInvokeDaoError(rs, "Move", InvokeKind.Method, 3001, "DAO.Recordset", publishesErrorInfo: true, expectedArgErr: 0u, RawMissing());
 
-            // PercentPosition put (r-cursor-1b/percent-assign; ByRef on ACCDB: r-q35-byref-args/dao-rs-percentposition):
-            // unrecorded VarTypes (by value or ByRef), nested ByRef, and unrecorded overflow refused; Null -> 3421.
+            // PercentPosition put (r-cursor-1b/percent-assign; ByRef on ACCDB: r-q35-byref-args/dao-rs-percentposition;
+            // I2/CY/Date by-value & 1e39 overflow -> 3001: evidence/r-q127-dao-ado-cursor/dao-position-dynaset-select-edges-accdb
+            // calls 335, 341, 343 and dao-position-table-fwd-accdb call 84):
+            AssertInvokeOk(rs, "PercentPosition", InvokeKind.PropertyPut, RawInt16(50));
+            AssertInvokeOk(rs, "PercentPosition", InvokeKind.PropertyPut, RawCurrency(500000));
+            AssertInvokeOk(rs, "PercentPosition", InvokeKind.PropertyPut, RawDate(50.0));
             foreach (NativeVariant bad in new[]
             {
-                RawInt16(50),
-                RawCurrency(500000),
-                RawDate(50.0),
                 RawInt64(50L),
                 RawByRef(VarType.I2, (nint)(&byRefI2)),
                 RawByRef(VarType.Date, (nint)(&byRefDate)),
@@ -189,7 +191,7 @@ public sealed unsafe class DispatchScalarCoercionTests : IDisposable
             {
                 AssertInvokeNotModelled(rs, "PercentPosition", InvokeKind.PropertyPut, "NotModelled.PercentPositionArgumentType", bad);
             }
-            AssertInvokeNotModelled(rs, "PercentPosition", InvokeKind.PropertyPut, "NotModelled.RecordsetArgumentConversion", RawDouble(1e39));
+            AssertInvokeDaoError(rs, "PercentPosition", InvokeKind.PropertyPut, 3001, "DAO.Recordset", publishesErrorInfo: true, expectedArgErr: 0u, RawDouble(1e39));
             AssertInvokeDaoError(rs, "PercentPosition", InvokeKind.PropertyPut, 3421, "DAO.Recordset", publishesErrorInfo: true, expectedArgErr: 0u, RawNull());
 
             // Seek p0 (r-cursor-1b/seek-operator-spelling, r-wire/opt-seek; ByRef: r-q2-cursor-dao/byref-dao-move-seek;

@@ -141,9 +141,9 @@ public sealed unsafe class DaoCursorFilterTests : IDisposable
         Assert.Equal(1, Int32Value(Ok(FieldValue(rsFo, "ID"))));
         Ok(Method(rsFo, "Close"));
 
-        // Empty table refuses extremes by name.
+        // Empty table fails 3021 on Move(int.MaxValue) (evidence/r-q127-dao-ado-cursor/dao-position-table-fwd-accdb call 167).
         RecordsetObject rsEmpty = Recover<RecordsetObject>(Ok(Method(db, "OpenRecordset", "EmptyTbl", 2)));
-        AssertNotModelled(Method(rsEmpty, "Move", int.MaxValue), "NotModelled.MoveExtremeOnEmpty");
+        AssertDaoError(Method(rsEmpty, "Move", int.MaxValue), 3021, "DAO.Recordset", errorInfo: false);
         Ok(Method(rsEmpty, "Close"));
 
         // Move(Rows, StartBookmark) on dynaset (2) and snapshot (4) over table F (r-cursor-1b-main).
@@ -183,9 +183,17 @@ public sealed unsafe class DaoCursorFilterTests : IDisposable
             AssertDaoError(Method(rs, "Move", 1, new byte[] { 0, 0, 0, 0 }), 3159, "DAO.Recordset", errorInfo: false);
             AssertDaoError(FieldValue(rs, "ID"), 3021, "DAO.Field", errorInfo: true);
 
-            // Unrecorded non-empty BSTR -> NotModelled; extreme sentinel + StartBookmark -> NotModelled.
+            // Non-empty BSTR fails 3159 on dynaset (evidence/r-q127-dao-ado-cursor/dao-position-dynaset-select-edges-accdb call 363)
+            // and stays NotModelled on snapshot; extreme sentinel + valid StartBookmark stays NotModelled.
             Ok(Method(rs, "MoveFirst"));
-            AssertNotModelled(Method(rs, "Move", 1, "abc"), "NotModelled.MoveStartBookmarkNonEmptyBstr");
+            if (type == 2)
+            {
+                AssertDaoError(Method(rs, "Move", 1, "abc"), 3159, "DAO.Recordset", errorInfo: false);
+            }
+            else
+            {
+                AssertNotModelled(Method(rs, "Move", 1, "abc"), "NotModelled.MoveStartBookmarkNonEmptyBstr");
+            }
             AssertNotModelled(Method(rs, "Move", int.MaxValue, bm3), "NotModelled.MoveExtremeWithStartBookmark");
             Ok(Method(rs, "Close"));
         }

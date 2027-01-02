@@ -91,16 +91,17 @@ internal static unsafe class DaoFieldValueCodec
     {
         if (read.Failure == CursorFailure.NoCurrentRecord)
         {
-            // evidence/r-q109-ready-gate/sort-memo-indexing-and-collation-corners-accdb-mdb (88d96758fb.a1 calls 80, 161, 268):
-            // Recordset.Collect on no current record fails 3021 from "DAO.Recordset" without IErrorInfo,
-            // whereas Field.Value fails 3021 from "DAO.Field" with IErrorInfo.
-            return fromCollect
-                ? CallResult.Fail(Failure.Dao(3021, "DAO.Recordset", DaoErrors.NoCurrentRecord))
-                : FieldFailure(3021, DaoErrors.NoCurrentRecord);
+            // evidence/r-q109-ready-gate/sort-memo-indexing-and-collation-corners-accdb-mdb (88d96758fb.a1 calls 80, 161, 268),
+            // evidence/r-q127-dao-ado-cursor/dao-collect-get-accdb, dao-collect-get-mdb:
+            // Recordset.Collect read failures report "DAO.Recordset" without IErrorInfo,
+            // whereas Field.Value fails from "DAO.Field" with IErrorInfo.
+            return DaoChunkReader.ReadFailure(3021, DaoErrors.NoCurrentRecord, fromCollect);
         }
         if (read.Failure == CursorFailure.DeletedRecord)
         {
-            return FieldFailure(3167, DaoErrors.RecordDeleted);
+            // evidence/r-q127-dao-ado-cursor/dao-collect-put-edit-accdb, dao-collect-put-edit-mdb (calls 214, 245):
+            // self-deleted Table (1) and sibling-deleted Table/Dynaset Collect read fails 3167 from "DAO.Recordset" without IErrorInfo.
+            return DaoChunkReader.ReadFailure(3167, DaoErrors.RecordDeleted, fromCollect);
         }
         if (!read.Succeeded)
         {
@@ -108,13 +109,7 @@ internal static unsafe class DaoFieldValueCodec
         }
         if (read.Value.Kind == NativeKind.CalculatedError)
         {
-            return read.Value.Integer switch
-            {
-                6 => FieldFailure(6, "Overflow"),
-                11 => FieldFailure(11, "Division by zero"),
-                13 => FieldFailure(13, "Type mismatch"),
-                _ => CallResult.Fail(Failure.NotModelled("NotModelled.CalculatedError", $"calculated error {read.Value.Integer} is not recorded")),
-            };
+            return DaoChunkReader.ReadCalculatedError((int)read.Value.Integer, fromCollect);
         }
         if (Scalar(read.Value) is { } scalar)
         {
@@ -122,7 +117,7 @@ internal static unsafe class DaoFieldValueCodec
         }
         if (read.Value.Kind == NativeKind.Decimal)
         {
-            if (DecimalRefusal(read.Value.Decimal, column) is { } refused)
+            if (DecimalRefusal(read.Value.Decimal, column, fromCollect) is { } refused)
             {
                 return refused;
             }
@@ -184,21 +179,17 @@ internal static unsafe class DaoFieldValueCodec
     {
         if (read.Failure == CursorFailure.NoCurrentRecord)
         {
-            return fromCollect
-                ? CallResult.Fail(Failure.Dao(3021, "DAO.Recordset", DaoErrors.NoCurrentRecord))
-                : FieldFailure(3021, DaoErrors.NoCurrentRecord);
+            return DaoChunkReader.ReadFailure(3021, DaoErrors.NoCurrentRecord, fromCollect);
         }
         if (read.Failure == CursorFailure.DeletedRecord)
         {
-            if (fromCollect)
-            {
-                return CallResult.Fail(Failure.NotModelled("NotModelled.CollectDeletedRow", "Recordset.Collect on a deleted row of a SELECT recordset (not recorded)"));
-            }
             if (recordset.RecordsetType != 2)
             {
                 return CallResult.Fail(Failure.NotModelled("NotModelled.SelectDeletedRowCursorType", $"Field.Value on a deleted row of a type {recordset.RecordsetType} SELECT recordset (not recorded)"));
             }
-            return FieldFailure(3167, DaoErrors.RecordDeleted);
+            // evidence/r-q127-dao-ado-cursor/dao-collect-put-edit-accdb, dao-collect-put-edit-mdb (calls 233, 234):
+            // sibling-deleted SELECT dynaset Collect read fails 3167 from "DAO.Recordset" without IErrorInfo.
+            return DaoChunkReader.ReadFailure(3167, DaoErrors.RecordDeleted, fromCollect);
         }
         if (!read.Succeeded)
         {
@@ -207,17 +198,9 @@ internal static unsafe class DaoFieldValueCodec
         NativeValue v = read.Value;
         if (v.Kind == NativeKind.CalculatedError)
         {
-            if (fromCollect && v.Integer is 6 or 11 or 13 && column.CalculatedResultType is not null)
-            {
-                return CallResult.Fail(Failure.NotModelled("NotModelled.CollectCalculatedError", $"Recordset.Collect on calculated error {v.Integer} (not recorded)"));
-            }
-            return v.Integer switch
-            {
-                6 => fromCollect ? CallResult.Fail(Failure.Dao(6, "DAO.Recordset", "Overflow")) : FieldFailure(6, "Overflow"),
-                11 => fromCollect ? CallResult.Fail(Failure.Dao(11, "DAO.Recordset", "Division by zero")) : FieldFailure(11, "Division by zero"),
-                13 => fromCollect ? CallResult.Fail(Failure.Dao(13, "DAO.Recordset", "Type mismatch")) : FieldFailure(13, "Type mismatch"),
-                _ => CallResult.Fail(Failure.NotModelled("NotModelled.CalculatedError", $"calculated error {v.Integer} is not recorded")),
-            };
+            // evidence/r-q127-dao-ado-cursor/dao-collect-put-edit-accdb (call 283):
+            // ACCDB calculated 10/0 Collect read fails 11 ("Division by zero") from "DAO.Recordset" without IErrorInfo.
+            return DaoChunkReader.ReadCalculatedError((int)v.Integer, fromCollect);
         }
         if (Scalar(v) is { } scalar)
         {
@@ -354,13 +337,13 @@ internal static unsafe class DaoFieldValueCodec
         _ => null,
     };
 
-    private static CallResult? DecimalRefusal(NativeDecimal value, ColumnDescriptor column)
+    private static CallResult? DecimalRefusal(NativeDecimal value, ColumnDescriptor column, bool fromCollect)
     {
         if (column.CalculatedResultType is null && column.NumericPrecision > 28)
         {
             if (column.NumericPrecision == 38)
             {
-                return FieldFailure(3000, DaoErrors.DecimalPrecision38);
+                return DaoChunkReader.ReadFailure(3000, DaoErrors.DecimalPrecision38, fromCollect);
             }
             return CallResult.Fail(Failure.NotImplemented($"Field.Value of a Decimal column of precision {column.NumericPrecision} (not observed)"));
         }

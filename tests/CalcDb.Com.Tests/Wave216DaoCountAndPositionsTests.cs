@@ -755,13 +755,14 @@ public sealed unsafe class Wave216DaoCountAndPositionsTests : IDisposable
         Assert.Equal(1, Int32Value(Ok(Get(res2, "AbsolutePosition"))));
         Ok(Method(res2, "Close"));
 
-        // 2. FROM-less scalar at BOF/EOF reports RecordCount = -1 and refuses unrecorded position puts cleanly.
+        // 2. FROM-less scalar snapshot at EOF reports RecordCount = -1 and fails 3219 on position puts
+        //    (evidence/r-q127-dao-ado-cursor/dao-position-dynaset-select-edges-accdb, -mdb calls 296, 301).
         SelectRecordsetObject noFrom = OpenSelect(db, "SELECT 1 AS X", DbOpenSnapshot);
         Ok(Method(noFrom, "MoveNext"));
         Assert.True(BoolValue(Ok(Get(noFrom, "EOF"))));
         Assert.Equal(-1, Int32Value(Ok(Get(noFrom, "RecordCount"))));
-        AssertNotModelled(Put(noFrom, "AbsolutePosition", 0), "NotModelled.QueryRecordsetAbsolutePosition");
-        AssertNotModelled(Put(noFrom, "PercentPosition", 50), "NotModelled.QueryRecordsetPercentPosition");
+        AssertDaoError(Put(noFrom, "AbsolutePosition", 0), 3219, publishesErrorInfo: false);
+        AssertDaoError(Put(noFrom, "PercentPosition", 50), 3219, publishesErrorInfo: false);
         Ok(Method(noFrom, "Close"));
     }
 
