@@ -57,7 +57,9 @@ internal sealed class AdoErrorObject : AdoObject
 /// <summary>
 /// A Connection's live Errors collection (II-12 §28; r-q-cursor-dao/errado-held-after-clear, errbase-two-ado-connections,
 /// errado-clear-by-operation). One instance per Connection, isolated across connections; provider failures replace the
-/// entries, successful Open/Close and Clear empty them, and ADO's own client errors (0x800A*) leave them untouched.
+/// entries, successful Open and Clear empty them, Connection.Close() preserves them
+/// (evidence/r-q127-dao-ado-cursor/ado-page-timeout-put-accdb, ado-page-timeout-put-mdb calls 90-95),
+/// and ADO's own client errors (0x800A*) leave them untouched.
 /// </summary>
 internal sealed unsafe class AdoErrorsObject : AdoObject
 {

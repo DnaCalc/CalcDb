@@ -28,7 +28,7 @@ namespace CalcDb.Com.Tests;
 ///     all 5 failed duplicate-key (3022) insert routes (<c>Connection.Execute</c>, <c>Command.Execute</c>,
 ///     <c>Recordset.Open</c>, keyset <c>AddNew/Update</c>, client batch <c>AddNew/UpdateBatch</c>) advance
 ///     <c>table[T].AutoNumber</c> from 7 to 12 (<c>0x0C</c>) and PK <c>UniqueEntryCount</c> from 7 to 12,
-///     while succeeding <c>Recordset.Open</c> action SQL remains refused without mutating data or AutoNumber.</item>
+///     while <c>adExecuteNoRecords</c> (<c>129</c>) in <c>Recordset.Open</c> fails <c>0x800A0BB9</c> without mutating data or AutoNumber.</item>
 ///   <item><c>evidence/r-ado-stream-record-adox/ado-record-and-mspersist-edges-accdb</c> (<c>0aa3112f59.a1</c> seq 20):
 ///     <c>ADODB.Record.Open(missingPath)</c> <c>0x80040E19</c> publishes <c>IErrorInfo</c> with
 ///     <c>GetGUID = S_OK (IID_IRow)</c>, <c>GetDescription = S_OK</c>, and

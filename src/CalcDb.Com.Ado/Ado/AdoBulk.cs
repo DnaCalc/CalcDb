@@ -423,6 +423,7 @@ internal static unsafe class AdoBulk
         AdoFieldDescriptor[] allCols = rs.ColumnDescriptors;
         int colCount = allCols.Length;
         bool binaryGuard = rs.HasLiveBinaryGuard || rs.IsServerForwardOnlySqlBinary;
+        bool isRecordedVarBinaryGetStringCursor = !rs.IsClientCursor && rs.CurrentCursorTypeValue == 3 && rs.CurrentLockTypeValue == 1;
         bool hasGuardedBinaryCol = false;
         for (int c = 0; c < colCount; c++)
         {
@@ -433,9 +434,33 @@ internal static unsafe class AdoBulk
                     "NotModelled.AdoFixedCharGetString",
                     $"Recordset.GetString over fixed-length NCHAR column '{allCols[c].Name}' (adWChar 130) is not recorded"));
             }
+            if (adoType == 20)
+            {
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.AdoBigIntGetString",
+                    $"Recordset.GetString over BIGINT column '{allCols[c].Name}' (adBigInt 20) is not recorded"));
+            }
+            if (adoType == 135)
+            {
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.AdoDateTime2GetString",
+                    $"Recordset.GetString over DATETIME2 column '{allCols[c].Name}' (adDBTimeStamp 135) is not recorded"));
+            }
             if (binaryGuard && adoType is 204 or 205)
             {
                 hasGuardedBinaryCol = true;
+            }
+            else if (adoType == 205)
+            {
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.AdoLongBinaryGetString",
+                    $"Recordset.GetString over OLE/LongBinary column '{allCols[c].Name}' (adLongVarBinary 205) is not recorded"));
+            }
+            else if (adoType == 204 && !isRecordedVarBinaryGetStringCursor)
+            {
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.AdoVarBinaryGetStringCursor",
+                    $"Recordset.GetString over Binary/VarBinary column '{allCols[c].Name}' (adVarBinary 204) is recorded only on server Static ReadOnly (2, 3, 1)"));
             }
         }
 
@@ -479,7 +504,7 @@ internal static unsafe class AdoBulk
                     }
                     try
                     {
-                        if (!AppendFormattedCell(ref writer, in val, nullExpr, out Failure? fmtFail))
+                        if (!AppendFormattedCell(ref writer, in val, allCols[c].AdoType, nullExpr, out Failure? fmtFail))
                         {
                             return CallResult.Fail(fmtFail!);
                         }
@@ -516,7 +541,7 @@ internal static unsafe class AdoBulk
     /// <c>VT_R4</c>/<c>VT_R8</c>/<c>VT_CY</c>/<c>VT_DATE</c>/<c>VT_DECIMAL</c> format via <c>VariantChangeTypeEx</c> under
     /// <see cref="SessionLocale.Lcid"/>. Other cell types are not recorded and refuse by name.
     /// </summary>
-    private static bool AppendFormattedCell(ref PooledCharWriter writer, in CallResult cell, string nullExpr, out Failure? refusal)
+    private static bool AppendFormattedCell(ref PooledCharWriter writer, in CallResult cell, int adoType, string nullExpr, out Failure? refusal)
     {
         refusal = null;
         NativeVariant v = cell.HasScalar
@@ -527,6 +552,11 @@ internal static unsafe class AdoBulk
         VarType vt = (VarType)v.Vt;
         switch (vt)
         {
+            case VarType.Null when adoType == 11:
+                // r-q130 ado-getstring-types-accdb & ado-getstring-types-mdb (calls 52-53):
+                // LEFT JOIN NULL-extended YESNO (adBoolean=11) emits "0", not nullExpr.
+                writer.Append("0");
+                return true;
             case VarType.Null:
             case VarType.Empty:
             case VarType.Array | VarType.UI1:

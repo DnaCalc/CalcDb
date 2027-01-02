@@ -5353,20 +5353,6 @@ internal sealed unsafe partial class RecordsetObject : AdoObject
                 _lockTypeExplicit = true;
             }
         }
-        if (noRecords)
-        {
-            if (cmdType != AdoSqlText.AdCmdText || isAsyncExecute || asyncFetchFlags != 0)
-            {
-                return CallResult.Fail(Failure.NotImplemented($"Recordset.Open with adExecuteNoRecords (0x{rawOptions:X})"));
-            }
-            // evidence/r-q127-dao-ado-cursor/ado-rs-open-action-dml-accdb (c9c2c283d4.a1 calls 61-65, 105-109),
-            // evidence/r-q127-dao-ado-cursor/ado-rs-open-action-dml-mdb (e4a94710e7.a1 calls 61-65, 105-109),
-            // evidence/r-q127-dao-ado-cursor/ado-rs-open-action-ddl-accdb (ad844ae0a0.a1 calls 111-115),
-            // evidence/r-q127-dao-ado-cursor/ado-rs-open-action-ddl-mdb (248c6cfe87.a1 calls 111-115):
-            // Recordset.Open refuses adCmdText | adExecuteNoRecords (129) with 0x800A0BB9 (ADODB.Recordset,
-            // IErrorInfo present) after recording CursorType/LockType, with zero database mutation.
-            return FailAdo(AdoErrors.ArgumentsWrongType);
-        }
 
         // Persisted Stream source (r-ado-1b/persist-stream-roundtrip #41, #56;
         // r-q76-lab-ready-gate/ado-param-reuse-and-stream-lineseparator c6bc00e0c6.a1 calls 302..304, 351..352;
@@ -5499,6 +5485,20 @@ internal sealed unsafe partial class RecordsetObject : AdoObject
         {
             return connExecRes!.Value;
         }
+        if (noRecords)
+        {
+            if (sourceWasCommand || cmdType != AdoSqlText.AdCmdText || isAsyncExecute || asyncFetchFlags != 0)
+            {
+                return CallResult.Fail(Failure.NotImplemented($"Recordset.Open with adExecuteNoRecords (0x{rawOptions:X})"));
+            }
+            // evidence/r-q127-dao-ado-cursor/ado-rs-open-action-dml-accdb (c9c2c283d4.a1 calls 61-65, 105-109),
+            // evidence/r-q127-dao-ado-cursor/ado-rs-open-action-dml-mdb (e4a94710e7.a1 calls 61-65, 105-109),
+            // evidence/r-q127-dao-ado-cursor/ado-rs-open-action-ddl-accdb (ad844ae0a0.a1 calls 111-115),
+            // evidence/r-q127-dao-ado-cursor/ado-rs-open-action-ddl-mdb (248c6cfe87.a1 calls 111-115):
+            // Recordset.Open refuses adCmdText | adExecuteNoRecords (129) on an open ACE connection with
+            // 0x800A0BB9 (ADODB.Recordset, IErrorInfo present) after recording CursorType/LockType, with zero DB mutation.
+            return FailAdo(AdoErrors.ArgumentsWrongType);
+        }
 
         AdoOpenSession session = _activeConnection.OpenSession!;
         if (string.IsNullOrEmpty(_source))
@@ -5568,6 +5568,12 @@ internal sealed unsafe partial class RecordsetObject : AdoObject
             {
                 return CallResult.Fail(Failure.NotImplemented($"Recordset.Open with async options (0x{rawOptions:X}) on saved action query '{savedActionQuery.Name}'"));
             }
+            if (!_cursorLocationExplicit && _activeConnection.CursorLocationValue == 3)
+            {
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.AdoRecordsetOpenActionInheritedClientLocation",
+                    $"Recordset.Open saved action query '{savedActionQuery.Name}' inheriting Connection.CursorLocation=3 is not recorded"));
+            }
             return _activeConnection.ExecuteSavedActionForRecordsetOpen(
                 savedActionQuery,
                 originalSource,
@@ -5588,6 +5594,12 @@ internal sealed unsafe partial class RecordsetObject : AdoObject
             if (isAsyncExecute || asyncFetchFlags != 0)
             {
                 return CallResult.Fail(Failure.NotImplemented($"Recordset.Open with async options (0x{rawOptions:X}) on action/DDL SQL"));
+            }
+            if (!_cursorLocationExplicit && _activeConnection.CursorLocationValue == 3)
+            {
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.AdoRecordsetOpenActionInheritedClientLocation",
+                    "Recordset.Open action/DDL SQL inheriting Connection.CursorLocation=3 is not recorded"));
             }
             return _activeConnection.ExecuteActionForRecordsetOpen(
                 _source,

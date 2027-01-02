@@ -478,6 +478,39 @@ public sealed unsafe class Wave226M3AdoTests : ComManagedTestBase
             AssertClosedActionRecordset(rs, cn, 2, 0, 1);
         }
 
+        // Negative boundaries: unrecorded Command ALTER TABLE, CREATE VIEW, and BeginTrans refuse by name.
+        {
+            AdoCommandObject cmdAlter = CreateAdoCommand();
+            Ok(Put(cmdAlter, "ActiveConnection", cn));
+            Ok(Put(cmdAlter, "CommandText", "ALTER TABLE TAct ADD COLUMN Extra TEXT(10)"));
+            Ok(Put(cmdAlter, "CommandType", AdCmdText));
+            AdoRecordsetObject rsCmdAlter = CreateAdoRecordset();
+            Ok(Put(rsCmdAlter, "CursorLocation", 2));
+            Failure cmdAlterFail = Fail(Method(rsCmdAlter, "Open", cmdAlter));
+            Assert.Equal(FailureKind.NotModelled, cmdAlterFail.Kind);
+            Assert.Contains("NotModelled.AdoRecordsetOpenDdl", cmdAlterFail.Description, StringComparison.Ordinal);
+
+            AdoRecordsetObject rsView = CreateAdoRecordset();
+            Ok(Put(rsView, "CursorLocation", 2));
+            Failure viewFail = Fail(Method(rsView, "Open", "CREATE VIEW VNoRec AS SELECT Id FROM TAct", cn, 0, 1, AdCmdText));
+            Assert.Equal(FailureKind.NotModelled, viewFail.Kind);
+            Assert.Contains("NotModelled.AdoRecordsetOpenDdl", viewFail.Description, StringComparison.Ordinal);
+
+            Ok(Method(cn, "BeginTrans"));
+            try
+            {
+                AdoRecordsetObject rsTxn = CreateAdoRecordset();
+                Ok(Put(rsTxn, "CursorLocation", 2));
+                Failure txnFail = Fail(Method(rsTxn, "Open", "INSERT INTO TAct (Id, Name, Val) VALUES (99, 'txn', 1)", cn, 0, 1, AdCmdText));
+                Assert.Equal(FailureKind.NotModelled, txnFail.Kind);
+                Assert.Contains("NotModelled.AdoRecordsetOpenActionInTransaction", txnFail.Description, StringComparison.Ordinal);
+            }
+            finally
+            {
+                Ok(Method(cn, "RollbackTrans"));
+            }
+        }
+
         Ok(Method(cn, "Close"));
     }
 
@@ -641,10 +674,19 @@ public sealed unsafe class Wave226M3AdoTests : ComManagedTestBase
         Ok(Method(rs, "MoveFirst"));
         Assert.Equal(42, Int32Value(Ok(Get(Item(Recover<DispatchObject>(Ok(Get(rs, "Fields"))), "L"), "Value"))));
 
-        // Negative boundary: other open session properties and unrecorded VTs stay refused cleanly.
+        // Negative boundary: other open session properties, overflow BSTR/R8, and Mode=1 read-only puts stay refused cleanly.
         DispatchObject lockDelay = Item(props, "Jet OLEDB:Lock Delay");
         Assert.Equal(FailureKind.NotImplemented, Fail(Put(lockDelay, "Value", 100)).Kind);
         Assert.Equal(FailureKind.NotImplemented, Fail(Put(pt, "Value", 1e20)).Kind);
+        Assert.Equal(FailureKind.NotImplemented, Fail(Put(pt, "Value", "999999999999")).Kind);
+
+        AdoConnectionObject roCn = CreateAdoConnection();
+        Ok(Put(roCn, "Mode", 1));
+        Ok(Method(roCn, "Open", $"Provider={AceProvider};Data Source={path}"));
+        DispatchObject roProps = Recover<DispatchObject>(Ok(Get(roCn, "Properties")));
+        DispatchObject roPt = Item(roProps, "Jet OLEDB:Page Timeout");
+        Assert.Equal(FailureKind.NotImplemented, Fail(Put(roPt, "Value", 1000)).Kind);
+        Ok(Method(roCn, "Close"));
 
         Ok(Method(rs, "Close"));
         Ok(Method(cb, "Close"));
@@ -703,14 +745,19 @@ public sealed unsafe class Wave226M3AdoTests : ComManagedTestBase
     // 4. AdoBulk.GetString Type Expansion (r-q130 ado-getstring-types)
     // =========================================================================
 
-    private static string FormatOleDateForHostLocale(double oaDate)
+    private static string FormatOleVariantForHostLocale(NativeVariant src)
     {
-        NativeVariant src = new() { Vt = (ushort)VarType.Date, Double = oaDate };
         using OwnedVariant? converted = OwnedVariant.ChangeType(&src, VarType.Bstr, SessionLocale.Lcid, out int hr);
-        Assert.True(converted is not null, $"VariantChangeTypeEx(VT_DATE -> VT_BSTR) failed: 0x{hr:X8}");
+        Assert.True(converted is not null, $"VariantChangeTypeEx({(VarType)src.Vt} -> VT_BSTR) failed: 0x{hr:X8}");
         nint ptr = converted!.Pointer->Pointer;
         return ptr == 0 ? "" : Bstrs.Chars(ptr).ToString();
     }
+
+    private static string FormatOleDateForHostLocale(double oaDate) =>
+        FormatOleVariantForHostLocale(new NativeVariant { Vt = (ushort)VarType.Date, Double = oaDate });
+
+    private static string FormatOleDoubleForHostLocale(double value) =>
+        FormatOleVariantForHostLocale(new NativeVariant { Vt = (ushort)VarType.R8, Double = value });
 
     [Theory]
     [InlineData(DbVersion120, ".accdb")]
@@ -785,30 +832,42 @@ public sealed unsafe class Wave226M3AdoTests : ComManagedTestBase
         string dTime = FormatOleDateForHostLocale(new TimeSpan(14, 30, 5).TotalDays);
         string dDateTime = FormatOleDateForHostLocale(new DateTime(2024, 3, 15, 14, 30, 5).ToOADate());
         string dNeg = FormatOleDateForHostLocale(new DateTime(1899, 12, 28, 6, 0, 0).ToOADate());
+        string s1_5 = FormatOleDoubleForHostLocale(1.5);
+        string s12_34 = FormatOleDoubleForHostLocale(12.34);
+        string sNeg0_25 = FormatOleDoubleForHostLocale(-0.25);
+        string s1_25 = FormatOleDoubleForHostLocale(1.25);
+        string sNeg99_95 = FormatOleDoubleForHostLocale(-99.95);
+        string sNeg0_0005 = FormatOleDoubleForHostLocale(-0.0005);
+        string sNeg0_5 = FormatOleDoubleForHostLocale(-0.5);
+        string s1_2345 = FormatOleDoubleForHostLocale(1.2345);
+        string s1234567_89 = FormatOleDoubleForHostLocale(1234567.89);
+        string sNeg123456_789 = FormatOleDoubleForHostLocale(-123456.789);
+        string s1e_6 = FormatOleDoubleForHostLocale(1e-6);
+        string s1e16 = FormatOleDoubleForHostLocale(1e16);
 
         string expectedPipe =
             $"1|0|0|0|0|0|0|{d0}|0|0|<NULL>|<NULL>\n" +
-            $"2|42|-32768|255|1.5|5|12.34|{dDate}|-1|12.34|abc|memo text\n" +
-            $"3|-100000|1234|1|-0.25|1.25|-99.95|{dTime}|0|-0.0005|a|b|line1\n" +
-            $"4|1|1|1|0|-0.5|1.2345|{dDateTime}|-1|1234567.89|x|<NULL>\n" +
-            $"5|2|2|2|0|1234567.89|1234567.89|{dNeg}|0|-123456.789|y|<NULL>\n" +
-            $"6|3|3|3|0|0.000001|0|{dDate}|-1|0|z|<NULL>\n" +
-            $"7|4|4|4|0|1E+16|0|{dDate}|0|0|w|<NULL>\n" +
+            $"2|42|-32768|255|{s1_5}|5|{s12_34}|{dDate}|-1|{s12_34}|abc|memo text\n" +
+            $"3|-100000|1234|1|{sNeg0_25}|{s1_25}|{sNeg99_95}|{dTime}|0|{sNeg0_0005}|a|b|line1\n" +
+            $"4|1|1|1|0|{sNeg0_5}|{s1_2345}|{dDateTime}|-1|{s1234567_89}|x|<NULL>\n" +
+            $"5|2|2|2|0|{s1234567_89}|{s1234567_89}|{dNeg}|0|{sNeg123456_789}|y|<NULL>\n" +
+            $"6|3|3|3|0|{s1e_6}|0|{dDate}|-1|0|z|<NULL>\n" +
+            $"7|4|4|4|0|{s1e16}|0|{dDate}|0|0|w|<NULL>\n" +
             $"8|<NULL>|<NULL>|<NULL>|<NULL>|<NULL>|<NULL>|<NULL>|0|<NULL>|<NULL>|<NULL>\n";
 
         string expectedDefault =
             $"1\t0\t0\t0\t0\t0\t0\t{d0}\t0\t0\t\t\r" +
-            $"2\t42\t-32768\t255\t1.5\t5\t12.34\t{dDate}\t-1\t12.34\tabc\tmemo text\r" +
-            $"3\t-100000\t1234\t1\t-0.25\t1.25\t-99.95\t{dTime}\t0\t-0.0005\ta|b\tline1\r" +
-            $"4\t1\t1\t1\t0\t-0.5\t1.2345\t{dDateTime}\t-1\t1234567.89\tx\t\r" +
-            $"5\t2\t2\t2\t0\t1234567.89\t1234567.89\t{dNeg}\t0\t-123456.789\ty\t\r" +
-            $"6\t3\t3\t3\t0\t0.000001\t0\t{dDate}\t-1\t0\tz\t\r" +
-            $"7\t4\t4\t4\t0\t1E+16\t0\t{dDate}\t0\t0\tw\t\r" +
+            $"2\t42\t-32768\t255\t{s1_5}\t5\t{s12_34}\t{dDate}\t-1\t{s12_34}\tabc\tmemo text\r" +
+            $"3\t-100000\t1234\t1\t{sNeg0_25}\t{s1_25}\t{sNeg99_95}\t{dTime}\t0\t{sNeg0_0005}\ta|b\tline1\r" +
+            $"4\t1\t1\t1\t0\t{sNeg0_5}\t{s1_2345}\t{dDateTime}\t-1\t{s1234567_89}\tx\t\r" +
+            $"5\t2\t2\t2\t0\t{s1234567_89}\t{s1234567_89}\t{dNeg}\t0\t{sNeg123456_789}\ty\t\r" +
+            $"6\t3\t3\t3\t0\t{s1e_6}\t0\t{dDate}\t-1\t0\tz\t\r" +
+            $"7\t4\t4\t4\t0\t{s1e16}\t0\t{dDate}\t0\t0\tw\t\r" +
             $"8\t\t\t\t\t\t\t\t0\t\t\t\r";
 
         string expectedFirstTwo =
             $"1|0|0|0|0|0|0|{d0}|0|0|<NULL>|<NULL>\n" +
-            $"2|42|-32768|255|1.5|5|12.34|{dDate}|-1|12.34|abc|memo text\n";
+            $"2|42|-32768|255|{s1_5}|5|{s12_34}|{dDate}|-1|{s12_34}|abc|memo text\n";
 
         // Server static (2, 3, 1) and Client static (3, 3, 1)
         foreach (int loc in new[] { 2, 3 })
@@ -858,6 +917,14 @@ public sealed unsafe class Wave226M3AdoTests : ComManagedTestBase
             Ok(Method(rs, "Close"));
         }
 
+        // rsbnull: LEFT JOIN NULL-extended YESNO emits "0" (not nullExpr) (r-q130 calls 52-53)
+        {
+            AdoRecordsetObject rs = CreateAdoRecordset();
+            Ok(Method(rs, "Open", "SELECT a.Id, b.CBit FROM TScalars AS a LEFT JOIN TScalars AS b ON a.Id = b.Id + 100 WHERE a.Id = 1", cn, 3, 1));
+            Assert.Equal("1|0\n", TextValue(Ok(Method(rs, "GetString", 2, -1, "|", "\n", "<NULL>"))));
+            Ok(Method(rs, "Close"));
+        }
+
         // Empty recordset -> 0x800A0BCD
         {
             AdoRecordsetObject rs = CreateAdoRecordset();
@@ -868,13 +935,33 @@ public sealed unsafe class Wave226M3AdoTests : ComManagedTestBase
             Ok(Method(rs, "Close"));
         }
 
-        // Negative boundary: unrecorded StringFormat != 2 stays refused cleanly.
+        // Negative boundaries: StringFormat != 2, adVarBinary on client static (3,3,1), and ACCDB BIGINT (adBigInt=20) stay refused.
         {
             AdoRecordsetObject rs = CreateAdoRecordset();
             Ok(Method(rs, "Open", "SELECT Id FROM TScalars WHERE Id = 1", cn, 3, 1));
             Failure fmtFail = Fail(Method(rs, "GetString", 1));
             Assert.Equal(FailureKind.NotImplemented, fmtFail.Kind);
             Ok(Method(rs, "Close"));
+
+            AdoRecordsetObject rsClientBin = CreateAdoRecordset();
+            Ok(Put(rsClientBin, "CursorLocation", 3));
+            Ok(Method(rsClientBin, "Open", "SELECT Id, CBin FROM TScalars WHERE Id = 1", cn, 3, 1));
+            Failure binClientFail = Fail(Method(rsClientBin, "GetString"));
+            Assert.Equal(FailureKind.NotModelled, binClientFail.Kind);
+            Assert.Contains("NotModelled.AdoVarBinaryGetStringCursor", binClientFail.Description, StringComparison.Ordinal);
+            Ok(Method(rsClientBin, "Close"));
+
+            if (dbVersion == DbVersion120)
+            {
+                Ok(Method(cn, "Execute", "CREATE TABLE TBig (Id LONG PRIMARY KEY, B BIGINT)", Missing(), AdCmdText | AdExecuteNoRecords));
+                Ok(Method(cn, "Execute", "INSERT INTO TBig (Id, B) VALUES (1, 123456789012)", Missing(), AdCmdText | AdExecuteNoRecords));
+                AdoRecordsetObject rsBig = CreateAdoRecordset();
+                Ok(Method(rsBig, "Open", "SELECT Id, B FROM TBig", cn, 3, 1));
+                Failure bigFail = Fail(Method(rsBig, "GetString"));
+                Assert.Equal(FailureKind.NotModelled, bigFail.Kind);
+                Assert.Contains("NotModelled.AdoBigIntGetString", bigFail.Description, StringComparison.Ordinal);
+                Ok(Method(rsBig, "Close"));
+            }
         }
 
         Ok(Method(cn, "Close"));

@@ -2481,7 +2481,8 @@ internal sealed unsafe class ConnectionObject : AdoObject
             entries => ErrorsCollection.Replace(entries),
             restrictInventoryToNamedLookup: restrictInventoryToNamedLookup,
             initialNamedOnlySlots: initialNamedOnlySlots,
-            onPageTimeoutChanged: ms => _session?.SetConfiguredPageTimeoutMs(ms));
+            onPageTimeoutChanged: ms => _session?.SetConfiguredPageTimeoutMs(ms),
+            isReadOnlySession: () => _session?.ReadOnly == true);
 
     private PropertySlot[] BuildOpenSlots()
     {
@@ -5974,6 +5975,12 @@ internal sealed unsafe class ConnectionObject : AdoObject
                 "NotModelled.AdoRecordsetOpenActionReadOnly",
                 "Action/DDL SQL in Recordset.Open on a read-only (Mode=adModeRead) connection is not recorded"));
         }
+        if (session.Transactions.Depth > 0)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoRecordsetOpenActionInTransaction",
+                "Action/DDL SQL in Recordset.Open inside an active transaction (BeginTrans) is not recorded"));
+        }
 
         using ActionSyntax? parsed = ActionParser.Parse(sql, out _);
         TableEditContext? editContext = parsed is null || parsed.Kind == ActionKind.MakeTable ? null : session.Sql.EditContext(parsed.TargetName, out _);
@@ -5995,6 +6002,23 @@ internal sealed unsafe class ConnectionObject : AdoObject
         {
             session.RefreshIfExternalOsWrite();
             ddlParsed = DdlParser.Parse(sql, out _, allowAdoCheck: true);
+            bool isRecordedDdl = ddlParsed switch
+            {
+                CreateTableStatement ct =>
+                    !ct.TableConstraints.Any(static c => c.Kind == DdlConstraintKind.Check)
+                    && !ct.Columns.Any(static col => col.Constraints.Any(static c => c.Kind == DdlConstraintKind.Check)),
+                DropTableStatement => true,
+                AlterTableStatement { Action: AddColumnsAlterAction addCols } when sourceCommand is null =>
+                    !addCols.Columns.Any(static col => col.Constraints.Any(static c => c.Kind == DdlConstraintKind.Check)),
+                CreateIndexStatement or DropIndexStatement when sourceCommand is null => true,
+                _ => false,
+            };
+            if (!isRecordedDdl)
+            {
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.AdoRecordsetOpenDdl",
+                    $"DDL statement in Recordset.Open (sourceCommand={sourceCommand is not null}, kind={ddlParsed?.Kind.ToString() ?? "unparsed"}) is not recorded"));
+            }
             bool isMissingDropTable = ddlParsed is DropTableStatement { TableNames.Count: 1 } drop
                 && session.Sql.Table(drop.TableNames[0]) is null;
             if (!isMissingDropTable && session.Core.HasPendingExternalCatalogWrites())
@@ -6064,23 +6088,36 @@ internal sealed unsafe class ConnectionObject : AdoObject
         EmitWillExecute(originalSource, requestedCursorType, requestedLockType, rawOptions, sourceCommand, recordset);
         session.Sql.ClearLastLinkedError();
 
-        ActionOutcome outcome;
+        ActionOutcome outcome = default;
+        List<ulong>? acquiredUpdatePages = null;
         try
         {
-            outcome = ActionExecutor.Execute(
-                sql,
-                session.Sql,
-                options: 128,
-                parameters: null,
-                source: ActionErrorSource.Ado,
-                acceptsFailure: f => TryMapFailure(f, out _) is not null);
-            if (isDdlStatement && outcome.Succeeded && session.Transactions.Depth > 0 && externalDdlPages is { Count: > 0 })
+            if (!isDdlStatement && parsed is { Kind: ActionKind.Update } && session.Core.HasExternalLockFile)
             {
-                foreach (ulong lockedPage in externalDdlPages)
+                using BoundAction? updatePlan = BoundAction.Prepare(sql, session.Sql, out _);
+                if (updatePlan is not null
+                    && !TryAcquireAdoUpdateExternalPages(session, updatePlan, values: null, LockWaitPolicy.Default, out acquiredUpdatePages, out MappedProviderError? lockErr))
                 {
-                    session.TrackTxnExternalTableExclusiveLock(lockedPage);
+                    recordset.OnActionOpenFailed(lockErr!.Value);
+                    EmitExecuteComplete(0, FirstErrorObject, AdoEventStatus.ErrorsOccurred, sourceCommand, recordset);
+                    return CallResult.Fail(lockErr.Value.ComFailure);
                 }
-                externalDdlPages.Clear();
+            }
+            bool executed = false;
+            try
+            {
+                outcome = ActionExecutor.Execute(
+                    sql,
+                    session.Sql,
+                    options: 128,
+                    parameters: null,
+                    source: ActionErrorSource.Ado,
+                    acceptsFailure: f => TryMapFailure(f, out _) is not null);
+                executed = true;
+            }
+            finally
+            {
+                SettleAdoUpdateExternalLocks(session, acquiredUpdatePages, executed && outcome.Succeeded);
             }
         }
         finally
@@ -6159,6 +6196,12 @@ internal sealed unsafe class ConnectionObject : AdoObject
             return CallResult.Fail(Failure.NotModelled(
                 "NotModelled.AdoRecordsetOpenActionReadOnly",
                 $"Saved action query '{query.Name}' in Recordset.Open on a read-only (Mode=adModeRead) connection is not recorded"));
+        }
+        if (session.Transactions.Depth > 0)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoRecordsetOpenActionInTransaction",
+                $"Saved action query '{query.Name}' in Recordset.Open inside an active transaction (BeginTrans) is not recorded"));
         }
 
         RenderedSql rendered = QuerySql.Render(query);
