@@ -1,0 +1,129 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q130-gqv4-prefix-leaf-split/create-ado-getstring-types-mdb",
+  "bookRefs": [
+    "W-08",
+    "W-09",
+    "R-ADO-1",
+    "R-STRING-1"
+  ],
+  "description": "Compact Jet 4 MDB (dbVersion=64) fixture for live ACE 16 ADODB.Recordset.GetString scalar formatting across Long, Integer, Byte, Single, Double, Currency, Date, YesNo, Decimal(18,4), Text, Memo, Binary(8), VarBinary(8), and GUID, including boundary values, empty string, and Null row.",
+  "createsFixture": true,
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "clearErrorInfoBefore",
+    "excepinfo",
+    "deferredFill",
+    "errorInfo"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [],
+  "program": [
+    { "op": "observeModules", "label": "before-create" },
+    { "op": "create", "progId": "DAO.DBEngine.120", "bind": "eng" },
+    { "op": "observeModules", "label": "after-create" },
+    {
+      "op": "invoke",
+      "target": "eng",
+      "member": "CreateDatabase",
+      "kind": "method",
+      "args": [
+        { "type": "outputPath", "fileName": "r-q130-ado-getstring-types-mdb.mdb" },
+        { "type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0" },
+        { "type": "i4", "value": 64 }
+      ],
+      "bind": "db"
+    },
+    {
+      "op": "invoke",
+      "target": "db",
+      "member": "Execute",
+      "kind": "method",
+      "args": [
+        { "type": "bstr", "text": "CREATE TABLE TScalars (Id LONG CONSTRAINT PK_TScalars PRIMARY KEY, CLong LONG, CInt SHORT, CByte BYTE, CSng SINGLE, CDbl DOUBLE, CCur CURRENCY, CDate DATETIME, CBit YESNO, CTxt TEXT(20), CMemo MEMO, CBin BINARY(8), CGuid GUID)" },
+        { "type": "i4", "value": 128 }
+      ]
+    },
+    { "op": "invoke", "target": "db", "member": "TableDefs", "kind": "propertyGet", "args": [], "bind": "tdfs" },
+    { "op": "invoke", "target": "tdfs", "member": "Refresh", "kind": "method", "args": [] },
+    { "op": "invoke", "target": "tdfs", "member": "Item", "kind": "methodOrGet", "args": [{ "type": "bstr", "text": "TScalars" }], "bind": "tdf" },
+    { "op": "invoke", "target": "tdf", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "flds" },
+    { "op": "invoke", "target": "flds", "member": "Item", "kind": "methodOrGet", "args": [{ "type": "bstr", "text": "CTxt" }], "bind": "ftxt" },
+    { "op": "invoke", "target": "ftxt", "member": "AllowZeroLength", "kind": "propertyPut", "args": [{ "type": "bool", "value": true }] },
+    { "op": "release", "target": "ftxt" },
+    { "op": "invoke", "target": "flds", "member": "Item", "kind": "methodOrGet", "args": [{ "type": "bstr", "text": "CMemo" }], "bind": "fmemo" },
+    { "op": "invoke", "target": "fmemo", "member": "AllowZeroLength", "kind": "propertyPut", "args": [{ "type": "bool", "value": true }] },
+    { "op": "release", "target": "fmemo" },
+    { "op": "release", "target": "flds" },
+    { "op": "release", "target": "tdf" },
+    { "op": "release", "target": "tdfs" },
+    { "op": "invoke", "target": "db", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "db" },
+
+    { "op": "create", "progId": "ADODB.Connection", "bind": "cn" },
+    { "op": "invoke", "target": "cn", "member": "Provider", "kind": "propertyPut", "args": [{ "type": "bstr", "text": "Microsoft.ACE.OLEDB.12.0" }] },
+    { "op": "invoke", "target": "cn", "member": "Properties", "kind": "propertyGet", "args": [], "bind": "props" },
+    { "op": "invoke", "target": "props", "member": "Item", "kind": "methodOrGet", "args": [{ "type": "bstr", "text": "Data Source" }], "bind": "ds" },
+    { "op": "invoke", "target": "ds", "member": "Value", "kind": "propertyPut", "args": [{ "type": "outputPath", "fileName": "r-q130-ado-getstring-types-mdb.mdb" }] },
+    { "op": "release", "target": "ds" },
+    { "op": "release", "target": "props" },
+    { "op": "invoke", "target": "cn", "member": "Open", "kind": "method", "args": [] },
+    { "op": "invoke", "target": "cn", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "ALTER TABLE TScalars ADD COLUMN CDec DECIMAL(18,4)" }] },
+    { "op": "invoke", "target": "cn", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "ALTER TABLE TScalars ADD COLUMN CVarBin VARBINARY(8)" }] },
+
+    { "op": "invoke", "target": "cn", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO TScalars (Id, CLong, CInt, CByte, CSng, CDbl, CCur, CDate, CBit, CDec, CTxt, CMemo) VALUES (1, 0, 0, 0, 0, 0, 0, #1899-12-30#, False, 0, '', '')" }] },
+    { "op": "invoke", "target": "cn", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO TScalars (Id, CLong, CInt, CByte, CSng, CDbl, CCur, CDate, CBit, CDec, CTxt, CMemo) VALUES (2, 42, -32768, 255, 1.5, 5.0, 12.34, #2024-03-15#, True, 12.3400, 'abc', 'memo text')" }] },
+    { "op": "invoke", "target": "cn", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO TScalars (Id, CLong, CInt, CByte, CSng, CDbl, CCur, CDate, CBit, CDec, CTxt, CMemo) VALUES (3, -100000, 1234, 1, -0.25, 1.25, -99.95, #14:30:05#, False, -0.0005, 'a|b', 'line1')" }] },
+    { "op": "invoke", "target": "cn", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO TScalars (Id, CLong, CInt, CByte, CSng, CDbl, CCur, CDate, CBit, CDec, CTxt, CMemo) VALUES (4, 1, 1, 1, 0, -0.5, 1.2345, #2024-03-15 14:30:05#, True, 1234567.8900, 'x', NULL)" }] },
+    { "op": "invoke", "target": "cn", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO TScalars (Id, CLong, CInt, CByte, CSng, CDbl, CCur, CDate, CBit, CDec, CTxt, CMemo) VALUES (5, 2, 2, 2, 0, 1234567.89, 1234567.89, #1899-12-28 06:00:00#, False, -123456.7890, 'y', NULL)" }] },
+    { "op": "invoke", "target": "cn", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO TScalars (Id, CLong, CInt, CByte, CSng, CDbl, CCur, CDate, CBit, CDec, CTxt, CMemo) VALUES (6, 3, 3, 3, 0, 1e-6, 0, #2024-03-15#, True, 0, 'z', NULL)" }] },
+    { "op": "invoke", "target": "cn", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO TScalars (Id, CLong, CInt, CByte, CSng, CDbl, CCur, CDate, CBit, CDec, CTxt, CMemo) VALUES (7, 4, 4, 4, 0, 1e16, 0, #2024-03-15#, False, 0, 'w', NULL)" }] },
+    { "op": "invoke", "target": "cn", "member": "Execute", "kind": "method", "args": [{ "type": "bstr", "text": "INSERT INTO TScalars (Id, CLong, CInt, CByte, CSng, CDbl, CCur, CDate, CBit, CDec, CTxt, CMemo) VALUES (8, NULL, NULL, NULL, NULL, NULL, NULL, NULL, False, NULL, NULL, NULL)" }] },
+
+    { "op": "invoke", "target": "cn", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "cn" },
+
+    {
+      "op": "invoke",
+      "target": "eng",
+      "member": "OpenDatabase",
+      "kind": "method",
+      "args": [
+        { "type": "outputPath", "fileName": "r-q130-ado-getstring-types-mdb.mdb" },
+        { "type": "bool", "value": false },
+        { "type": "bool", "value": false }
+      ],
+      "bind": "db2"
+    },
+    {
+      "op": "invoke",
+      "target": "db2",
+      "member": "OpenRecordset",
+      "kind": "method",
+      "args": [
+        { "type": "bstr", "text": "SELECT Id, CBin, CVarBin, CGuid FROM TScalars WHERE Id IN (1, 2) ORDER BY Id" },
+        { "type": "i4", "value": 2 }
+      ],
+      "bind": "rs"
+    },
+    { "op": "invoke", "target": "rs", "member": "Edit", "kind": "method", "args": [] },
+    { "op": "invoke", "target": "rs", "member": "Collect", "kind": "propertyPut", "args": [{ "type": "bstr", "text": "CBin" }, { "type": "bytes", "hex": "01020304" }] },
+    { "op": "invoke", "target": "rs", "member": "Collect", "kind": "propertyPut", "args": [{ "type": "bstr", "text": "CVarBin" }, { "type": "bytes", "hex": "01020304" }] },
+    { "op": "invoke", "target": "rs", "member": "Collect", "kind": "propertyPut", "args": [{ "type": "bstr", "text": "CGuid" }, { "type": "bstr", "text": "{11223344-5566-7788-99AA-BBCCDDEEFF00}" }] },
+    { "op": "invoke", "target": "rs", "member": "Update", "kind": "method", "args": [] },
+    { "op": "invoke", "target": "rs", "member": "MoveNext", "kind": "method", "args": [] },
+    { "op": "invoke", "target": "rs", "member": "Edit", "kind": "method", "args": [] },
+    { "op": "invoke", "target": "rs", "member": "Collect", "kind": "propertyPut", "args": [{ "type": "bstr", "text": "CBin" }, { "type": "bytes", "hex": "deadbeef00112233" }] },
+    { "op": "invoke", "target": "rs", "member": "Collect", "kind": "propertyPut", "args": [{ "type": "bstr", "text": "CVarBin" }, { "type": "bytes", "hex": "deadbeef" }] },
+    { "op": "invoke", "target": "rs", "member": "Collect", "kind": "propertyPut", "args": [{ "type": "bstr", "text": "CGuid" }, { "type": "bstr", "text": "{00000000-0000-0000-0000-000000000000}" }] },
+    { "op": "invoke", "target": "rs", "member": "Update", "kind": "method", "args": [] },
+    { "op": "invoke", "target": "rs", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "rs" },
+    { "op": "invoke", "target": "db2", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "db2" },
+    { "op": "release", "target": "eng" },
+    { "op": "observeModules", "label": "after-close" },
+    { "op": "observeFiles", "label": "after-close", "keep": true }
+  ]
+}

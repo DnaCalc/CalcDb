@@ -27,6 +27,41 @@
     "length": 200704,
     "provenance": "r-q13-new-file-interop.ace-created.80e49fb24b.a3 qk1-80e49fb24bbff34aae0c9c257cbf111ad155804b0662be19b2e1fcd6fb143743 output:compacted.accdb"
   },
+  "gqv4-date-leaf-600-accdb": {
+    "role": "main",
+    "fileName": "gqv4-date-leaf-600-accdb.accdb",
+    "sha256": "134ea20e833d5a0bd34a6e00ff5961c553c6720a4ecfdf1b35b98762b07d93d3",
+    "length": 208896,
+    "provenance": "r-q130-create-leaf-600-accdb.a1 qk1-7e874ffb8528638845cd494ee3e1a928a267108864506c6272311780fe49252c output:gqv4-date-leaf-600-accdb.accdb"
+  },
+  "gqv4-date-leaf-full-accdb": {
+    "role": "main",
+    "fileName": "gqv4-date-leaf-full-accdb.accdb",
+    "sha256": "5db66da6dd52afdb9abe1b04ce488a59a5157a1dd4ecab698741398dedd7ff94",
+    "length": 229376,
+    "provenance": "r-q130-create-date-full-accdb.a1 qk1-6c7c29f68461f289237d95ae641f6f2e61243c797028f49250876c64a90bf8a8 output:gqv4-date-leaf-full-accdb.accdb"
+  },
+  "gqv4-date-leaf-full-mdb": {
+    "role": "main",
+    "fileName": "gqv4-date-leaf-full-mdb.mdb",
+    "sha256": "5cf93994e5ef29041924ef72249c905f34287fedc7e4075f750888994b686a8b",
+    "length": 135168,
+    "provenance": "r-q130-create-date-full-mdb.a1 qk1-58d33ec898d8b72b4bff76562aea3a4be56f2ba3aa14c21eb8bba39db202f48e output:gqv4-date-leaf-full-mdb.mdb"
+  },
+  "gqv4-date-two-leaf-full-accdb": {
+    "role": "main",
+    "fileName": "gqv4-date-two-leaf-full-accdb.accdb",
+    "sha256": "f8a7592610a14fc72902fd99c84ca2cacbac23579edf64b80d36917cd8ab3906",
+    "length": 270336,
+    "provenance": "r-q130-create-two-leaf-accdb.a1 qk1-62d702f5ddae247970a9ed70186311871c289214dd61f50355043aa4847353e9 output:gqv4-date-two-leaf-full-accdb.accdb"
+  },
+  "gqv4-date-two-leaf-full-mdb": {
+    "role": "main",
+    "fileName": "gqv4-date-two-leaf-full-mdb.mdb",
+    "sha256": "c37ac97d68370a07ffa25f477f3056584d4175f3fa35c1306d94beaf906cd040",
+    "length": 176128,
+    "provenance": "r-q130-create-two-leaf-mdb.a1 qk1-d666369500a9f97449c2a808e9c61957f40223e14550e7dff21123bdd72159c6 output:gqv4-date-two-leaf-full-mdb.mdb"
+  },
   "r-access-reopen-rich": {
     "role": "main",
     "fileName": "r-access-reopen-rich.accdb",
@@ -1657,6 +1692,20 @@
     "sha256": "25d5b0173a1eb8637d0aaaf00abbd64b8bd5c2c0bd2431336ad65ba44001d34d",
     "length": 172032,
     "provenance": "r-fmt-1.create-accdb-empty.235fff714c.calcdb.a1 qk1-235fff714c64fbca74c5694474e7c31525644f5b4449e80ca7aaba339839b5e2 output:r-fmt-1-accdb-empty.accdb"
+  },
+  "r-q130-ado-getstring-types-accdb": {
+    "role": "main",
+    "fileName": "r-q130-ado-getstring-types-accdb.accdb",
+    "sha256": "50988c9cd41ec6ef8e077d144c683ff307a5d4f4c4b9c4aef33aa8f48c62405a",
+    "length": 192512,
+    "provenance": "r-q130-create-getstring-accdb.a1 qk1-d5740ad5689be9dd72d25df9a5e8a153848f9d8039f439d35708787e4b15fab0 output:r-q130-ado-getstring-types-accdb.accdb"
+  },
+  "r-q130-ado-getstring-types-mdb": {
+    "role": "main",
+    "fileName": "r-q130-ado-getstring-types-mdb.mdb",
+    "sha256": "d757a9a9d63f2cf58689972ce72c4c657a0789e6dcd8aac4857959eff7209ba7",
+    "length": 98304,
+    "provenance": "r-q130-create-getstring-mdb.a1 qk1-a6608b4da99143f45b1a2a2cfa047113a3ff88d1f62d3d01e707240a76c3e458 output:r-q130-ado-getstring-types-mdb.mdb"
   },
   "r-q2-ado-misc-cx": {
     "role": "main",

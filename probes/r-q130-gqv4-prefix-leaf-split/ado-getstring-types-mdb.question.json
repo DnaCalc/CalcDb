@@ -1,0 +1,302 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q130-gqv4-prefix-leaf-split/ado-getstring-types-mdb",
+  "bookRefs": [
+    "W-08",
+    "W-09",
+    "R-ADO-1",
+    "R-STRING-1"
+  ],
+  "description": "Live ACE 16 ADODB.Recordset.GetString formatting across all scalar types (Long, Integer, Byte, Single, Double, Currency, Date, YesNo, Decimal(18,4), Text, Memo) plus Binary(8), VarBinary(8), GUID, Null row, LEFT JOIN Null YesNo, default vs custom vs empty delimiters, partial NumRows, adUseServer vs adUseClient, and empty recordset on Jet 4 MDB.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": [
+    "clearErrorInfoBefore",
+    "excepinfo",
+    "deferredFill",
+    "errorInfo"
+  ],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [
+    {
+      "role": "main",
+      "fileName": "r-q130-ado-getstring-types-mdb.mdb",
+      "sha256": "d757a9a9d63f2cf58689972ce72c4c657a0789e6dcd8aac4857959eff7209ba7",
+      "length": 98304,
+      "provenance": "r-q130-create-getstring-mdb.a1 qk1-a6608b4da99143f45b1a2a2cfa047113a3ff88d1f62d3d01e707240a76c3e458 output:r-q130-ado-getstring-types-mdb.mdb"
+    }
+  ],
+  "program": [
+    { "op": "observeFiles", "label": "before", "keep": false },
+    { "op": "observeModules", "label": "before-create" },
+
+    { "op": "create", "progId": "ADODB.Connection", "bind": "cn" },
+    { "op": "invoke", "target": "cn", "member": "Provider", "kind": "propertyPut", "args": [{ "type": "bstr", "text": "Microsoft.ACE.OLEDB.12.0" }] },
+    { "op": "invoke", "target": "cn", "member": "Properties", "kind": "propertyGet", "args": [], "bind": "props" },
+    { "op": "invoke", "target": "props", "member": "Item", "kind": "methodOrGet", "args": [{ "type": "bstr", "text": "Data Source" }], "bind": "ds" },
+    { "op": "invoke", "target": "ds", "member": "Value", "kind": "propertyPut", "args": [{ "type": "inputPath", "role": "main" }] },
+    { "op": "release", "target": "ds" },
+    { "op": "release", "target": "props" },
+    { "op": "invoke", "target": "cn", "member": "Open", "kind": "method", "args": [] },
+    { "op": "observeModules", "label": "after-open" },
+
+    { "op": "create", "progId": "ADODB.Recordset", "bind": "rs1" },
+    {
+      "op": "invoke",
+      "target": "rs1",
+      "member": "Open",
+      "kind": "method",
+      "args": [
+        { "type": "bstr", "text": "SELECT Id, CLong, CInt, CByte, CSng, CDbl, CCur, CDate, CBit, CDec, CTxt, CMemo FROM TScalars ORDER BY Id" },
+        { "type": "object", "name": "cn" },
+        { "type": "i4", "value": 3 },
+        { "type": "i4", "value": 1 }
+      ]
+    },
+    { "op": "invoke", "target": "rs1", "member": "GetRows", "kind": "method", "args": [] },
+    { "op": "invoke", "target": "rs1", "member": "MoveFirst", "kind": "method", "args": [] },
+    { "op": "invoke", "target": "rs1", "member": "GetString", "kind": "method", "args": [] },
+    { "op": "invoke", "target": "rs1", "member": "MoveFirst", "kind": "method", "args": [] },
+    {
+      "op": "invoke",
+      "target": "rs1",
+      "member": "GetString",
+      "kind": "method",
+      "args": [
+        { "type": "i4", "value": 2 },
+        { "type": "i4", "value": -1 },
+        { "type": "bstr", "text": "|" },
+        { "type": "bstr", "text": "\n" },
+        { "type": "bstr", "text": "<NULL>" }
+      ]
+    },
+    { "op": "invoke", "target": "rs1", "member": "MoveFirst", "kind": "method", "args": [] },
+    {
+      "op": "invoke",
+      "target": "rs1",
+      "member": "GetString",
+      "kind": "method",
+      "args": [
+        { "type": "i4", "value": 2 },
+        { "type": "i4", "value": -1 },
+        { "type": "bstr", "text": "" },
+        { "type": "bstr", "text": "" },
+        { "type": "bstr", "text": "" }
+      ]
+    },
+    { "op": "invoke", "target": "rs1", "member": "MoveFirst", "kind": "method", "args": [] },
+    {
+      "op": "invoke",
+      "target": "rs1",
+      "member": "GetString",
+      "kind": "method",
+      "args": [
+        { "type": "i4", "value": 2 },
+        { "type": "i4", "value": 2 },
+        { "type": "bstr", "text": "|" },
+        { "type": "bstr", "text": "\n" },
+        { "type": "bstr", "text": "<NULL>" }
+      ]
+    },
+    { "op": "invoke", "target": "rs1", "member": "EOF", "kind": "propertyGet", "args": [] },
+    { "op": "invoke", "target": "rs1", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "rs1" },
+
+    { "op": "create", "progId": "ADODB.Recordset", "bind": "rsc" },
+    { "op": "invoke", "target": "rsc", "member": "CursorLocation", "kind": "propertyPut", "args": [{ "type": "i4", "value": 3 }] },
+    {
+      "op": "invoke",
+      "target": "rsc",
+      "member": "Open",
+      "kind": "method",
+      "args": [
+        { "type": "bstr", "text": "SELECT Id, CLong, CInt, CByte, CSng, CDbl, CCur, CDate, CBit, CDec, CTxt, CMemo FROM TScalars ORDER BY Id" },
+        { "type": "object", "name": "cn" },
+        { "type": "i4", "value": 3 },
+        { "type": "i4", "value": 1 }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "rsc",
+      "member": "GetString",
+      "kind": "method",
+      "args": [
+        { "type": "i4", "value": 2 },
+        { "type": "i4", "value": -1 },
+        { "type": "bstr", "text": "|" },
+        { "type": "bstr", "text": "\n" },
+        { "type": "bstr", "text": "<NULL>" }
+      ]
+    },
+    { "op": "invoke", "target": "rsc", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "rsc" },
+
+    { "op": "create", "progId": "ADODB.Recordset", "bind": "rsbin" },
+    {
+      "op": "invoke",
+      "target": "rsbin",
+      "member": "Open",
+      "kind": "method",
+      "args": [
+        { "type": "bstr", "text": "SELECT Id, CBin FROM TScalars WHERE Id IN (1, 2, 3) ORDER BY Id" },
+        { "type": "object", "name": "cn" },
+        { "type": "i4", "value": 3 },
+        { "type": "i4", "value": 1 }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "rsbin",
+      "member": "GetString",
+      "kind": "method",
+      "args": [
+        { "type": "i4", "value": 2 },
+        { "type": "i4", "value": -1 },
+        { "type": "bstr", "text": "|" },
+        { "type": "bstr", "text": "\n" },
+        { "type": "bstr", "text": "<NULL>" }
+      ]
+    },
+    { "op": "invoke", "target": "rsbin", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "rsbin" },
+
+    { "op": "create", "progId": "ADODB.Recordset", "bind": "rsvb" },
+    {
+      "op": "invoke",
+      "target": "rsvb",
+      "member": "Open",
+      "kind": "method",
+      "args": [
+        { "type": "bstr", "text": "SELECT Id, CVarBin FROM TScalars WHERE Id IN (1, 2, 3) ORDER BY Id" },
+        { "type": "object", "name": "cn" },
+        { "type": "i4", "value": 3 },
+        { "type": "i4", "value": 1 }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "rsvb",
+      "member": "GetString",
+      "kind": "method",
+      "args": [
+        { "type": "i4", "value": 2 },
+        { "type": "i4", "value": -1 },
+        { "type": "bstr", "text": "|" },
+        { "type": "bstr", "text": "\n" },
+        { "type": "bstr", "text": "<NULL>" }
+      ]
+    },
+    { "op": "invoke", "target": "rsvb", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "rsvb" },
+
+    { "op": "create", "progId": "ADODB.Recordset", "bind": "rsguid" },
+    {
+      "op": "invoke",
+      "target": "rsguid",
+      "member": "Open",
+      "kind": "method",
+      "args": [
+        { "type": "bstr", "text": "SELECT Id, CGuid FROM TScalars WHERE Id IN (1, 2, 3) ORDER BY Id" },
+        { "type": "object", "name": "cn" },
+        { "type": "i4", "value": 3 },
+        { "type": "i4", "value": 1 }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "rsguid",
+      "member": "GetString",
+      "kind": "method",
+      "args": [
+        { "type": "i4", "value": 2 },
+        { "type": "i4", "value": -1 },
+        { "type": "bstr", "text": "|" },
+        { "type": "bstr", "text": "\n" },
+        { "type": "bstr", "text": "<NULL>" }
+      ]
+    },
+    { "op": "invoke", "target": "rsguid", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "rsguid" },
+
+    { "op": "create", "progId": "ADODB.Recordset", "bind": "rsnull" },
+    {
+      "op": "invoke",
+      "target": "rsnull",
+      "member": "Open",
+      "kind": "method",
+      "args": [
+        { "type": "bstr", "text": "SELECT CLong, CInt, CByte, CSng, CDbl, CCur, CDate, CDec, CTxt, CMemo, CBin, CVarBin, CGuid FROM TScalars WHERE Id = 8" },
+        { "type": "object", "name": "cn" },
+        { "type": "i4", "value": 3 },
+        { "type": "i4", "value": 1 }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "rsnull",
+      "member": "GetString",
+      "kind": "method",
+      "args": [
+        { "type": "i4", "value": 2 },
+        { "type": "i4", "value": -1 },
+        { "type": "bstr", "text": "|" },
+        { "type": "bstr", "text": "\n" },
+        { "type": "bstr", "text": "<NULL>" }
+      ]
+    },
+    { "op": "invoke", "target": "rsnull", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "rsnull" },
+
+    { "op": "create", "progId": "ADODB.Recordset", "bind": "rsbnull" },
+    {
+      "op": "invoke",
+      "target": "rsbnull",
+      "member": "Open",
+      "kind": "method",
+      "args": [
+        { "type": "bstr", "text": "SELECT a.Id, b.CBit FROM TScalars AS a LEFT JOIN TScalars AS b ON a.Id = b.Id + 100 WHERE a.Id = 1" },
+        { "type": "object", "name": "cn" },
+        { "type": "i4", "value": 3 },
+        { "type": "i4", "value": 1 }
+      ]
+    },
+    {
+      "op": "invoke",
+      "target": "rsbnull",
+      "member": "GetString",
+      "kind": "method",
+      "args": [
+        { "type": "i4", "value": 2 },
+        { "type": "i4", "value": -1 },
+        { "type": "bstr", "text": "|" },
+        { "type": "bstr", "text": "\n" },
+        { "type": "bstr", "text": "<NULL>" }
+      ]
+    },
+    { "op": "invoke", "target": "rsbnull", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "rsbnull" },
+
+    { "op": "create", "progId": "ADODB.Recordset", "bind": "rsempty" },
+    {
+      "op": "invoke",
+      "target": "rsempty",
+      "member": "Open",
+      "kind": "method",
+      "args": [
+        { "type": "bstr", "text": "SELECT Id, CLong, CTxt FROM TScalars WHERE 1 = 0" },
+        { "type": "object", "name": "cn" },
+        { "type": "i4", "value": 3 },
+        { "type": "i4", "value": 1 }
+      ]
+    },
+    { "op": "invoke", "target": "rsempty", "member": "GetString", "kind": "method", "args": [] },
+    { "op": "invoke", "target": "rsempty", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "rsempty" },
+
+    { "op": "invoke", "target": "cn", "member": "Close", "kind": "method", "args": [] },
+    { "op": "release", "target": "cn" },
+    { "op": "observeModules", "label": "after-close" },
+    { "op": "observeFiles", "label": "after-close", "keep": false }
+  ]
+}
