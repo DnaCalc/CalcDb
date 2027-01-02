@@ -150,8 +150,8 @@ foreach ($entry in $allFiles) {
     $fileSlugsCache[$entry.name] = Get-MarkdownSlugs $lines
 
     $headerWindow = ($lines | Select-Object -First 10) -join "`n"
-    if ($headerWindow -notmatch 'Book \*\*v1\.3\*\* · 2026-12-29') {
-        Add-Err "$($entry.name): missing v1.3 edition header 'Book **v1.3** · 2026-12-29'"
+    if ($headerWindow -notmatch 'Book \*\*v1\.4\*\* · 2027-01-02') {
+        Add-Err "$($entry.name): missing v1.4 edition header 'Book **v1.4** · 2027-01-02'"
     }
 
     if ($text -match 'file:///') {
@@ -458,7 +458,7 @@ foreach ($diskMd in (Get-ChildItem -LiteralPath $BookDir -Filter '*.md' -File)) 
         Add-Err "Unexpected extra Markdown file in docs/book: $($diskMd.Name)"
     }
 }
-$expectedReviewFile = 'A-05-review.v1.3.md'
+$expectedReviewFile = 'A-05-review.v1.4.md'
 if ($fileTextCache['calcdb-render-and-review-prompts.md'] -notmatch [regex]::Escape($expectedReviewFile)) {
     Add-Err "calcdb-render-and-review-prompts.md does not reference expected review deliverable '$expectedReviewFile'"
 }
@@ -494,15 +494,15 @@ foreach ($line in $fileLinesCache['A-03-reconciliation-audit.md']) {
 }
 
 # 9. Manifest write or verify
-$manifestPath = Join-Path $BookDir 'book-manifest.v1.3.json'
+$manifestPath = Join-Path $BookDir 'book-manifest.v1.4.json'
 $manifestObj = [ordered]@{
     book = 'The Book of CalcDb'
-    version = 'v1.3'
-    release_date = '2026-12-29'
-    release_type = 'empirically grounded, language-neutral design manuscript with W-14 unified cost-based query planner and formally demarcated A-04 Large-File Mode extension addendum (CalcDbLargeFile standardization)'
-    archive = 'calcdb-book.v1.3.zip'
-    pdf_to_create = 'The-Book-of-CalcDb.v1.3.pdf'
-    independent_review_to_request = 'A-05-review.v1.3.md'
+    version = 'v1.4'
+    release_date = '2027-01-02'
+    release_type = 'empirically grounded, language-neutral design manuscript with compiled expression bytecode VM, ReadView-per-PublishedSerial lazy snapshots, ExternalPollThrottle, on-demand LazySqlTempStore, governed AcceptedDifference ledger, two-tier/r-q130 prefix-leaf splits, sealed r-q124..r-q130 contracts, W-14 unified cost-based query planner, and formally demarcated A-04 Large-File Mode extension addendum'
+    archive = 'calcdb-book.v1.4.zip'
+    pdf_to_create = 'The-Book-of-CalcDb.v1.4.pdf'
+    independent_review_to_request = 'A-05-review.v1.4.md'
     historical_independent_review_input = 'A-04-review.claude-fable-5.2.v1.0.md'
     reading_order = @($allFiles | ForEach-Object { $_.name })
     book_content_order = @($bookContentOrder | ForEach-Object { $_.name })
@@ -514,8 +514,8 @@ $manifestObj = [ordered]@{
     line_endings = 'LF'
     hash_algorithm = 'SHA-256'
     hash_scope = 'Complete exact bytes of every listed Markdown file. This manifest, the containing archive, separately supplied inputs and derived PDF/review outputs are excluded from the hash list.'
-    sealed_ace16_evidence_records = 5523
-    sealed_ace16_evidence_folders = 200
+    sealed_ace16_evidence_records = 5706
+    sealed_ace16_evidence_folders = 214
     unexecuted_experiment_domains = @('R-WASM-1 (live browser OPFS/SAB/Web Locks)', 'R-CRASH-1 (hardware power-loss / kernel-driver cuts)', 'R-LOCK-4/WRITE-NET (multi-machine SMB network shares)')
     figures_render_verified = $false
     rendering_evidence = 'Figures are rendered by the PDF build (deferred follow-up); its report records actual inspection coverage. This source release produces no PDF or visual-inspection result.'
@@ -547,7 +547,7 @@ if ($WriteManifest) {
     }
 }
 
-Write-Host "=== Book v1.3 Mechanical Verification ==="
+Write-Host "=== Book v1.4 Mechanical Verification ==="
 Write-Host "BookDir       : $BookDir"
 Write-Host "Markdown files: $($allFiles.Count) ($($bookContentOrder.Count) book-content + $($companionFiles.Count) companion)"
 Write-Host "Links checked : $checkedLinks"
@@ -564,4 +564,4 @@ foreach ($e in $errors) { Write-Host "ERROR: $e" -ForegroundColor Red }
 if ($errors.Count -gt 0) {
     exit 1
 }
-Write-Host "PASS: Book v1.3 mechanical integrity verified." -ForegroundColor Green
+Write-Host "PASS: Book v1.4 mechanical integrity verified." -ForegroundColor Green

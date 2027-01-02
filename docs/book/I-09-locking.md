@@ -1,6 +1,6 @@
 # I-09. Locking, snapshots and owned work
 
-Book **v1.3** · 2026-12-29 · [Release record](00-book-release.md).
+Book **v1.4** · 2027-01-02 · [Release record](00-book-release.md).
 
 **Requirement trace:** Shared local-locker obligations include RQ-DAO-04 and RQ-ADO-01. Primary: RQ-LOCK-01, RQ-LOCK-02, RQ-LOCK-03, RQ-LOCK-04, RQ-CONC-01, RQ-CONC-02, RQ-CALL-04. Shared obligations: RQ-STORE-02, RQ-SIM-01, RQ-SIM-02, RQ-CALL-01, RQ-CALL-02, RQ-CALL-03, RQ-DEV-01, RQ-STORE-04, RQ-STORE-05. Full requirement text and Part II ownership are in I-16. [II-09-locking.md](II-09-locking.md) develops the mechanisms, byte witnesses and ownership pseudocode; full experiment cards are in [A-02-experiments.md](A-02-experiments.md).
 

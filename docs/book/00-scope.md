@@ -1,6 +1,6 @@
 # Scope and context
 
-Book **v1.3** · 2026-12-29 · [Release record](00-book-release.md).
+Book **v1.4** · 2027-01-02 · [Release record](00-book-release.md).
 
 This preamble states the book's current scope. The source and decision provenance is in [A-01](A-01-sources.md); the detailed requirement map is in [I-16](I-16-development.md). Later owner decisions govern any conflict with an earlier input.
 
@@ -46,7 +46,7 @@ An explicit opt-in extension for `.accdb` files larger than ACE's `524,287`-page
 
 ## S6. Evidence, sources and performance
 
-ACE and Access black-box captures define behavior. By v1.2.1, `5,523` sealed JSON records across `200` evidence folders (`evidence/`, including `188` comparable folders with `4,513/4,513` wide-eligible `Complete` and `0` incomplete) anchor the core engine, real `ACEODBC.DLL` (`r-odbc-1-dm/`), native `ACEOLEDB.DLL` (`r-oledb-1-native/`), live Access 16 (`r-access-host/`, `r-access-udf-context/`, `r-access-reopen-preservation/`), 7-LCID `oleaut32.dll` (`r-oleaut-locale-corpus/`), and ETW `dbForceOSFlush` write-order traces (`r-crash-order-payload/`) against real Windows x64 Office Click-to-Run ACE 16 builds. Public documentation, reference-code facts, constructed examples, sealed observations and still-unexecuted experiments (live browser `R-WASM-1`, hardware power-loss / kernel-driver `R-CRASH-1`, and multi-machine SMB `WRITE-NET`) keep distinct evidence labels. One oracle, corpus and differential harness compare typed values, errors, object transitions and structural file views. Refusals, missing cases and mismatches remain visible in compatibility accounting.
+ACE and Access black-box captures define behavior. By v1.4, `5,706` sealed JSON records across `214` evidence folders (`evidence/`, including `202` comparable folders in `probes/compare-set-wide.json`) anchor the core engine, real `ACEODBC.DLL` (`r-odbc-1-dm/`), native `ACEOLEDB.DLL` (`r-oledb-1-native/`), live Access 16 (`r-access-host/`, `r-access-udf-context/`, `r-access-reopen-preservation/`), 7-LCID `oleaut32.dll` (`r-oleaut-locale-corpus/`), ETW `dbForceOSFlush` write-order traces (`r-crash-order-payload/`), and the `r-q117`–`r-q130` empirical contracts against real Windows x64 Office Click-to-Run ACE 16 builds. Public documentation, reference-code facts, constructed examples, sealed observations and still-unexecuted experiments (live browser `R-WASM-1`, hardware power-loss / kernel-driver `R-CRASH-1`, and multi-machine SMB `WRITE-NET`) keep distinct evidence labels. One oracle, corpus and differential harness compare typed values, errors, object transitions and structural file views. Refusals, missing cases and mismatches remain visible in compatibility accounting.
 
 Time, I/O, scheduling and randomness enter through explicit interfaces for replay and fault injection. Performance work measures DAO/VBA row loops first, bulk SQL second and WASM third, with actual plans, costs and retained negative results.
 

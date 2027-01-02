@@ -1,6 +1,6 @@
 # II-03. VFS, pager and page cache
 
-Book **v1.3** · 2026-12-29 · [Release record](00-book-release.md).
+Book **v1.4** · 2027-01-02 · [Release record](00-book-release.md).
 
 The recommended implementation is a bounded pool of stable, immutable page images above buffered, explicitly positioned I/O. Each Workspace/Connection locker owns separate mutable images and accepted deltas; several such overlays may coexist. Native page references determine what to fetch; a visibility resolver determines which image may satisfy the fetch. The pager never writes an uncommitted image to the database merely to evict it. It executes the transaction coordinator's ordered native write program.
 
@@ -486,6 +486,10 @@ SpillImage(image, spill_owner) -> SpillLocator | Failure
 On load, validate record identity, declared size and integrity before making a frame visible. A spill record is released immediately when its image has no remaining owner; a resident frame of that image is then an ordinary reclaimable frame. On failed spill, do not free the only correct image. Temporary capacity, disk-full conditions and loss of the spill device remain operation failures handled by the coordinator. An unmodified source file may still permit rereading clean pages, but it cannot reconstruct a private update that existed only in the failed workspace.
 
 Separate charges cover resident clean/loading frames, dirty images, rollback history, reader history, codec/LV scratch, temporary bytes and index metadata. Admit a transition's peak overlap, not merely its final state: spill briefly needs the old frame, output record and new locator; a cursor page switch needs two pins; freezing a page needs preservation capacity. The same accounting permits tighter WASM deployments without inventing different file semantics.[^async-concepts]
+
+In **v1.4 (`RC-69`)**, SQL query-operator spilling (`GraceHashJoin`, `TopNHeap`, `HashAggregate`, external `Sort` over `ISqlTempStore`, [II-11 §21](II-11-sql.md#21-memory-and-temporary-io-belong-to-the-same-execution-owner)) uses an **on-demand `64 MiB` resident budget (`OnDemandSpillOnly`)** backed by a lazily instantiated temporary store (`LazySqlTempStore`):
+- Resident queries create **zero** OS temporary files—no temp-file open, handle allocation, or unlink occurs unless an operator actually exceeds the `64 MiB` resident threshold.
+- Once an operator spills, the store opens an ephemeral OS temporary file (`FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE` on Windows; unlinked temporary file descriptor on POSIX) and every surface caller deterministically disposes the store strictly **after** cursor disposal on both normal close and open-failure unwind paths.
 
 ## 6. Turning page revisions into native effects
 
