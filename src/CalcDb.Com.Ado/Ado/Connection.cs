@@ -2396,6 +2396,20 @@ internal sealed unsafe class ConnectionObject : AdoObject
             }
             if (_session!.LockingMode is null)
             {
+                if (!_session.Profile.IsAce && _session.EffectiveMode == 16)
+                {
+                    // evidence/r-q127-dao-ado-cursor/ado-page-timeout-put-mdb (4dffe1d02c.a1 calls 12-18):
+                    // Jet 4 MDB default Mode=16 exposes Connection.Properties and Item("Jet OLEDB:Page Timeout")
+                    // while Count, Refresh, and other Item(...) lookups stay refused by name.
+                    if (_properties is null)
+                    {
+                        _properties = CreateProperties([AceProperties.CreateOpenPageTimeoutSlot()]);
+                        _properties.MarkPageTimeoutOnly(
+                            UnrecordedOpenPropertiesReason(_session.EffectiveMode, _session.Profile.IsAce),
+                            static () => [AceProperties.CreateOpenPageTimeoutSlot()]);
+                    }
+                    return Object(_properties);
+                }
                 return NotImplemented(UnrecordedOpenPropertiesReason(_session.EffectiveMode, _session.Profile.IsAce));
             }
             return Object(_properties ??= CreateProperties(
@@ -2466,7 +2480,8 @@ internal sealed unsafe class ConnectionObject : AdoObject
             () => ErrorsCollection.Clear(),
             entries => ErrorsCollection.Replace(entries),
             restrictInventoryToNamedLookup: restrictInventoryToNamedLookup,
-            initialNamedOnlySlots: initialNamedOnlySlots);
+            initialNamedOnlySlots: initialNamedOnlySlots,
+            onPageTimeoutChanged: ms => _session?.SetConfiguredPageTimeoutMs(ms));
 
     private PropertySlot[] BuildOpenSlots()
     {
@@ -3269,6 +3284,12 @@ internal sealed unsafe class ConnectionObject : AdoObject
                             BuildOpenSlots,
                             restrictInventoryToNamedLookup: HasNonDefaultOleDbServices(_session),
                             nextNamedOnlySlots: BuildOpenNamedOnlySlots);
+                    }
+                    else if (!outcome.IsAce && outcome.EffectiveMode == 16)
+                    {
+                        _properties?.MarkPageTimeoutOnly(
+                            UnrecordedOpenPropertiesReason(outcome.EffectiveMode, outcome.IsAce),
+                            static () => [AceProperties.CreateOpenPageTimeoutSlot()]);
                     }
                     else
                     {
@@ -4095,9 +4116,14 @@ internal sealed unsafe class ConnectionObject : AdoObject
         _unrecordedFailedOpenModeStringPending = false;
         _connectionStringFromFailedOpen = false;
         _deletedRecordCommandTables?.Clear();
-        ErrorsCollection.Clear();
+        // evidence/r-q127-dao-ado-cursor/ado-page-timeout-put-accdb (5f3e8d0bf1.a1 calls 90-95),
+        // evidence/r-q127-dao-ado-cursor/ado-page-timeout-put-mdb (4dffe1d02c.a1 calls 90-95):
+        // Connection.Close() preserves Connection.Errors and immediately invalidates held open-phase Property wrappers (0x800A0D5C).
         int closedMode = _mode == 0 ? 16 : _mode;
-        _properties?.MarkStale(() => AceProperties.CreateClosed(closedMode), nextNamedOnlySlots: BuildClosedNamedOnlySlots);
+        _properties?.MarkStale(
+            () => AceProperties.CreateClosed(closedMode),
+            nextNamedOnlySlots: BuildClosedNamedOnlySlots,
+            invalidateWrappersImmediately: true);
         if (closing.Failure is null)
         {
             AdoEvents.Disconnect(_events, this);
@@ -5914,6 +5940,304 @@ internal sealed unsafe class ConnectionObject : AdoObject
         CallResult result = Object(closed);
         closed.Release();
         return result;
+    }
+
+    /// <summary>
+    /// Execute ad-hoc action DML (<c>INSERT</c>, <c>UPDATE</c>, <c>DELETE</c>, <c>SELECT ... INTO</c>) or DDL
+    /// (<c>CREATE</c>/<c>ALTER</c>/<c>DROP TABLE</c>, <c>CREATE</c>/<c>DROP INDEX</c>) submitted to
+    /// <c>ADODB.Recordset.Open</c>, leaving <paramref name="recordset"/> closed (<c>State = 0</c>)
+    /// (evidence/r-q127-dao-ado-cursor/ado-rs-open-action-dml-accdb, ado-rs-open-action-dml-mdb,
+    /// evidence/r-q127-dao-ado-cursor/ado-rs-open-action-ddl-accdb, ado-rs-open-action-ddl-mdb).
+    /// </summary>
+    internal CallResult ExecuteActionForRecordsetOpen(
+        string sql,
+        string originalSource,
+        int requestedCursorType,
+        int requestedLockType,
+        int rawOptions,
+        CommandObject? sourceCommand,
+        RecordsetObject recordset)
+    {
+        if (_session is not { } session)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoMsPersistExecuteCommandText",
+                "Recordset.Open action SQL without an open ACE session is not recorded"));
+        }
+        if (session.SchemaFailure is { } stale)
+        {
+            return NotImplemented("Recordset.Open after a catalog change whose catalog cannot be read: " + stale);
+        }
+        if (session.ReadOnly)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoRecordsetOpenActionReadOnly",
+                "Action/DDL SQL in Recordset.Open on a read-only (Mode=adModeRead) connection is not recorded"));
+        }
+
+        using ActionSyntax? parsed = ActionParser.Parse(sql, out _);
+        TableEditContext? editContext = parsed is null || parsed.Kind == ActionKind.MakeTable ? null : session.Sql.EditContext(parsed.TargetName, out _);
+        if (editContext is { Semantics.HasCheckConstraints: true })
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoCheckConstraintAction",
+                $"Recordset.Open {parsed!.Kind} on table '{editContext.Semantics.TableName}' with CHECK constraints has no retained ACE record"));
+        }
+
+        bool isDdlStatement = DdlParser.IsDdlLeadingKeyword(sql);
+        DdlStatement? ddlParsed = null;
+        List<ulong>? externalDdlPages = null;
+        if (!isDdlStatement)
+        {
+            session.Core.RefreshTableBeforeWrite(parsed?.TargetName);
+        }
+        else
+        {
+            session.RefreshIfExternalOsWrite();
+            ddlParsed = DdlParser.Parse(sql, out _, allowAdoCheck: true);
+            bool isMissingDropTable = ddlParsed is DropTableStatement { TableNames.Count: 1 } drop
+                && session.Sql.Table(drop.TableNames[0]) is null;
+            if (!isMissingDropTable && session.Core.HasPendingExternalCatalogWrites())
+            {
+                if (session.Profile.Format == FileFormat.Jet4)
+                {
+                    if (session.RefreshFromDisk() is { } refreshFailure)
+                    {
+                        return NotImplemented("Recordset.Open after a catalog change whose catalog cannot be read: " + refreshFailure);
+                    }
+                }
+                else
+                {
+                    return CallResult.Fail(Failure.NotModelled(
+                        "NotModelled.CrossSessionDdlStaleCatalog",
+                        "DDL in Recordset.Open on an ADO Connection whose catalog pages were modified by another in-process session is not recorded"));
+                }
+            }
+            if (!session.ReadOnly && !session.Core.Exclusive && session.Core.HasExternalLockFile)
+            {
+                HashSet<ulong>? lockedTableDefs = null;
+                foreach (string targetTable in ExtractDdlTargetTables(ddlParsed))
+                {
+                    if (session.IsTableInUse(targetTable))
+                    {
+                        continue;
+                    }
+                    CatalogEntry? targetEntry = session.Catalog.LocalTables(session.Format)
+                        .FirstOrDefault(e => string.Equals(e.Name, targetTable, StringComparison.OrdinalIgnoreCase));
+                    if (targetEntry is null || targetEntry.Id <= 0)
+                    {
+                        continue;
+                    }
+                    ulong tableDefPage = (ulong)(uint)targetEntry.Id;
+                    if (!(lockedTableDefs ??= []).Add(tableDefPage))
+                    {
+                        continue;
+                    }
+                    if (!session.Core.TryAcquireExternalTableExclusiveLock(tableDefPage, LockWaitPolicy.Default, out bool acquiredDdlLock, out _, out _))
+                    {
+                        if (externalDdlPages is not null)
+                        {
+                            for (int gi = externalDdlPages.Count - 1; gi >= 0; gi--)
+                            {
+                                session.Core.ReleaseExternalTableExclusiveLock(externalDdlPages[gi]);
+                            }
+                        }
+                        return CallResult.Fail(Failure.NotModelled(
+                            "NotModelled.AdoRecordsetOpenDdlExternalLock",
+                            $"DDL in Recordset.Open on externally locked table '{targetEntry.Name}' is not recorded"));
+                    }
+                    if (acquiredDdlLock)
+                    {
+                        (externalDdlPages ??= []).Add(tableDefPage);
+                    }
+                    session.Core.RefreshTableBeforeWrite(targetEntry.Name);
+                }
+            }
+            session.Core.RefreshBeforeWrite(allPages: false);
+        }
+
+        ActionShape? parsedShape = parsed is null ? null : new ActionShape(parsed.Kind, IsSingleRowPrimaryKeyEqualityWhere(editContext, parsed.Where), parsed.UpdateFrom is not null);
+        MappedProviderError? TryMapFailure(SqlFailure failure, out Failure? unmodelled) =>
+            TryMapActionFailure(session, sql, editContext, failure, allowAdoConnectionExecute: false, out unmodelled, parsedShape);
+
+        sourceCommand?.OnCommandExecuted();
+        EmitWillExecute(originalSource, requestedCursorType, requestedLockType, rawOptions, sourceCommand, recordset);
+        session.Sql.ClearLastLinkedError();
+
+        ActionOutcome outcome;
+        try
+        {
+            outcome = ActionExecutor.Execute(
+                sql,
+                session.Sql,
+                options: 128,
+                parameters: null,
+                source: ActionErrorSource.Ado,
+                acceptsFailure: f => TryMapFailure(f, out _) is not null);
+            if (isDdlStatement && outcome.Succeeded && session.Transactions.Depth > 0 && externalDdlPages is { Count: > 0 })
+            {
+                foreach (ulong lockedPage in externalDdlPages)
+                {
+                    session.TrackTxnExternalTableExclusiveLock(lockedPage);
+                }
+                externalDdlPages.Clear();
+            }
+        }
+        finally
+        {
+            if (externalDdlPages is not null)
+            {
+                for (int gi = externalDdlPages.Count - 1; gi >= 0; gi--)
+                {
+                    session.Core.ReleaseExternalTableExclusiveLock(externalDdlPages[gi]);
+                }
+            }
+        }
+
+        if (outcome.Failure is { } sqlFailure)
+        {
+            if (session.TryLinkedTargetRefusal(sqlFailure, out Failure? linkedRefusal))
+            {
+                return CallResult.Fail(linkedRefusal!);
+            }
+            if (sqlFailure.IsNotModelled && sqlFailure.NotModelled != "NotModelled.ReadOnlyAction")
+            {
+                return CallResult.Fail(Failure.NotModelled(sqlFailure.NotModelled!, sqlFailure.Message));
+            }
+            MappedProviderError? mapped = TryMapFailure(sqlFailure, out Failure? unmodelled);
+            if (mapped is { } err)
+            {
+                recordset.OnActionOpenFailed(err);
+                EmitExecuteComplete(0, FirstErrorObject, AdoEventStatus.ErrorsOccurred, sourceCommand, recordset);
+                return CallResult.Fail(err.ComFailure);
+            }
+            return CallResult.Fail(unmodelled!);
+        }
+
+        if (isDdlStatement)
+        {
+            _ddlGeneration++;
+        }
+        if (outcome.LastIdentity is long id)
+        {
+            session.LastIdentity = (int)id;
+        }
+        int affected = outcome.PreservesRecordsAffected ? 0 : outcome.RecordsAffected;
+        recordset.OnActionOpenSucceeded();
+        ClearErrors();
+        EmitExecuteComplete(affected, null, AdoEventStatus.Ok, sourceCommand, recordset);
+        return CallResult.Nothing;
+    }
+
+    /// <summary>
+    /// Execute a parameterless saved action QueryDef (<c>Append</c>, <c>Update</c>, <c>Delete</c>) submitted to
+    /// <c>ADODB.Recordset.Open</c>, leaving <paramref name="recordset"/> closed (<c>State = 0</c>)
+    /// (evidence/r-q127-dao-ado-cursor/ado-rs-open-action-dml-accdb calls 405, 428, 450;
+    /// evidence/r-q127-dao-ado-cursor/ado-rs-open-action-dml-mdb calls 405, 428, 450).
+    /// </summary>
+    internal CallResult ExecuteSavedActionForRecordsetOpen(
+        SavedQuery query,
+        string originalSource,
+        int requestedCursorType,
+        int requestedLockType,
+        int rawOptions,
+        CommandObject? sourceCommand,
+        RecordsetObject recordset)
+    {
+        if (_session is not { } session)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoMsPersistExecuteCommandText",
+                "Recordset.Open saved action query without an open ACE session is not recorded"));
+        }
+        if (session.SchemaFailure is { } stale)
+        {
+            return NotImplemented("Recordset.Open after a catalog change whose catalog cannot be read: " + stale);
+        }
+        if (session.ReadOnly)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoRecordsetOpenActionReadOnly",
+                $"Saved action query '{query.Name}' in Recordset.Open on a read-only (Mode=adModeRead) connection is not recorded"));
+        }
+
+        RenderedSql rendered = QuerySql.Render(query);
+        if (rendered.Text is not { } sql)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoSavedActionQuery",
+                $"Recordset.Open of saved {query.Family} query '{query.Name}': {rendered.NotModelled}"));
+        }
+
+        session.Sql.ClearLastLinkedError();
+        using BoundAction? plan = BoundAction.Prepare(sql, session.Sql, out SqlFailure? prepFail);
+        if (plan is null)
+        {
+            if (session.TryLinkedTargetRefusal(prepFail!, out Failure? linkedPrepRefusal))
+            {
+                return CallResult.Fail(linkedPrepRefusal!);
+            }
+            MappedProviderError? mapped = AdoSqlErrors.TryMap(prepFail!, isSavedQuery: true, out Failure? unmodelled, sql: sql, isConnectionExecuteAction: false, session: session.Core);
+            if (mapped is null)
+            {
+                return CallResult.Fail(unmodelled!);
+            }
+            EmitWillExecute(originalSource, requestedCursorType, requestedLockType, rawOptions, sourceCommand, recordset);
+            recordset.OnActionOpenFailed(mapped.Value);
+            EmitExecuteComplete(0, FirstErrorObject, AdoEventStatus.ErrorsOccurred, sourceCommand, recordset);
+            return CallResult.Fail(mapped.Value.ComFailure);
+        }
+        if (plan.Parameters.Count > 0)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoSavedActionQuery",
+                $"Recordset.Open of parameterized saved {query.Family} query '{query.Name}' has no retained ACE record"));
+        }
+        TableEditContext? editContext = session.Sql.EditContext(plan.TargetName, out _);
+        if (editContext is { Semantics.HasCheckConstraints: true })
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoCheckConstraintAction",
+                $"Recordset.Open saved {query.Family} query '{query.Name}' on table '{editContext.Semantics.TableName}' with CHECK constraints has no retained ACE record"));
+        }
+
+        sourceCommand?.OnCommandExecuted();
+        EmitWillExecute(originalSource, requestedCursorType, requestedLockType, rawOptions, sourceCommand, recordset);
+        session.Core.RefreshTableBeforeWrite(plan.TargetName);
+        session.Sql.ClearLastLinkedError();
+
+        ActionOutcome outcome = ActionExecutor.Execute(
+            plan,
+            session.Sql,
+            options: 128,
+            parameters: null,
+            source: ActionErrorSource.Ado,
+            acceptsFailure: f => AdoSqlErrors.TryMap(f, isSavedQuery: true, out _, sql: sql, isConnectionExecuteAction: false, session: session.Core) is not null);
+        if (!outcome.Succeeded)
+        {
+            if (session.TryLinkedTargetRefusal(outcome.Failure!, out Failure? linkedExecRefusal))
+            {
+                return CallResult.Fail(linkedExecRefusal!);
+            }
+            MappedProviderError? mapped = AdoSqlErrors.TryMap(outcome.Failure!, isSavedQuery: true, out Failure? unmodelled, sql: sql, isConnectionExecuteAction: false, session: session.Core);
+            if (mapped is null)
+            {
+                return CallResult.Fail(unmodelled!);
+            }
+            recordset.OnActionOpenFailed(mapped.Value);
+            EmitExecuteComplete(0, FirstErrorObject, AdoEventStatus.ErrorsOccurred, sourceCommand, recordset);
+            return CallResult.Fail(mapped.Value.ComFailure);
+        }
+
+        if (outcome.LastIdentity is long id)
+        {
+            session.LastIdentity = (int)id;
+        }
+        int affected = outcome.PreservesRecordsAffected ? 0 : outcome.RecordsAffected;
+        recordset.OnActionOpenSucceeded();
+        ClearErrors();
+        EmitExecuteComplete(affected, null, AdoEventStatus.Ok, sourceCommand, recordset);
+        return CallResult.Nothing;
     }
 
     private static LockWaitPolicy RemainingExternalLockWait(long waitStart, double budgetMs)

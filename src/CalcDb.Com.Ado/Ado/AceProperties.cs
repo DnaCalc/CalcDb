@@ -127,6 +127,9 @@ internal static class AceProperties
     public static PropertySlot CreateOpenCalcDbLargeFileSlot(bool isLargeFile) =>
         new(new PropertyDescriptor(CalcDbLargeFilePropertyName, 11, ReadOnlyAttr), OwnedVariant.FromBoolean(isLargeFile), PropertySlotKind.OpenReadOnly);
 
+    public static PropertySlot CreateOpenPageTimeoutSlot() =>
+        new(new PropertyDescriptor("Jet OLEDB:Page Timeout", 3, ReadWriteAttr), OwnedVariant.FromInt32(0), PropertySlotKind.OpenSession);
+
     private static readonly (string Name, int Type, int Attributes, Func<OwnedVariant> Value)[] InitInventory =
     [
         ("Cache Authentication", 11, ReadOnlyAttr, () => OwnedVariant.FromBoolean(true)),
@@ -869,6 +872,7 @@ internal sealed class PropertiesObject : AdoObject
 
     private readonly Action _onLookupMiss;
     private readonly Action<AdoErrorEntry[]> _onReadOnlyPropertyPut;
+    private readonly Action<int>? _onPageTimeoutChanged;
     private readonly PropertiesMode _mode;
     private readonly bool _allowStringMiss;
     private readonly bool _useAdoxDecl;
@@ -882,6 +886,7 @@ internal sealed class PropertiesObject : AdoObject
     private Func<PropertySlot[]>? _pendingFactory;
     private Func<PropertySlot[]>? _pendingNamedOnlyFactory;
     private string? _pendingRefusal;
+    private string? _pageTimeoutOnlyRefusal;
     private bool _invalid;
 
     public PropertiesObject(
@@ -892,7 +897,8 @@ internal sealed class PropertiesObject : AdoObject
         bool allowStringMiss = false,
         bool restrictInventoryToNamedLookup = false,
         bool useAdoxDecl = false,
-        PropertySlot[]? initialNamedOnlySlots = null) : base(useAdoxDecl ? AdoxDecl : Decl, useAdoxDecl ? AdoxVtable : Vtable, "ADODB.Properties")
+        PropertySlot[]? initialNamedOnlySlots = null,
+        Action<int>? onPageTimeoutChanged = null) : base(useAdoxDecl ? AdoxDecl : Decl, useAdoxDecl ? AdoxVtable : Vtable, "ADODB.Properties")
     {
         _slots = initialSlots;
         _wrappers = new PropertyObject?[initialSlots.Length];
@@ -901,6 +907,7 @@ internal sealed class PropertiesObject : AdoObject
         _namedOnlyWrappers = new PropertyObject?[_namedOnlySlots.Length];
         _onLookupMiss = onLookupMiss;
         _onReadOnlyPropertyPut = onReadOnlyPropertyPut;
+        _onPageTimeoutChanged = onPageTimeoutChanged;
         _mode = mode;
         _allowStringMiss = allowStringMiss;
         _useAdoxDecl = useAdoxDecl;
@@ -910,30 +917,59 @@ internal sealed class PropertiesObject : AdoObject
 
     protected override OperationTable Table => _useAdoxDecl ? AdoxOperations : Operations;
 
-    private PropertyObject WrapSlot(PropertySlot slot) => new(slot, _onReadOnlyPropertyPut, _useAdoxDecl);
+    private PropertyObject WrapSlot(PropertySlot slot) =>
+        new(slot, _onReadOnlyPropertyPut, _useAdoxDecl, _onLookupMiss, _onPageTimeoutChanged);
 
     /// <summary>
-    /// Schedule a phase transition (Open, Close, or failed-Open reset) without immediately invalidating held Property
-    /// wrappers until the collection itself is next touched (r-oledb-odbc/prop-jet-options j9/j10;
-    /// r-fix-wire-ado/ado-open-provider-property-ace-first).
+    /// Schedule a phase transition (Open, Close, or failed-Open reset). Open keeps held closed-phase Property wrappers
+    /// readable until Properties is next touched (r-oledb-odbc/prop-jet-options j9/j10;
+    /// r-fix-wire-ado/ado-open-provider-property-ace-first); Close passes <paramref name="invalidateWrappersImmediately"/>
+    /// so held open-phase session Property wrappers immediately fail 0x800A0D5C
+    /// (evidence/r-q127-dao-ado-cursor/ado-page-timeout-put-accdb, ado-page-timeout-put-mdb calls 90-92).
     /// </summary>
-    public void MarkStale(Func<PropertySlot[]> nextSlots, bool restrictInventoryToNamedLookup = false, Func<PropertySlot[]>? nextNamedOnlySlots = null)
+    public void MarkStale(
+        Func<PropertySlot[]> nextSlots,
+        bool restrictInventoryToNamedLookup = false,
+        Func<PropertySlot[]>? nextNamedOnlySlots = null,
+        bool invalidateWrappersImmediately = false)
     {
         _pendingRefusal = null;
+        _pageTimeoutOnlyRefusal = null;
         _pendingFactory = nextSlots;
         _pendingNamedOnlyFactory = nextNamedOnlySlots;
         _pendingRestrictInventoryToNamedLookup = restrictInventoryToNamedLookup;
+        if (invalidateWrappersImmediately)
+        {
+            InvalidateAndReleaseWrappers();
+            Array.Clear(_wrappers);
+            Array.Clear(_namedOnlyWrappers);
+        }
     }
 
     /// <summary>
     /// Schedule an unrecorded phase where touching <c>Properties</c> (<c>Count</c>, <c>Item</c>, <c>Refresh</c>)
-    /// refuses by name until the next <see cref="MarkStale"/> transition (e.g. Jet 4 MDB opened with Mode=16).
+    /// refuses by name until the next <see cref="MarkStale"/> transition (e.g. Jet 4 MDB opened with Mode=3).
     /// </summary>
     public void MarkUnrecorded(string reason)
     {
         _pendingFactory = null;
         _pendingNamedOnlyFactory = null;
+        _pageTimeoutOnlyRefusal = null;
         _pendingRefusal = reason;
+    }
+
+    /// <summary>
+    /// Schedule a Jet 4 MDB default Mode=16 open phase where only <c>Item("Jet OLEDB:Page Timeout")</c> is recorded
+    /// (evidence/r-q127-dao-ado-cursor/ado-page-timeout-put-mdb 4dffe1d02c.a1 calls 12-18) while <c>Count</c>,
+    /// <c>Refresh</c>, and all other <c>Item(...)</c> lookups remain refused by name.
+    /// </summary>
+    public void MarkPageTimeoutOnly(string reason, Func<PropertySlot[]> pageTimeoutSlotFactory)
+    {
+        _pendingRefusal = null;
+        _pageTimeoutOnlyRefusal = reason;
+        _pendingFactory = pageTimeoutSlotFactory;
+        _pendingNamedOnlyFactory = null;
+        _pendingRestrictInventoryToNamedLookup = false;
     }
 
     /// <summary>
@@ -950,6 +986,7 @@ internal sealed class PropertiesObject : AdoObject
         _pendingFactory = null;
         _pendingNamedOnlyFactory = null;
         _pendingRefusal = null;
+        _pageTimeoutOnlyRefusal = null;
         InvalidateAndReleaseWrappers();
         DisposeSlots();
         _slots = [];
@@ -1073,6 +1110,10 @@ internal sealed class PropertiesObject : AdoObject
         {
             return NotImplemented(refusal);
         }
+        if (_pageTimeoutOnlyRefusal is { } ptCountRefusal)
+        {
+            return NotImplemented(ptCountRefusal);
+        }
         if (_mode is PropertiesMode.ClientBatchMdb or PropertiesMode.ClientReadOnlyAccdb or PropertiesMode.ServerRecordsetVisibilityOnly or PropertiesMode.ServerRecordsetMdbForwardMissOnly)
         {
             return NotImplemented($"{_mode} Recordset.Properties.Count (not recorded)");
@@ -1097,6 +1138,10 @@ internal sealed class PropertiesObject : AdoObject
         {
             return NotImplemented(refusal);
         }
+        if (_pageTimeoutOnlyRefusal is { } ptRefreshRefusal)
+        {
+            return NotImplemented(ptRefreshRefusal);
+        }
         if (_mode != PropertiesMode.Connection)
         {
             return NotImplemented("Recordset/Command.Properties.Refresh (not recorded)");
@@ -1114,6 +1159,17 @@ internal sealed class PropertiesObject : AdoObject
         if (_pendingRefusal is { } refusal)
         {
             return NotImplemented(refusal);
+        }
+        if (_pageTimeoutOnlyRefusal is { } ptItemRefusal)
+        {
+            EnsureFresh();
+            if (Args.Text(index) is { } ptKey
+                && string.Equals(ptKey, "Jet OLEDB:Page Timeout", StringComparison.Ordinal)
+                && _slots.Length == 1)
+            {
+                return Object(_wrappers[0] ??= WrapSlot(_slots[0]));
+            }
+            return NotImplemented(ptItemRefusal);
         }
         EnsureFresh();
         if (_mode == PropertiesMode.ClientOptimisticAccdb)
@@ -1394,15 +1450,24 @@ internal sealed unsafe class PropertyObject : AdoObject
 
     private readonly PropertySlot _slot;
     private readonly Action<AdoErrorEntry[]> _onReadOnlyPropertyPut;
+    private readonly Action? _onClearErrors;
+    private readonly Action<int>? _onPageTimeoutChanged;
     private readonly bool _useAdoxDecl;
     private bool _invalid;
 
-    public PropertyObject(PropertySlot slot, Action<AdoErrorEntry[]> onReadOnlyPropertyPut, bool useAdoxDecl = false)
+    public PropertyObject(
+        PropertySlot slot,
+        Action<AdoErrorEntry[]> onReadOnlyPropertyPut,
+        bool useAdoxDecl = false,
+        Action? onClearErrors = null,
+        Action<int>? onPageTimeoutChanged = null)
         : base(useAdoxDecl ? AdoxDecl : Decl, useAdoxDecl ? AdoxVtable : Vtable, "ADODB.Property")
     {
         _slot = slot;
         _onReadOnlyPropertyPut = onReadOnlyPropertyPut;
         _useAdoxDecl = useAdoxDecl;
+        _onClearErrors = onClearErrors;
+        _onPageTimeoutChanged = onPageTimeoutChanged;
     }
 
     protected override OperationTable Table => _useAdoxDecl ? AdoxOperations : Operations;
@@ -1583,6 +1648,54 @@ internal sealed unsafe class PropertyObject : AdoObject
         }
         if (_slot.Kind == PropertySlotKind.OpenSession)
         {
+            if (_slot.Descriptor.Name == "Jet OLEDB:Page Timeout")
+            {
+                // evidence/r-q127-dao-ado-cursor/ado-page-timeout-put-accdb (5f3e8d0bf1.a1 calls 24-88),
+                // evidence/r-q127-dao-ado-cursor/ado-page-timeout-put-mdb (4dffe1d02c.a1 calls 24-88):
+                // positive coercible values (VT_I4, VT_I2, numeric VT_BSTR, VT_R8 via banker's rounding) succeed
+                // without clearing Connection.Errors and update the session's EffectivePageTimeoutMs;
+                // non-positive coercible values (0, -1, VT_EMPTY -> 0, VT_BOOL True -> -1) fail 0x80040E21
+                // (ADODB.Property, IErrorInfo absent) and populate 2 Connection.Errors;
+                // non-coercible VT_BSTR ("abc") and VT_NULL clear Connection.Errors and fail 0x800A0D5D
+                // (ADODB.Property, helpContext 1240652, IErrorInfo absent).
+                NativeVariant* raw = Args.Cell(arg);
+                if (((VarType)raw->Vt & VarType.ByRef) != 0 && raw->Pointer == 0)
+                {
+                    return NotImplemented("Property.Value = null ByRef on 'Jet OLEDB:Page Timeout' (not recorded)");
+                }
+                NativeVariant deref = ByRefValues.Dereference(raw);
+                VarType vt = (VarType)deref.Vt;
+                if (vt is not (VarType.I4 or VarType.I2 or VarType.Bstr or VarType.Null or VarType.Empty or VarType.Bool or VarType.R8))
+                {
+                    return NotImplemented($"Property.Value = {vt} on 'Jet OLEDB:Page Timeout' (not recorded)");
+                }
+                OwnedVariant? coerced = OwnedVariant.ChangeType(&deref, VarType.I4, SessionLocale.Lcid, out _);
+                if (coerced is null)
+                {
+                    if (vt is VarType.Bstr or VarType.Null)
+                    {
+                        _onClearErrors?.Invoke();
+                        return Fail(AdoErrors.WrongValueType, publishesErrorInfo: false);
+                    }
+                    return NotImplemented($"Property.Value = non-coercible {vt} on 'Jet OLEDB:Page Timeout' (not recorded)");
+                }
+                int pageTimeoutMs = (int)coerced.Pointer->Int64;
+                if (pageTimeoutMs <= 0)
+                {
+                    coerced.Dispose();
+                    _onReadOnlyPropertyPut(
+                    [
+                        new AdoErrorEntry(HResultErrorsOccurred, AceEngineSource, MultipleStepDescription, "", 0, "", 0),
+                        new AdoErrorEntry(HResultErrorsOccurred, "ADODB.Property", InvalidPropertyValueDescription, "", ProviderHelpContext, "", HResultErrorsOccurred),
+                    ]);
+                    return CallResult.Fail(InvalidPropertyValueFailure("ADODB.Property", Decl.Iid, publishesErrorInfo: false));
+                }
+                _slot.Value.Dispose();
+                _slot.Value = coerced;
+                _slot.Modified = true;
+                _onPageTimeoutChanged?.Invoke(pageTimeoutMs);
+                return CallResult.Nothing;
+            }
             return NotImplemented($"Property.Value = ... on open session property '{_slot.Descriptor.Name}' (not asked)");
         }
         if ((_slot.Descriptor.Attributes & 1024) == 0)

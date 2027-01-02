@@ -1133,14 +1133,18 @@ public sealed unsafe class AdoImmediateEditTests
             Release(rsCmdUpd);
             Release(cmd);
 
-            // Finding #20: Recordset.Open refuses action SQL before executing (no side effects).
-            nint rsIns = New(OwnRecordset);
+            // evidence/r-q127-dao-ado-cursor/ado-rs-open-action-dml-accdb & ado-rs-open-action-dml-mdb:
+            // Recordset.Open refuses adExecuteNoRecords (129) with 0x800A0BB9 and zero mutation,
+            // while adCmdText (1) executes action DML and leaves the Recordset closed (State=0).
+            nint rsNoRec = New(OwnRecordset);
             AssertError(
-                Call(rsIns, "Open", "INSERT INTO W (Code, V, S) VALUES ('nope', 1, 'x')", new Dispatch(cn), 0, 1, 1),
-                HResults.E_NOTIMPL,
-                expectedDescription: "NotModelled.AdoRecordsetOpenAction: Action SQL in Recordset.Open (only the failing case is recorded in r-ado-1b/errors-by-route #49-50)");
-            Assert.Equal(0, Get(rsIns, "State"));
-            Release(rsIns);
+                Call(rsNoRec, "Open", "INSERT INTO W (Code, V, S) VALUES ('nope', 1, 'x')", new Dispatch(cn), 0, 1, 129),
+                unchecked((int)0x800A0BB9),
+                expectedSource: "ADODB.Recordset",
+                expectedHelpContext: 1240641,
+                expectedInfoGuid: IidRecordset);
+            Assert.Equal(0, Get(rsNoRec, "State"));
+            Release(rsNoRec);
             nint rsVerify = (nint)Call(cn, "Execute", "SELECT COUNT(*) FROM W WHERE Code = 'nope'", Missing, 1).Value!;
             nint vFlds = (nint)Get(rsVerify, "Fields")!;
             nint vF0 = (nint)Get(vFlds, "Item", 0)!;
@@ -1149,6 +1153,19 @@ public sealed unsafe class AdoImmediateEditTests
             Release(vFlds);
             Assert.Null(Call(rsVerify, "Close").Failure);
             Release(rsVerify);
+
+            nint rsIns = New(OwnRecordset);
+            Assert.Null(Call(rsIns, "Open", "INSERT INTO W (Code, V, S) VALUES ('rs-open-ok', 1, 'x')", new Dispatch(cn), 0, 1, 1).Failure);
+            Assert.Equal(0, Get(rsIns, "State"));
+            Release(rsIns);
+            nint rsVerifyOk = (nint)Call(cn, "Execute", "SELECT COUNT(*) FROM W WHERE Code = 'rs-open-ok'", Missing, 1).Value!;
+            nint vOkFlds = (nint)Get(rsVerifyOk, "Fields")!;
+            nint vOkF0 = (nint)Get(vOkFlds, "Item", 0)!;
+            Assert.Equal(1, Get(vOkF0, "Value"));
+            Release(vOkF0);
+            Release(vOkFlds);
+            Assert.Null(Call(rsVerifyOk, "Close").Failure);
+            Release(rsVerifyOk);
         }
         finally
         {

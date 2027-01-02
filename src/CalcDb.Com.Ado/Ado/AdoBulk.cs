@@ -508,10 +508,13 @@ internal static unsafe class AdoBulk
 
     /// <summary>
     /// Format one cell for <c>Recordset.GetString</c> directly from an inline <see cref="CallResult"/>
-    /// (evidence/r-str-ado-act/ado-bulk, evidence/r-fix-wire-ado/ado-bulk-elements, evidence/r-str-ado-act/str-ado-read):
-    /// both <c>VT_NULL</c>/<c>VT_EMPTY</c> AND zero-length <c>VT_BSTR</c> (<c>""</c>) emit <paramref name="nullExpr"/>;
-    /// non-empty <c>VT_BSTR</c> emits exact UTF-16 code units preserving embedded NUL (<c>\0</c>);
-    /// <c>VT_I4</c> formats as invariant base-10 digits. Other cell types are not recorded and refuse by name.
+    /// (evidence/r-str-ado-act/ado-bulk, evidence/r-fix-wire-ado/ado-bulk-elements, evidence/r-str-ado-act/str-ado-read,
+    /// r-q130 ado-getstring-types-accdb / ado-getstring-types-mdb):
+    /// <c>VT_NULL</c>, <c>VT_EMPTY</c>, zero-length <c>VT_BSTR</c> (<c>""</c>), and <c>VT_ARRAY|VT_UI1</c> (Binary/VarBinary)
+    /// emit <paramref name="nullExpr"/>; non-empty <c>VT_BSTR</c> emits exact UTF-16 code units preserving embedded NUL;
+    /// <c>VT_I4</c>/<c>VT_I2</c>/<c>VT_UI1</c> format as invariant base-10 digits; <c>VT_BOOL</c> emits <c>"-1"</c>/<c>"0"</c>;
+    /// <c>VT_R4</c>/<c>VT_R8</c>/<c>VT_CY</c>/<c>VT_DATE</c>/<c>VT_DECIMAL</c> format via <c>VariantChangeTypeEx</c> under
+    /// <see cref="SessionLocale.Lcid"/>. Other cell types are not recorded and refuse by name.
     /// </summary>
     private static bool AppendFormattedCell(ref PooledCharWriter writer, in CallResult cell, string nullExpr, out Failure? refusal)
     {
@@ -526,6 +529,7 @@ internal static unsafe class AdoBulk
         {
             case VarType.Null:
             case VarType.Empty:
+            case VarType.Array | VarType.UI1:
                 writer.Append(nullExpr);
                 return true;
             case VarType.Bstr:
@@ -545,12 +549,61 @@ internal static unsafe class AdoBulk
                 }
                 return true;
             case VarType.I4:
-                Span<char> digits = stackalloc char[16];
-                ((int)v.Int64).TryFormat(digits, out int written, provider: CultureInfo.InvariantCulture);
-                writer.Append(digits[..written]);
+                {
+                    Span<char> digits = stackalloc char[16];
+                    ((int)v.Int64).TryFormat(digits, out int written, provider: CultureInfo.InvariantCulture);
+                    writer.Append(digits[..written]);
+                    return true;
+                }
+            case VarType.I2:
+                {
+                    Span<char> digits = stackalloc char[16];
+                    ((short)v.Int64).TryFormat(digits, out int written, provider: CultureInfo.InvariantCulture);
+                    writer.Append(digits[..written]);
+                    return true;
+                }
+            case VarType.UI1:
+                {
+                    Span<char> digits = stackalloc char[8];
+                    ((byte)v.Int64).TryFormat(digits, out int written, provider: CultureInfo.InvariantCulture);
+                    writer.Append(digits[..written]);
+                    return true;
+                }
+            case VarType.Bool:
+                writer.Append((short)v.Int64 != 0 ? "-1" : "0");
                 return true;
+            case VarType.R4:
+            case VarType.R8:
+            case VarType.Currency:
+            case VarType.Date:
+            case VarType.Decimal:
+                {
+                    NativeVariant dest = default;
+                    int hr = OleAut.VariantChangeTypeEx(&dest, &v, SessionLocale.Lcid, 0, (ushort)VarType.Bstr);
+                    if (hr < 0)
+                    {
+                        refusal = Failure.NotImplemented($"Recordset.GetString cell formatting for VarType {vt} failed VariantChangeTypeEx (0x{hr:X8})");
+                        return false;
+                    }
+                    try
+                    {
+                        if (dest.Pointer != 0)
+                        {
+                            ReadOnlySpan<char> formatted = Bstrs.Chars(dest.Pointer);
+                            if (formatted.Length > 0)
+                            {
+                                writer.Append(formatted);
+                            }
+                        }
+                        return true;
+                    }
+                    finally
+                    {
+                        OleAut.VariantClear(&dest);
+                    }
+                }
             default:
-                refusal = Failure.NotImplemented($"Recordset.GetString cell formatting for VarType {vt} (only Null, I4, and BSTR are recorded)");
+                refusal = Failure.NotImplemented($"Recordset.GetString cell formatting for VarType {vt} (only Null, Empty, I4, I2, UI1, Bool, R4, R8, Currency, Date, Decimal, BSTR, and Byte[] are recorded)");
                 return false;
         }
     }
