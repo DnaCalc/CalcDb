@@ -2334,7 +2334,7 @@ internal sealed unsafe class WorkspaceObject : DaoObject
     }
 
     public WorkspaceObject(EngineState engine, string name, string userName, bool isDefault)
-        : base(Decl, Vtable, engine, "DAO.Workspace", new ConnectionPointHub())
+        : base(Decl, Vtable, engine, "DAO.Workspace", ConnectionPointHub.Empty)
     {
         WorkspaceId = engine.NextSequence();
         Name = name;

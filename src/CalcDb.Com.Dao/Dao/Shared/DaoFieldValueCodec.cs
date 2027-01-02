@@ -169,6 +169,115 @@ internal static unsafe class DaoFieldValueCodec
         return PublishSelectBaseFieldResult(reader.Read(column), column, readColumn, recordset, fromCollect, fromGetRows);
     }
 
+    /// <summary>
+    /// Zero-<see cref="CallResult"/> direct base-column decoder for <see cref="SelectRecordsetObject"/> bulk
+    /// <c>GetRows</c> hot loops (W-08 / II-15): writes common scalar and Text/Memo cells directly into
+    /// <paramref name="cell"/> without constructing <see cref="CallResult"/> / <see cref="OwnedVariant"/> wrappers,
+    /// falling back to <see cref="PublishSelectBaseFieldResult"/> for rare types and every failure path.
+    /// </summary>
+    public static bool TryReadSelectBaseColumnDirect(
+        RowReader reader,
+        ColumnDescriptor column,
+        ResultColumn readColumn,
+        SelectRecordsetObject recordset,
+        out NativeVariant cell,
+        out CallResult error)
+    {
+        byte tc = column.TypeCode;
+        if (tc is NativeTypes.Text or NativeTypes.Memo)
+        {
+            TextFieldRead text = reader.ReadText(column);
+            if (text.HasText)
+            {
+                cell = new NativeVariant
+                {
+                    Vt = (ushort)VarType.Bstr,
+                    Pointer = Bstrs.FromUnits(text.Shape.Units, text, static (dest, t) => t.DecodeInto(dest)),
+                };
+                error = default;
+                return true;
+            }
+            FieldResult textRes = text.Result;
+            if (textRes.Succeeded && textRes.Value.Kind == NativeKind.Null)
+            {
+                cell = new NativeVariant { Vt = (ushort)VarType.Null };
+                error = default;
+                return true;
+            }
+            return PublishDirectFallback(textRes, column, readColumn, recordset, out cell, out error);
+        }
+
+        FieldResult read = reader.Read(column);
+        if (read.Succeeded)
+        {
+            NativeValue v = read.Value;
+            switch (v.Kind)
+            {
+                case NativeKind.Null:
+                    cell = new NativeVariant { Vt = (ushort)VarType.Null };
+                    error = default;
+                    return true;
+                case NativeKind.Long:
+                    cell = new NativeVariant { Vt = (ushort)VarType.I4, Int64 = (uint)(int)v.Integer };
+                    error = default;
+                    return true;
+                case NativeKind.Double:
+                    cell = new NativeVariant { Vt = (ushort)VarType.R8, Int64 = (long)v.Bits };
+                    error = default;
+                    return true;
+                case NativeKind.Currency:
+                    cell = new NativeVariant { Vt = (ushort)VarType.Currency, Int64 = v.Integer };
+                    error = default;
+                    return true;
+                case NativeKind.DateTime:
+                    cell = new NativeVariant { Vt = (ushort)VarType.Date, Int64 = (long)v.Bits };
+                    error = default;
+                    return true;
+                case NativeKind.Boolean:
+                    cell = new NativeVariant { Vt = (ushort)VarType.Bool, Int64 = v.Boolean ? 0xFFFF : 0 };
+                    error = default;
+                    return true;
+                case NativeKind.Integer:
+                    cell = new NativeVariant { Vt = (ushort)VarType.I2, Int64 = (ushort)(short)v.Integer };
+                    error = default;
+                    return true;
+                case NativeKind.Byte:
+                    cell = new NativeVariant { Vt = (ushort)VarType.UI1, Int64 = (byte)v.Integer };
+                    error = default;
+                    return true;
+                case NativeKind.Single:
+                    cell = new NativeVariant { Vt = (ushort)VarType.R4, Int64 = (uint)v.Bits };
+                    error = default;
+                    return true;
+                case NativeKind.BigInt:
+                    cell = new NativeVariant { Vt = (ushort)VarType.I8, Int64 = v.Integer };
+                    error = default;
+                    return true;
+            }
+        }
+        return PublishDirectFallback(read, column, readColumn, recordset, out cell, out error);
+    }
+
+    private static bool PublishDirectFallback(
+        FieldResult read,
+        ColumnDescriptor column,
+        ResultColumn readColumn,
+        SelectRecordsetObject recordset,
+        out NativeVariant cell,
+        out CallResult error)
+    {
+        CallResult result = PublishSelectBaseFieldResult(read, column, readColumn, recordset, fromCollect: false, fromGetRows: true);
+        if (result.Failure is not null)
+        {
+            cell = default;
+            error = result;
+            return false;
+        }
+        cell = TakeCell(result);
+        error = default;
+        return true;
+    }
+
     private static CallResult PublishSelectBaseFieldResult(
         FieldResult read,
         ColumnDescriptor column,

@@ -320,7 +320,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
     /// <param name="bookmarkBaseRefusal">Named refusal when a snapshot opened without a recorded bookmark base.</param>
     /// <param name="readOnlyByLockEdit">True when opened with LockEdit = dbReadOnly (4) (r-cursor-1b/open-lockedits-values).</param>
     public RecordsetObject(DatabaseObject database, CatalogEntry entry, IRecordCursor cursor, int recordsetType, int options, bool pessimistic, uint? tempStartPage = null, (string Name, string Detail)? bookmarkBaseRefusal = null, bool readOnlyByLockEdit = false, ComDatabaseSession? linkedTargetSession = null, string? linkedTargetPath = null, string? linkedTableName = null)
-        : base(Decl, Vtable, database.Engine, "DAO.Recordset", new ConnectionPointHub())
+        : base(Decl, Vtable, database.Engine, "DAO.Recordset", ConnectionPointHub.Empty)
     {
         _family = new RecordsetFamily(this, tempStartPage, bookmarkBaseRefusal);
         Database = database;
@@ -339,7 +339,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
     }
 
     private RecordsetObject(RecordsetObject parent, IRecordCursor cursor)
-        : base(Decl, Vtable, parent.Engine, "DAO.Recordset", new ConnectionPointHub())
+        : base(Decl, Vtable, parent.Engine, "DAO.Recordset", ConnectionPointHub.Empty)
     {
         _family = parent._family;
         Database = parent.Database;

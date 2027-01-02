@@ -18,7 +18,7 @@ internal readonly record struct UpdatableJoinMetadata(
 /// Appended rows occupy stable slots <c>[0 .. SlotCount - 1]</c>; <c>Delete</c> nulls a deleted slot instead of
 /// shifting subsequent slots via <c>RemoveAt</c>, preserving issued <c>Bookmark</c> / <c>LastModified</c> ordinals.
 /// </summary>
-internal sealed class SelectKeysetState
+internal struct SelectKeysetState
 {
     private readonly record struct SlotEntry(AppendedKeysetRow? Row, ExplicitFrame? AddedInFrame);
 

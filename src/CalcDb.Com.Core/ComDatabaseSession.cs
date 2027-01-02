@@ -161,6 +161,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
     }
     private CalcDb.Expressions.DatabaseCollation? _collation;
     private bool _collationMade;
+    private static readonly string LocalMachineName = Environment.MachineName;
     private DateTime _lastObservedDiskWriteUtc;
     private byte[]? _lastObservedDiskPage0;
     private long _lastDiskRefreshTickMs;
@@ -229,12 +230,27 @@ public sealed class ComDatabaseSession : IPublicationTarget
         _lastObservedDiskWriteUtc = file.LastLocalWriteUtc;
         if (_lastObservedDiskWriteUtc == default && file.FullPath.Length > 0)
         {
-            try
+            if (file.TryGetExtentAndLastWriteUtc(out _, out DateTime initWriteUtc))
             {
-                _lastObservedDiskWriteUtc = File.GetLastWriteTimeUtc(file.FullPath);
+                _lastObservedDiskWriteUtc = initWriteUtc;
             }
-            catch (IOException)
+            else
             {
+                try
+                {
+                    _lastObservedDiskWriteUtc = File.GetLastWriteTimeUtc(file.FullPath);
+                }
+                catch (IOException)
+                {
+                }
+            }
+        }
+        if (!exclusive && file.FullPath.Length > 0 && profile.Descriptor.PageSize > 0)
+        {
+            byte[] initialPage0 = new byte[profile.Descriptor.PageSize];
+            if (TryReadDiskPage0(file, initialPage0))
+            {
+                _lastObservedDiskPage0 = initialPage0;
             }
         }
         _lastDiskRefreshTickMs = Environment.TickCount64;
@@ -501,7 +517,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
             return true;
         }
         user = "admin";
-        machine = Environment.MachineName;
+        machine = LocalMachineName;
         return false;
     }
 
@@ -579,7 +595,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
     {
         conflict = ExternalTableLockConflict.None;
         holderUser = "admin";
-        holderMachine = Environment.MachineName;
+        holderMachine = LocalMachineName;
         if (Exclusive || ReadOnly || tableDefPage == 0)
         {
             return true;
@@ -750,7 +766,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
     {
         acquiredLock = false;
         holderUser = "admin";
-        holderMachine = Environment.MachineName;
+        holderMachine = LocalMachineName;
         if (Exclusive || ReadOnly || tableDefPage == 0)
         {
             return true;
@@ -899,7 +915,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
     {
         conflict = ExternalPageLockConflict.None;
         holderUser = "admin";
-        holderMachine = Environment.MachineName;
+        holderMachine = LocalMachineName;
         if (Exclusive || ReadOnly)
         {
             return true;
@@ -1043,7 +1059,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
     {
         conflict = ExternalPageLockConflict.None;
         holderUser = "Admin";
-        holderMachine = Environment.MachineName;
+        holderMachine = LocalMachineName;
         if (Exclusive || ReadOnly)
         {
             return true;
@@ -2565,7 +2581,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
     /// </summary>
     public bool HasPendingExternalCatalogWrites()
     {
-        if (_fileCoordinator is null)
+        if (_fileCoordinator is null || !_fileCoordinator.HasAnyPendingExternalPages(this))
         {
             return false;
         }
@@ -4121,7 +4137,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
         downgradedReadOnly = false;
         conflict = ExternalTableLockConflict.None;
         holderUser = "admin";
-        holderMachine = Environment.MachineName;
+        holderMachine = LocalMachineName;
         if (Exclusive || tableDefPage == 0)
         {
             return true;
@@ -4386,7 +4402,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
     {
         conflict = ExternalTableLockConflict.None;
         holderUser = "admin";
-        holderMachine = Environment.MachineName;
+        holderMachine = LocalMachineName;
         if (Exclusive || tableDefPage == 0)
         {
             return true;
@@ -4512,7 +4528,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
         out string holderMachine)
     {
         holderUser = "admin";
-        holderMachine = Environment.MachineName;
+        holderMachine = LocalMachineName;
         if (Exclusive || tableDefPage == 0)
         {
             return true;
@@ -4588,8 +4604,9 @@ public sealed class ComDatabaseSession : IPublicationTarget
         if (_fileCoordinator is not null)
         {
             hasInProcessExternal = _fileCoordinator.IsTableExternallyDropped(this, tableName)
-                || HasPendingExternalCatalogWrites()
-                || (!hasPendingExternal && _fileCoordinator.HasPendingExternalPages(this, CollectResidentTableDefSegmentPages(tableDefPage)));
+                || (_fileCoordinator.HasAnyPendingExternalPages(this)
+                    && (HasPendingExternalCatalogWrites()
+                        || (!hasPendingExternal && _fileCoordinator.HasPendingExternalPages(this, CollectResidentTableDefSegmentPages(tableDefPage)))));
         }
         if (!hasPendingExternal && !hasInProcessExternal)
         {

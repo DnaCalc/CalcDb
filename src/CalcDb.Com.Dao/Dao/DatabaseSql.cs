@@ -165,7 +165,28 @@ internal sealed record PreboundSelectMetadata(
     bool IsRecordedMdbR109ForwardOnly,
     string[] LocalSourceTableNames,
     bool HasCalculatedSourceColumns,
-    ColumnDescriptor[]? SimpleBaseColumns);
+    ColumnDescriptor[]? SimpleBaseColumns,
+    int FastScalarStandCol,
+    DerivedSourceSpec? SimpleDerivedSpec,
+    DerivedSourceSpec? SimpleDerivedSpecWithPkAsc,
+    DerivedSourceSpec? SubqueryDerivedSpec)
+{
+    private CollectionNames? _cachedFieldNames;
+
+    public CollectionNames GetOrCreateFieldNames(IReadOnlyList<ResultColumn> columns)
+    {
+        if (_cachedFieldNames is { } existing)
+        {
+            return existing;
+        }
+        var names = new string[columns.Count];
+        for (int i = 0; i < columns.Count; i++)
+        {
+            names[i] = columns[i].Name;
+        }
+        return _cachedFieldNames = new CollectionNames(names);
+    }
+}
 
 /// <summary>
 /// A SELECT through DAO (W-06/parser-binder-scan): OpenRecordset of SELECT text, of a saved select query, or of a
@@ -393,6 +414,16 @@ internal static unsafe class SelectRoute
         ColumnDescriptor[]? simpleBaseColumns = singleTableRowSelect
             ? TryExtractSimpleBaseColumns(plan.Columns, database.Format.Payload)
             : null;
+        int fastScalarStandCol = SelectRecordsetObject.FindZeroAllocStandColumn(plan.Columns);
+        DerivedSourceSpec? simpleDerivedSpec = singleTableRowSelect && !hasWhere && !hasOrderBy
+            ? BuildDerivedSpec(plan, baseWhere: null, baseOrderBy: null, pkAscOrderColumn: null)
+            : null;
+        DerivedSourceSpec? simpleDerivedSpecWithPkAsc = singleTableRowSelect && !hasWhere && pkAscOrderCol is not null
+            ? BuildDerivedSpec(plan, baseWhere: null, baseOrderBy: null, pkAscOrderColumn: pkAscOrderCol)
+            : null;
+        DerivedSourceSpec? subqueryDerivedSpec = database.ReadOnly
+            ? BuildSubqueryDerivedSpec(plan, sql)
+            : null;
         return new PreboundSelectMetadata(
             HasOrderBy: hasOrderBy,
             HasGroupBy: hasGroupBy,
@@ -406,7 +437,11 @@ internal static unsafe class SelectRoute
             IsRecordedMdbR109ForwardOnly: isJet4 && IsRecordedMdbR109RecordCountShape(syntax, plan, 8, hasFixedCrosstabPivotIn),
             LocalSourceTableNames: localSourceTableNames,
             HasCalculatedSourceColumns: hasCalculatedSourceColumns,
-            SimpleBaseColumns: simpleBaseColumns);
+            SimpleBaseColumns: simpleBaseColumns,
+            FastScalarStandCol: fastScalarStandCol,
+            SimpleDerivedSpec: simpleDerivedSpec,
+            SimpleDerivedSpecWithPkAsc: simpleDerivedSpecWithPkAsc,
+            SubqueryDerivedSpec: subqueryDerivedSpec);
     }
 
     private static bool HasAnyCalculatedSourceColumn(DatabaseObject database, BoundSelect plan)
@@ -524,6 +559,7 @@ internal static unsafe class SelectRoute
             return calcRefused;
         }
         ReadView? snapshotView = null;
+        bool ownsSnapshotView = true;
         PrivateOverlay? snapshotOverlay = null;
         IDisposable? linkedSnapshotScope = null;
         ISqlTempStore? tempStore = null;
@@ -545,16 +581,16 @@ internal static unsafe class SelectRoute
                 && plan.Sources[1].Table is not null
                 && plan.TryUpdatable(ResultKind.Dynaset, out _) == true;
             database.Sql.ClearLastLinkedError();
-            cursor = OpenCursor(database, plan, recordsetType, singleTableRowSelect, hasOrderBy, values, out snapshotView, out snapshotOverlay, out linkedSnapshotScope, out tempStore, out SqlFailure? failure, out CallResult? viewRefusal, dynamicJoinOverlay: isUpdatableJoin, allowRecordedDaoBigIntParameters: allowRecordedDaoBigIntParameters);
+            cursor = OpenCursor(database, plan, recordsetType, singleTableRowSelect, hasOrderBy, values, out snapshotView, out ownsSnapshotView, out snapshotOverlay, out linkedSnapshotScope, out tempStore, out SqlFailure? failure, out CallResult? viewRefusal, dynamicJoinOverlay: isUpdatableJoin, allowRecordedDaoBigIntParameters: allowRecordedDaoBigIntParameters);
             if (cursor is null)
             {
                 return viewRefusal ?? TryLinkedTargetFailure(database, failure!) ?? Published(database, failure!);
             }
             string? pkAscOrderCol = recordsetType == 2 ? metadata.PkAscOrderColumn : null;
             DerivedSourceSpec? derivedSpec = singleTableRowSelect && !metadata.HasWhere && (!hasOrderBy || pkAscOrderCol is not null)
-                ? BuildDerivedSpec(plan, baseWhere: null, baseOrderBy: null, pkAscOrderColumn: pkAscOrderCol)
+                ? (pkAscOrderCol is not null ? metadata.SimpleDerivedSpecWithPkAsc : metadata.SimpleDerivedSpec)
                 : database.ReadOnly
-                    ? BuildSubqueryDerivedSpec(plan, sql)
+                    ? metadata.SubqueryDerivedSpec
                     : null;
             string? resolvedName = name ?? (sql.Length <= 256 ? sql : null);
             bool hasFixedCrosstabPivotIn = metadata.HasFixedCrosstabPivotIn;
@@ -565,7 +601,7 @@ internal static unsafe class SelectRoute
                 8 => metadata.IsRecordedMdbR109ForwardOnly,
                 _ => false,
             };
-            recordset = new SelectRecordsetObject(database, plan, cursor, recordsetType, singleTableRowSelect, hasOrderBy, snapshotView, snapshotOverlay, options, database.Engine.NextSequence(), joinKeys, hasGroupBy, derivedSpec, name: resolvedName, pessimistic: pessimistic, queryEntry: queryEntry, planRef: planRef, initialParameterValues: values, fromTempQueryDef: fromTempQueryDef, hasFixedCrosstabPivotIn: hasFixedCrosstabPivotIn, linkedSnapshotScope: linkedSnapshotScope, hasWhere: metadata.HasWhere, isRecordedMdbR109RecordCountShape: isRecordedMdbR109RecordCountShape, tempStore: tempStore, simpleBaseColumns: metadata.SimpleBaseColumns);
+            recordset = new SelectRecordsetObject(database, plan, cursor, recordsetType, singleTableRowSelect, hasOrderBy, snapshotView, snapshotOverlay, options, database.Engine.NextSequence(), joinKeys, hasGroupBy, derivedSpec, name: resolvedName, pessimistic: pessimistic, queryEntry: queryEntry, planRef: planRef, initialParameterValues: values, fromTempQueryDef: fromTempQueryDef, hasFixedCrosstabPivotIn: hasFixedCrosstabPivotIn, linkedSnapshotScope: linkedSnapshotScope, hasWhere: metadata.HasWhere, isRecordedMdbR109RecordCountShape: isRecordedMdbR109RecordCountShape, tempStore: tempStore, simpleBaseColumns: metadata.SimpleBaseColumns, ownsSnapshotView: ownsSnapshotView, preboundMetadata: metadata);
             if (recordsetType == 4)
             {
                 database.Workspace.Transactions.EndLazyBurst(recordset.PrimarySession.Cache);
@@ -591,7 +627,10 @@ internal static unsafe class SelectRoute
                     }
                     linkedSnapshotScope?.Dispose();
                     snapshotOverlay?.Dispose();
-                    snapshotView?.Dispose();
+                    if (ownsSnapshotView)
+                    {
+                        snapshotView?.Dispose();
+                    }
                 }
             }
         }
@@ -801,6 +840,7 @@ internal static unsafe class SelectRoute
             }
         }
         ReadView? snapshotView = null;
+        bool ownsSnapshotView = true;
         PrivateOverlay? snapshotOverlay = null;
         IDisposable? linkedSnapshotScope = null;
         ISqlTempStore? tempStore = null;
@@ -812,7 +852,7 @@ internal static unsafe class SelectRoute
             database.EnsureReadOnlyFirstView();
             bool singleTableRowSelect = IsSingleTableRowSelect(plan);
             database.Sql.ClearLastLinkedError();
-            cursor = OpenCursor(database, plan, recordsetType, singleTableRowSelect, hasOrderBy, values: null, out snapshotView, out snapshotOverlay, out linkedSnapshotScope, out tempStore, out failure, out CallResult? viewRefusal, derived: true);
+            cursor = OpenCursor(database, plan, recordsetType, singleTableRowSelect, hasOrderBy, values: null, out snapshotView, out ownsSnapshotView, out snapshotOverlay, out linkedSnapshotScope, out tempStore, out failure, out CallResult? viewRefusal, derived: true);
             if (cursor is null)
             {
                 return viewRefusal ?? TryLinkedTargetFailure(database, failure!, caller) ?? PublishedDerived(caller, failure!, trimmedFilter, trimmedSort);
@@ -851,7 +891,7 @@ internal static unsafe class SelectRoute
                 cursor.MoveFirst();
             }
             var childSpec = new DerivedSourceSpec(source.TableName, source.SelectList, combinedWhere, combinedOrderBy, source.ParentSql, source.ProjectedColumns, trimmedSort.Length == 0 ? source.PkAscOrderColumn : null);
-            recordset = new SelectRecordsetObject(database, plan, cursor, recordsetType, singleTableRowSelect, hasOrderBy, snapshotView, snapshotOverlay, options, database.Engine.NextSequence(), joinKeys: null, hasGroupBy, childSpec, isDerived: true, linkedSnapshotScope: linkedSnapshotScope, hasWhere: syntax.Where is not null, tempStore: tempStore);
+            recordset = new SelectRecordsetObject(database, plan, cursor, recordsetType, singleTableRowSelect, hasOrderBy, snapshotView, snapshotOverlay, options, database.Engine.NextSequence(), joinKeys: null, hasGroupBy, childSpec, isDerived: true, linkedSnapshotScope: linkedSnapshotScope, hasWhere: syntax.Where is not null, tempStore: tempStore, ownsSnapshotView: ownsSnapshotView);
             if (recordsetType == 4)
             {
                 database.Workspace.Transactions.EndLazyBurst(recordset.PrimarySession.Cache);
@@ -874,7 +914,10 @@ internal static unsafe class SelectRoute
                     plan.Dispose();
                     linkedSnapshotScope?.Dispose();
                     snapshotOverlay?.Dispose();
-                    snapshotView?.Dispose();
+                    if (ownsSnapshotView)
+                    {
+                        snapshotView?.Dispose();
+                    }
                 }
             }
         }
@@ -1770,6 +1813,7 @@ internal static unsafe class SelectRoute
         bool hasOrderBy,
         IReadOnlyList<NativeVariant?>? values,
         out ReadView? snapshotView,
+        out bool ownsSnapshotView,
         out PrivateOverlay? snapshotOverlay,
         out IDisposable? linkedSnapshotScope,
         out ISqlTempStore? tempStore,
@@ -1790,6 +1834,7 @@ internal static unsafe class SelectRoute
             }
         }
         snapshotView = null;
+        ownsSnapshotView = true;
         snapshotOverlay = null;
         linkedSnapshotScope = null;
         viewRefusal = null;
@@ -1820,17 +1865,34 @@ internal static unsafe class SelectRoute
             && database.Workspace.Transactions.Depth == 0
             && !ProjectsMemoOrOle(plan))
         {
-            snapshotOverlay = database.Cache.CreateOverlay(EngineState.NextLocker(), staleRoView);
-            if (hasAnyLinkedSessions)
+            // W226: when ReadOnlyFirstView still matches the live committed serial with no linked sessions or active
+            // overlay, defer PrivateOverlay creation until a peer write actually advances PublishedSerial (eliminating
+            // per-open CreateOverlay + RowBinding.IsPageOwned TableDef re-decodes on qdf-param-loop-1000 while keeping
+            // ReadOnlyFirstView owned by DatabaseObject).
+            bool canDeferReadOnlyFirstOverlay = !hasAnyLinkedSessions
+                && database.Cache.PublishedSerial == staleRoView.Serial
+                && database.Workspace.Transactions.OverlayOf(database.Cache) is null
+                && IsAllSimpleBaseColumns(plan.Columns, database.Format.Payload);
+            if (canDeferReadOnlyFirstOverlay)
             {
-                linkedScope = new LinkedSnapshotScope();
-                foreach (ComDatabaseSession linkedSession in database.Sql.ActiveLinkedSessions)
-                {
-                    _ = linkedScope.TryCapture(linkedSession.Cache, database.Workspace.Transactions.OverlayOf(linkedSession.Cache), registerReadView: false, out _, out _);
-                }
-                linkedSnapshotScope = linkedScope;
+                snapshotView = staleRoView;
+                ownsSnapshotView = false;
+                scanDatabase = database.Sql;
             }
-            scanDatabase = new SelectSourceDatabase(database.Sql, database, new PageSource(database.Cache, snapshotOverlay), dynamicOverlay: false, snapshotOverlay, linkedScope);
+            else
+            {
+                snapshotOverlay = database.Cache.CreateOverlay(EngineState.NextLocker(), staleRoView);
+                if (hasAnyLinkedSessions)
+                {
+                    linkedScope = new LinkedSnapshotScope();
+                    foreach (ComDatabaseSession linkedSession in database.Sql.ActiveLinkedSessions)
+                    {
+                        _ = linkedScope.TryCapture(linkedSession.Cache, database.Workspace.Transactions.OverlayOf(linkedSession.Cache), registerReadView: false, out _, out _);
+                    }
+                    linkedSnapshotScope = linkedScope;
+                }
+                scanDatabase = new SelectSourceDatabase(database.Sql, database, new PageSource(database.Cache, snapshotOverlay), dynamicOverlay: false, snapshotOverlay, linkedScope);
+            }
         }
         else if ((recordsetType == 4
                 || (recordsetType == 8
@@ -1966,9 +2028,13 @@ internal static unsafe class SelectRoute
             linkedScope?.Dispose();
             linkedSnapshotScope = null;
             snapshotOverlay?.Dispose();
-            snapshotView?.Dispose();
+            if (ownsSnapshotView)
+            {
+                snapshotView?.Dispose();
+            }
             snapshotOverlay = null;
             snapshotView = null;
+            ownsSnapshotView = false;
             throw;
         }
         if (cursor is null)
@@ -1978,9 +2044,13 @@ internal static unsafe class SelectRoute
             linkedScope?.Dispose();
             linkedSnapshotScope = null;
             snapshotOverlay?.Dispose();
-            snapshotView?.Dispose();
+            if (ownsSnapshotView)
+            {
+                snapshotView?.Dispose();
+            }
             snapshotOverlay = null;
             snapshotView = null;
+            ownsSnapshotView = false;
         }
         return cursor;
     }
