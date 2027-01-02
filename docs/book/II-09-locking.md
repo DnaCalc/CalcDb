@@ -1,6 +1,6 @@
 # II-09. Locking, snapshots and owned work
 
-Book **v1.3** · 2026-12-29 · [Release record](00-book-release.md).
+Book **v1.4** · 2027-01-02 · [Release record](00-book-release.md).
 
 **Requirement trace:** Primary RQ-LOCK-01, RQ-LOCK-02, RQ-LOCK-03, RQ-LOCK-04, RQ-CONC-01, RQ-CONC-02 and RQ-CALL-04. Supporting RQ-STORE-02, RQ-ISAM-01, RQ-DAO-01, RQ-DAO-04, RQ-CALL-01, RQ-CALL-02, RQ-CALL-03, RQ-ORACLE-02, RQ-ORACLE-05, RQ-SIM-02, RQ-PERF-01 and RQ-PERF-02. I-16 owns the full scope map. II-03 supplies exact image/request ownership, II-04/05/06 native row/map/tree/catalog grammar, II-07 cursor/edit/identity policy, and II-08 native resolution/crash programs. This chapter supplies the admission, `.laccdb`/`.ldb` and Linux `F_OFD_SETLK` locking, source protection, version retention and work lifetimes that connect them across C#/.NET 11 and Rust peer implementation targets, refining K-LOCK/K-WORK without changing public scope.
 
@@ -689,6 +689,12 @@ A sealed native input can be used outside a transient read window. Provider call
 ## 22. Cache refresh, cursor identity and materialization use different policies
 
 A local cache generation tells CalcDb about changes it has observed. It does not tell CalcDb that ACE has not changed a page. Bind a native cache source to the admitted read certificate or to the lifetime of native protection that guarantees it. Prefer invalidating unprotected native-backed bindings when beginning a new external read window. Reuse a cached image only when the native profile proves its freshness; do not make a timestamp, unchanged file size or sampled header hash a substitute.
+
+In **v1.4 (`RC-68`)**, shared-mode Dynaset `dbPageTimeout` polling uses a **two-timestamp lock-free `ExternalPollThrottle`** separating disk-refresh timing from external-poll scheduling:
+- Maintain two distinct monotonic millisecond timestamps per shared file session: `last_disk_refresh_tick_ms` (updated strictly when a disk refresh actually executes) and `next_external_poll_tick_ms` (reset whenever a local write publishes).
+- Clamp positive `dbPageTimeout` settings to `MinEffectivePageTimeoutMs = 500` (per sealed `r-q100` / `r-lock-mixed-engine`), reading/writing the configured timeout with volatile atomic semantics.
+- On a clean external check (no external write observed), schedule `next_external_poll_tick_ms = now + page_timeout_ms`; when an external write has been detected within the pending visibility window (`age_ms < page_timeout_ms`), schedule `next_external_poll_tick_ms = now + (page_timeout_ms - age_ms)`. This reduces per-cell OS metadata syscalls on long-uptime Dynaset loops to zero while preserving exact `dbPageTimeout` visibility and explicit `DBEngine.Idle(8)` refresh semantics.
+- **Initial raw Page 0 capture:** record the **raw on-disk Page 0 bytes** at file open (never decrypted or logically decoded bytes) as the baseline comparison image, preventing encrypted ACCDB/MDB files from triggering false-positive external-write refreshes by comparing ciphertext on disk against plaintext in cache.
 
 The invalidation domain includes decoded TableDefs, column mappings, index roots, map pages and derived query bindings as well as row data. A leaf loaded under an old root cannot be silently combined with a newly loaded descriptor. Invalidating a cache binding retires its use for new native reads; it does not revoke an immutable owned image already retained by a valid snapshot.
 
