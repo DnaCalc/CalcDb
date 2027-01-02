@@ -1518,6 +1518,17 @@ internal sealed unsafe partial class RecordsetObject : AdoObject
 
     public void ClearConnectionErrors() => _activeConnection?.ClearErrors();
 
+    internal void OnActionOpenFailed(MappedProviderError pe)
+    {
+        FieldsCollection.RecordFailedOpen(pe.ComFailure.ErrorInfoIid == IidCommandText ? pe : null);
+        ReportProviderError(pe);
+    }
+
+    internal void OnActionOpenSucceeded()
+    {
+        _fields?.RecordFailedOpen(null);
+    }
+
     public void ReportProviderError(MappedProviderError err) => _activeConnection?.SetProviderError(err.ErrorEntry);
 
     internal CallResult FailClosed() => FailAdo(AdoErrors.ObjectClosed);
@@ -5219,7 +5230,7 @@ internal sealed unsafe partial class RecordsetObject : AdoObject
         bool allowAsyncExecuteForOpen = rawOptions != AdoSqlText.AdCmdUnspecified
             && (rawOptions & AdoSqlText.AdAsyncExecute) != 0
             && (rawOptions & ~AdoSqlText.AdAsyncExecute) == AdoSqlText.AdCmdTable;
-        if (!AdoSqlText.TryDecodeOptions(rawOptions, "Recordset.Open", allowNoRecords: false, out int cmdType, out _, out bool isAsyncExecute, out int asyncFetchFlags, out Failure? optRefusal, allowCmdFile: true, allowAsyncExecute: allowAsyncExecuteForOpen, allowAsyncFetch: true))
+        if (!AdoSqlText.TryDecodeOptions(rawOptions, "Recordset.Open", allowNoRecords: true, out int cmdType, out bool noRecords, out bool isAsyncExecute, out int asyncFetchFlags, out Failure? optRefusal, allowCmdFile: true, allowAsyncExecute: allowAsyncExecuteForOpen, allowAsyncFetch: true))
         {
             return CallResult.Fail(optRefusal!);
         }
@@ -5474,6 +5485,20 @@ internal sealed unsafe partial class RecordsetObject : AdoObject
         {
             return connExecRes!.Value;
         }
+        if (noRecords)
+        {
+            if (sourceWasCommand || cmdType != AdoSqlText.AdCmdText || isAsyncExecute || asyncFetchFlags != 0)
+            {
+                return CallResult.Fail(Failure.NotImplemented($"Recordset.Open with adExecuteNoRecords (0x{rawOptions:X})"));
+            }
+            // evidence/r-q127-dao-ado-cursor/ado-rs-open-action-dml-accdb (c9c2c283d4.a1 calls 61-65, 105-109),
+            // evidence/r-q127-dao-ado-cursor/ado-rs-open-action-dml-mdb (e4a94710e7.a1 calls 61-65, 105-109),
+            // evidence/r-q127-dao-ado-cursor/ado-rs-open-action-ddl-accdb (ad844ae0a0.a1 calls 111-115),
+            // evidence/r-q127-dao-ado-cursor/ado-rs-open-action-ddl-mdb (248c6cfe87.a1 calls 111-115):
+            // Recordset.Open refuses adCmdText | adExecuteNoRecords (129) on an open ACE connection with
+            // 0x800A0BB9 (ADODB.Recordset, IErrorInfo present) after recording CursorType/LockType, with zero DB mutation.
+            return FailAdo(AdoErrors.ArgumentsWrongType);
+        }
 
         AdoOpenSession session = _activeConnection.OpenSession!;
         if (string.IsNullOrEmpty(_source))
@@ -5517,125 +5542,73 @@ internal sealed unsafe partial class RecordsetObject : AdoObject
             }
         }
 
-        // Action SQL passed to Recordset.Open: r-ado-1b/errors-by-route, r-ado-1b-keep/errors-by-route (f116125f64.a1 call 34),
-        // r-q67-ready-gate/ado-provider-async-and-errors-accdb (de045d3da9.a1 call 117):
-        // probe INSERT ... VALUES inside an aborted statement first so succeeding or unrecorded action SQL mutates nothing;
-        // when the probe confirms a mapped ACE 3022 duplicate-key refusal in the recorded autocommit ACCDB non-explicit-AutoNumber
-        // domain, re-execute with abortOnSuccess: false so ACE 16's refused-insert TableDef side effects (AutoNumber +1,
-        // prior-index UniqueEntryCount +1) persist.
-        if (cmdType is AdoSqlText.AdCmdText or AdoSqlText.AdCmdUnknown or AdoSqlText.AdCmdUnspecified
-            && ActionParser.IsAction(_source))
+        // Saved action QueryDef passed to Recordset.Open (adCmdStoredProc / adCmdUnknown / adCmdUnspecified):
+        // evidence/r-q127-dao-ado-cursor/ado-rs-open-action-dml-accdb (c9c2c283d4.a1 calls 405, 428, 450),
+        // evidence/r-q127-dao-ado-cursor/ado-rs-open-action-dml-mdb (e4a94710e7.a1 calls 405, 428, 450).
+        SavedQuery? savedActionQuery = null;
+        if (cmdType == AdoSqlText.AdCmdStoredProc
+            && AdoSqlText.TryParseExec(_source, out string storedProcArg)
+            && AdoSqlText.IsSimpleQueryName(storedProcArg, out string storedProcName)
+            && session.FindSavedQuery(storedProcName) is { Family: QueryFamily.Append or QueryFamily.Update or QueryFamily.Delete } spAction)
         {
-            using ActionSyntax? actionSyntax = ActionParser.Parse(_source, out _);
-            if (AssignsExplicitAutoNumber(session, actionSyntax))
+            savedActionQuery = spAction;
+        }
+        else if (cmdType is AdoSqlText.AdCmdUnknown or AdoSqlText.AdCmdUnspecified
+            && !ActionParser.IsAction(_source)
+            && !DdlParser.IsDdlLeadingKeyword(_source)
+            && !AdoSqlText.IsSelect(AdoSqlText.RewriteQuestionMarkParameters(_source, out _))
+            && session.Sql.Table(_source) is null
+            && session.FindSavedQuery(_source) is { Family: QueryFamily.Append or QueryFamily.Update or QueryFamily.Delete } bareAction)
+        {
+            savedActionQuery = bareAction;
+        }
+        if (savedActionQuery is not null)
+        {
+            if (isAsyncExecute || asyncFetchFlags != 0)
+            {
+                return CallResult.Fail(Failure.NotImplemented($"Recordset.Open with async options (0x{rawOptions:X}) on saved action query '{savedActionQuery.Name}'"));
+            }
+            if (!_cursorLocationExplicit && _activeConnection.CursorLocationValue == 3)
             {
                 return CallResult.Fail(Failure.NotModelled(
-                    "NotModelled.AdoRecordsetOpenAction",
-                    "Action SQL in Recordset.Open assigning an AutoNumber column is not recorded"));
+                    "NotModelled.AdoRecordsetOpenActionInheritedClientLocation",
+                    $"Recordset.Open saved action query '{savedActionQuery.Name}' inheriting Connection.CursorLocation=3 is not recorded"));
             }
-            session.Core.RefreshTableBeforeWrite(actionSyntax?.TargetName);
-            session.Sql.ClearLastLinkedError();
-            Func<SqlFailure, bool> acceptsProbeFailure = f => !f.IsNotModelled
-                && !session.TryLinkedTargetRefusal(f, out _)
-                && AdoSqlErrors.TryMap(f, isSavedQuery: false, out _, _source, isConnectionExecuteAction: false, session: session.Core) is not null;
-            ActionOutcome actionProbe = ActionExecutor.Execute(
-                _source,
-                session.Sql,
-                options: 128,
-                parameters: null,
-                source: ActionErrorSource.Ado,
-                acceptsFailure: acceptsProbeFailure,
-                abortOnSuccess: true);
-            if (actionProbe.Failure is { } af)
-            {
-                if (session.TryLinkedTargetRefusal(af, out Failure? linkedProbeRefusal))
-                {
-                    return CallResult.Fail(linkedProbeRefusal!);
-                }
-                if (!af.IsNotModelled)
-                {
-                    MappedProviderError? mapped = AdoSqlErrors.TryMap(af, isSavedQuery: false, out _, _source, isConnectionExecuteAction: false, session: session.Core);
-                    if (mapped is { } pe)
-                    {
-                        if (af.Number == 3022
-                            && session.Transactions.Depth == 0
-                            && session.Profile.IsAce
-                            && actionSyntax is { Kind: ActionKind.InsertValues })
-                        {
-                            ActionOutcome committedRefusal = ActionExecutor.Execute(
-                                _source,
-                                session.Sql,
-                                options: 128,
-                                parameters: null,
-                                source: ActionErrorSource.Ado,
-                                acceptsFailure: acceptsProbeFailure,
-                                abortOnSuccess: false);
-                            if (committedRefusal.Failure is not { } cf)
-                            {
-                                return CallResult.Fail(Failure.NotModelled(
-                                    "NotModelled.AdoRecordsetOpenAction",
-                                    "Action SQL in Recordset.Open unexpectedly succeeded during duplicate-key side-effect commit"));
-                            }
-                            if (session.TryLinkedTargetRefusal(cf, out Failure? linkedCommitRefusal))
-                            {
-                                return CallResult.Fail(linkedCommitRefusal!);
-                            }
-                            if (cf.IsNotModelled)
-                            {
-                                return CallResult.Fail(Failure.NotModelled(
-                                    cf.NotModelled!,
-                                    cf.Message));
-                            }
-                            MappedProviderError? committedMapped = AdoSqlErrors.TryMap(cf, isSavedQuery: false, out _, _source, isConnectionExecuteAction: false, session: session.Core);
-                            if (committedMapped is not { } committedPe)
-                            {
-                                return CallResult.Fail(Failure.NotModelled(
-                                    "NotModelled.AdoRecordsetOpenAction",
-                                    $"Action SQL in Recordset.Open failed with unmapped error {cf.Number} during side-effect commit"));
-                            }
-                            pe = committedPe;
-                        }
-                        _activeConnection.EmitWillExecute(originalSource, _requestedCursorType, _requestedLockType, rawOptions, sourceCommand, this);
-                        FieldsCollection.RecordFailedOpen(null);
-                        ReportProviderError(pe);
-                        _activeConnection.EmitExecuteComplete(0, _activeConnection.FirstErrorObject, AdoEventStatus.ErrorsOccurred, sourceCommand, this);
-                        return CallResult.Fail(pe.ComFailure);
-                    }
-                }
-            }
-            return CallResult.Fail(Failure.NotModelled(
-                "NotModelled.AdoRecordsetOpenAction",
-                "Action SQL in Recordset.Open (only the failing case is recorded in r-ado-1b/errors-by-route #49-50)"));
+            return _activeConnection.ExecuteSavedActionForRecordsetOpen(
+                savedActionQuery,
+                originalSource,
+                _requestedCursorType,
+                _requestedLockType,
+                rawOptions,
+                sourceCommand,
+                this);
+        }
 
-            static bool AssignsExplicitAutoNumber(AdoOpenSession s, ActionSyntax? syntax)
+        // Action DML (INSERT/UPDATE/DELETE/SELECT INTO/explicit AutoNumber INSERT) and DDL
+        // (CREATE/ALTER/DROP TABLE, CREATE/DROP INDEX) passed to Recordset.Open (string or Command source):
+        // evidence/r-q127-dao-ado-cursor/ado-rs-open-action-dml-accdb, ado-rs-open-action-dml-mdb,
+        // evidence/r-q127-dao-ado-cursor/ado-rs-open-action-ddl-accdb, ado-rs-open-action-ddl-mdb.
+        if (cmdType is AdoSqlText.AdCmdText or AdoSqlText.AdCmdUnknown or AdoSqlText.AdCmdUnspecified
+            && (ActionParser.IsAction(_source) || DdlParser.IsDdlLeadingKeyword(_source)))
+        {
+            if (isAsyncExecute || asyncFetchFlags != 0)
             {
-                if (syntax is not { Kind: ActionKind.InsertValues, TargetName: { Length: > 0 } targetName })
-                {
-                    return false;
-                }
-                TableDefinition? table = s.Sql.Table(targetName);
-                if (table is null)
-                {
-                    return false;
-                }
-                ColumnDescriptor? autoCol = table.Columns.FirstOrDefault(static c => c.IsAutoNumber);
-                if (autoCol is null)
-                {
-                    return false;
-                }
-                if (syntax.TargetColumns is null)
-                {
-                    return true;
-                }
-                foreach (string colName in syntax.TargetColumns)
-                {
-                    if (string.Equals(colName, autoCol.Name, StringComparison.OrdinalIgnoreCase))
-                    {
-                        return true;
-                    }
-                }
-                return false;
+                return CallResult.Fail(Failure.NotImplemented($"Recordset.Open with async options (0x{rawOptions:X}) on action/DDL SQL"));
             }
+            if (!_cursorLocationExplicit && _activeConnection.CursorLocationValue == 3)
+            {
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.AdoRecordsetOpenActionInheritedClientLocation",
+                    "Recordset.Open action/DDL SQL inheriting Connection.CursorLocation=3 is not recorded"));
+            }
+            return _activeConnection.ExecuteActionForRecordsetOpen(
+                _source,
+                originalSource,
+                _requestedCursorType,
+                _requestedLockType,
+                rawOptions,
+                sourceCommand,
+                this);
         }
 
         bool isClient = effectiveLoc == 3;

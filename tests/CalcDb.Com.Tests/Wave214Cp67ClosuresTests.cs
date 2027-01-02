@@ -28,7 +28,7 @@ namespace CalcDb.Com.Tests;
 ///     all 5 failed duplicate-key (3022) insert routes (<c>Connection.Execute</c>, <c>Command.Execute</c>,
 ///     <c>Recordset.Open</c>, keyset <c>AddNew/Update</c>, client batch <c>AddNew/UpdateBatch</c>) advance
 ///     <c>table[T].AutoNumber</c> from 7 to 12 (<c>0x0C</c>) and PK <c>UniqueEntryCount</c> from 7 to 12,
-///     while succeeding <c>Recordset.Open</c> action SQL remains refused without mutating data or AutoNumber.</item>
+///     while <c>adExecuteNoRecords</c> (<c>129</c>) in <c>Recordset.Open</c> fails <c>0x800A0BB9</c> without mutating data or AutoNumber.</item>
 ///   <item><c>evidence/r-ado-stream-record-adox/ado-record-and-mspersist-edges-accdb</c> (<c>0aa3112f59.a1</c> seq 20):
 ///     <c>ADODB.Record.Open(missingPath)</c> <c>0x80040E19</c> publishes <c>IErrorInfo</c> with
 ///     <c>GetGUID = S_OK (IID_IRow)</c>, <c>GetDescription = S_OK</c>, and
@@ -75,17 +75,13 @@ public sealed unsafe class Wave214Cp67ClosuresTests : ComManagedTestBase
         Assert.Equal(unchecked((int)0x80004005), Fail(Method(ro, "Open", "INSERT INTO T (Code) VALUES ('a1')", cn, 0, 1, 1)).Scode);
         Assert.Equal(0, Int32Value(Ok(Get(ro, "State"))));
 
-        // Succeeding action SQL in Recordset.Open MUST remain refused with zero AutoNumber / row mutation.
-        AdoRecordsetObject roOk = CreateAdoRecordset();
-        Failure notModelled = Fail(Method(roOk, "Open", "INSERT INTO T (Code) VALUES ('w214_unrecorded_ok')", cn, 0, 1, 1));
-        Assert.Equal(FailureKind.NotModelled, notModelled.Kind);
-        Assert.Contains("NotModelled.AdoRecordsetOpenAction", notModelled.Description, StringComparison.Ordinal);
-
-        // Explicit AutoNumber assignment in Recordset.Open MUST remain refused with zero AutoNumber / page-0 mutation.
-        AdoRecordsetObject roExp = CreateAdoRecordset();
-        Failure expAutoRefusal = Fail(Method(roExp, "Open", "INSERT INTO T (ID, Code) VALUES (99, 'a1')", cn, 0, 1, 1));
-        Assert.Equal(FailureKind.NotModelled, expAutoRefusal.Kind);
-        Assert.Contains("NotModelled.AdoRecordsetOpenAction", expAutoRefusal.Description, StringComparison.Ordinal);
+        // evidence/r-q127-dao-ado-cursor/ado-rs-open-action-dml-accdb (c9c2c283d4.a1 calls 61, 105):
+        // adExecuteNoRecords (129) in Recordset.Open MUST fail 0x800A0BB9 with zero AutoNumber / row mutation.
+        AdoRecordsetObject roNoRec = CreateAdoRecordset();
+        Failure noRecFail = Fail(Method(roNoRec, "Open", "INSERT INTO T (Code) VALUES ('w214_norec_blocked')", cn, 0, 1, 129));
+        Assert.Equal(unchecked((int)0x800A0BB9), noRecFail.Scode);
+        Assert.Equal("ADODB.Recordset", noRecFail.Source);
+        Assert.Equal(0, Int32Value(Ok(Get(roNoRec, "State"))));
 
         // Route 4 (calls 48-57): Server Keyset AddNew + Value("a1") + Update -> 3022 (AutoNumber 10 -> 11), CancelUpdate.
         AdoRecordsetObject rk = CreateAdoRecordset();

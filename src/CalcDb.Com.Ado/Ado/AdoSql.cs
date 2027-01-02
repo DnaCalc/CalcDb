@@ -728,6 +728,11 @@ internal static class AdoSqlErrors
             3129 => Make(AdoObject.HResultErrorsInCommand, failure.Message, 5003129, "3000", -533138860, AdoObject.IidCommandText),
             // r-ado-1b/rs-source-kinds #175
             3131 => Make(AdoObject.HResultErrorsInCommand, failure.Message, 5003131, "3000", 0, AdoObject.IidCommandText),
+            // evidence/r-q127-dao-ado-cursor/ado-rs-open-action-dml-accdb (c9c2c283d4.a1 calls 325, 334, 338[0]),
+            // evidence/r-q127-dao-ado-cursor/ado-rs-open-action-dml-mdb (e4a94710e7.a1 calls 325, 334, 338[0]):
+            // syntax error in INSERT INTO statement fails 0x80040E14, helpContext 5003134, SQLState "3000",
+            // NativeError -524815790, IID_ICommandText.
+            3134 => Make(AdoObject.HResultErrorsInCommand, failure.Message, 5003134, "3000", -524815790, AdoObject.IidCommandText),
             // r-ado-1b/errors-by-route
             3141 => Make(AdoObject.HResultErrorsInCommand, failure.Message, 5003141, "3000", -525995440, AdoObject.IidCommandText),
             // r-fix-wire-ado/ado-execute-update-compound #29, r-str-ado-act/ado-execute-results #42 ("SELECT 1 AS A; SELECT 2 AS B"),

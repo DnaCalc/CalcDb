@@ -351,12 +351,18 @@ public sealed unsafe class Wave222AdoPerfAndSplitTests : ComManagedTestBase
         Assert.StartsWith("NotModelled.AdoFixedCharGetString:", fixedCharRes.Failure.Description);
         Ok(Method(fixedCharRs, "Close"));
 
-        // Preserved refusal 2: unsupported VarType (Double / R8) -> NotImplemented without leaking cell 0's BSTR.
+        // r-q130 ado-getstring-types-accdb / ado-getstring-types-mdb: Double / R8 now formats via VariantChangeTypeEx ("prefix\t3.5\r").
         AdoRecordsetObject dblRs = OpenRecordset(cn, "SELECT 'prefix' AS S, D FROM RefusalRows", cursorLocation: 2, cursorType: 0, lockType: 1);
-        CallResult dblRes = Method(dblRs, "GetString");
-        Assert.NotNull(dblRes.Failure);
-        Assert.Equal(FailureKind.NotImplemented, dblRes.Failure!.Kind);
-        Assert.Contains("VarType R8", dblRes.Failure.Description);
+        CallResult dblRes = Ok(Method(dblRs, "GetString"));
+        try
+        {
+            Assert.True(dblRes.HasScalar && (VarType)dblRes.Scalar.Vt == VarType.Bstr);
+            Assert.Equal("prefix\t3.5\r", Bstrs.Chars(dblRes.Scalar.Pointer).ToString());
+        }
+        finally
+        {
+            dblRes.ReleaseUntaken();
+        }
         Ok(Method(dblRs, "Close"));
 
         // Preserved refusal 3: Binary (204) on server ForwardOnly -> NotModelled.AdoSqlBinaryCursor.
@@ -432,12 +438,21 @@ public sealed unsafe class Wave222AdoPerfAndSplitTests : ComManagedTestBase
         Ok(Method(k, "MoveFirst"));
         Assert.Equal(40, ReadFieldInt32(k, "L"));
 
-        // 4. Unprobed COM Property.Value put on open session property stays honestly refused until probed on ACE 16.
-        CallResult openSessionPut = Put(pageTimeoutProp, "Value", 1000);
-        Assert.NotNull(openSessionPut.Failure);
-        Assert.Equal(FailureKind.NotImplemented, openSessionPut.Failure!.Kind);
-        Assert.Equal(0, Int32Value(Ok(Get(pageTimeoutProp, "Value"))));
-        Assert.Equal(AdoOpenSession.DefaultPageTimeoutMs, ca.EffectivePageTimeoutMs);
+        // 4. COM Property.Value put on "Jet OLEDB:Page Timeout" is recorded in r-q127
+        // (evidence/r-q127-dao-ado-cursor/ado-page-timeout-put-accdb, ado-page-timeout-put-mdb):
+        // positive values succeed and update EffectivePageTimeoutMs; non-positive fails 0x80040E21;
+        // other unprobed open session properties (e.g. "Jet OLEDB:Lock Delay") stay refused by name.
+        Ok(Put(pageTimeoutProp, "Value", 1000));
+        Assert.Equal(1000, Int32Value(Ok(Get(pageTimeoutProp, "Value"))));
+        Assert.Equal(1000, ca.EffectivePageTimeoutMs);
+        Failure zeroPutFail = Fail(Put(pageTimeoutProp, "Value", 0));
+        Assert.Equal(unchecked((int)0x80040E21), zeroPutFail.Scode);
+        Assert.Equal(1000, Int32Value(Ok(Get(pageTimeoutProp, "Value"))));
+        Assert.Equal(1000, ca.EffectivePageTimeoutMs);
+        DispatchObject lockDelayProp = Item(props, "Jet OLEDB:Lock Delay");
+        CallResult otherSessionPut = Put(lockDelayProp, "Value", 100);
+        Assert.NotNull(otherSessionPut.Failure);
+        Assert.Equal(FailureKind.NotImplemented, otherSessionPut.Failure!.Kind);
 
         // 5. Reopening connection resets EffectivePageTimeoutMs to default 5000 ms and invalidates pre-close wrapper.
         ca.OpenSession.SetConfiguredPageTimeoutMs(250);
