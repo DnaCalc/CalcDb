@@ -1264,9 +1264,13 @@ public sealed unsafe class HostExtensionTests
             Assert.Empty(portableDom.Portability.Dependencies);
         }
 
-        // 4. FindCriteria.Bind without hostContext refuses DomUdf(), while FindCriteria.Bind with hostContext binds and matches.
+        // 4. FindCriteria.Bind without hostContext fails 3072 "Unknown function name" (r-q129 func-availability-contexts),
+        // while FindCriteria.Bind with hostContext binds and matches.
         Assert.Null(FindCriteria.Bind("DomUdf() = True", Schema, FindContext, out ExpressionFailure? withoutFail));
-        Assert.Equal("NotModelled.Function", withoutFail?.NotModelled);
+        Assert.NotNull(withoutFail);
+        Assert.False(withoutFail!.IsNotModelled);
+        Assert.Equal(3072, withoutFail.Number);
+        Assert.Equal(ExpressionMessages.UnknownFunction, withoutFail.Message);
 
         using FindCriteria? withHost = FindCriteria.Bind("DomUdf() = True", Schema, FindContext, out ExpressionFailure? withFail, dnaHost);
         Assert.Null(withFail);

@@ -161,7 +161,8 @@ public sealed class W14ExprStopsTests
             Assert.True(midNullNull.Evaluate(EmptyRow.Instance), midNullNull.LastFailure?.ToString());
             Assert.Equal((ushort)VarType.Null, midNullNull.Value.Vt);
         }
-        AssertEvalOpen("Mid('a', Null, Null)", "NotModelled.Scalar.NullArgument");
+        // evidence/r-q129-expr-funcs/scalar-decimal-and-null-args-{accdb,mdb} (na_mid_ann): Mid('a', Null, Null) fails 3464.
+        AssertEvalAce("Mid('a', Null, Null)", 3464);
         AssertEvalAce("DateSerial(2024, 1, Null)", 3464);
     }
 

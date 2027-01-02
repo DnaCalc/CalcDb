@@ -157,7 +157,8 @@ public sealed unsafe class Wave191R103ExprTextCompareAndFunctionsTests
         AssertAceError("Replace('abc', Null, 'x')", 3464);
         AssertAceError("Replace('abc', 'a', Null)", 3464);
         AssertAceError("Replace('abc', 'a', 'x', 1, -1, Null)", 3464);
-        AssertNotModelled("Replace('AbC', 'abc', 'X', 1, -1, 4)", "NotModelled.Scalar.TextCompareMode");
+        // evidence/r-q129-expr-funcs/info-instr-replace-bounds-{accdb,mdb} (rp_cmp4): compare = 4 uses text compare.
+        Assert.Equal("X", EvalText("Replace('AbC', 'abc', 'X', 1, -1, 4)"));
     }
 
     [Fact]
@@ -179,9 +180,10 @@ public sealed unsafe class Wave191R103ExprTextCompareAndFunctionsTests
         AssertAceError("Partition(5, 0, 20, 0)", 5);
         AssertAceError("Partition(5, 0, 20, -1)", 5);
         AssertAceError("Partition(5, 20, 0, 5)", 5);
-        // Unrecorded Null + invalid sibling precedence stays refused by name (Gate 4 Finding 3).
-        AssertNotModelled("Partition(Null, 20, 0, 5)", "NotModelled.Scalar.NullArgument");
-        AssertNotModelled("Partition(5, -1, Null, 5)", "NotModelled.Scalar.NullArgument");
+        // evidence/r-q129-expr-funcs/scalar-decimal-and-null-args-{accdb,mdb} (na_pt_badst..na_pt_iv_badst):
+        // Null in any Partition argument short-circuits to VT_NULL even with invalid siblings.
+        AssertNull("Partition(Null, 20, 0, 5)");
+        AssertNull("Partition(5, -1, Null, 5)");
 
         // Choose (calls 249..259)
         Assert.Equal("a", EvalText("Choose(1, 'a', 'b', 'c')"));

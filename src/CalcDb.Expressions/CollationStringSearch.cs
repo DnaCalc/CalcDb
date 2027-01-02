@@ -10,10 +10,12 @@ public sealed unsafe partial class ExpressionEvaluator
 {
     /// <summary>
     /// InStr([start,] string1, string2[, compare]) (r-expr-1b/str-instr-compare-modes, r-expr-1/a-optional-arguments,
-    /// r-expr-1b/null-propagation-functions, r-str-ado-act/str-projection, qualified.md R-EXPR-1 EXPR-INVENTORY):
-    /// 2 args use start=1 and text compare; 3 args take (start, s1, s2); 4 args add compare (0 binary, 1 text, 2 or &lt;0
-    /// error 5, &gt;2 named). Start &lt;= 0 or 2147483647 fails 5; start in 1073741825..2147483646 is named (qualified.md).
-    /// Null s1 or s2 yields Null; empty s1 yields 0; empty s2 on non-empty s1 yields start.
+    /// r-expr-1b/null-propagation-functions, r-str-ado-act/str-projection,
+    /// evidence/r-q129-expr-funcs/info-instr-replace-bounds-{accdb,mdb}, qualified.md R-EXPR-1 EXPR-INVENTORY):
+    /// 2 args use start=1 and database text compare; 3 args take (start, s1, s2); 4 args add compare (0 binary, 1/3/4+ text
+    /// compare without sharp-s expansion, 2 or &lt;0 error 5, Null fails 3464 before Null start/s1/s2). Null start fails 94;
+    /// start &lt;= 0 fails 5; empty s2 on non-empty s1 yields start (even when start &gt; 1073741824); otherwise start &gt; 1073741824
+    /// fails 5; Null s1 or s2 yields Null; empty s1 yields 0.
     /// </summary>
     private bool InStr(ref int sp, Instruction ins, out ScalarOutcome result)
     {
@@ -27,6 +29,14 @@ public sealed unsafe partial class ExpressionEvaluator
             int start = 1;
             int compare = 1;
             int s1Slot = first, s2Slot = first + 1;
+            if (n == 4 && _stack[first + 3].Value.Vt == (ushort)VarType.Null)
+            {
+                // evidence/r-q99-ready-gate/expr-null-args-and-val-nz-date-accdb (fdba6a3bc4.a1 call 37),
+                // evidence/r-q129-expr-funcs/info-instr-replace-bounds-{accdb,mdb} (is_cmpnull, is_n1_cmpn, is_n2_cmpn), &
+                // InStrB parity (na_ib_n0n3): Null compare in InStr fails 3464 before Null start (94) or Null string1/string2.
+                result = ScalarOutcome.Fail(ScalarFailure.Ace(AceError.TypeMismatch, site, ScalarOperation.Mid));
+                return true;
+            }
             if (n >= 3)
             {
                 ScalarOutcome st = ScalarKernel.Apply(_descriptors[d], _stack[first].Value, _active);
@@ -36,47 +46,28 @@ public sealed unsafe partial class ExpressionEvaluator
                     return true;
                 }
                 start = (int)st.Value.Int64;
-                if (start <= 0 || start == int.MaxValue)
+                if (start <= 0)
                 {
                     result = ScalarOutcome.Fail(ScalarFailure.Ace(AceError.InvalidProcedureCall, site, ScalarOperation.Mid));
                     return true;
-                }
-                if (start > 1073741824)
-                {
-                    LastFailure = ExpressionFailure.Open(ExpressionPhase.Evaluate, "NotModelled.InStrStartBound", "InStr start between 1073741825 and 2147483646 (qualified.md R-EXPR-1 EXPR-INVENTORY)");
-                    return false;
                 }
                 s1Slot = first + 1;
                 s2Slot = first + 2;
             }
             if (n == 4)
             {
-                NativeVariant cmpVal = _stack[first + 3].Value;
-                if (cmpVal.Vt == (ushort)VarType.Null)
-                {
-                    // evidence/r-q99-ready-gate/expr-null-args-and-val-nz-date-accdb (fdba6a3bc4.a1 call 37):
-                    // InStr(1, 'a', 'a', Null) fails 3464; unprobed Null string1/string2 + Null compare stays NullArgument.
-                    result = _stack[s1Slot].Value.Vt == (ushort)VarType.Null || _stack[s2Slot].Value.Vt == (ushort)VarType.Null
-                        ? ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.NullArgument, site, ScalarOperation.Mid))
-                        : ScalarOutcome.Fail(ScalarFailure.Ace(AceError.TypeMismatch, site, ScalarOperation.Mid));
-                    return true;
-                }
-                ScalarOutcome cm = ScalarKernel.Apply(_descriptors[d + 3], cmpVal, _active);
+                ScalarOutcome cm = ScalarKernel.Apply(_descriptors[d + 3], _stack[first + 3].Value, _active);
                 if (!cm.Succeeded)
                 {
                     result = cm;
                     return true;
                 }
                 compare = (int)cm.Value.Int64;
+                // r-expr-1b/str-instr-compare-modes call 19 & evidence/r-q129-expr-funcs/info-instr-replace-bounds-{accdb,mdb}
+                // (is_cmp0..is_cmp4, is_cmpm1): compare < 0 or == 2 fails 5; 0 is binary; 1, 3, 4+ use text compare.
                 if (compare < 0 || compare == 2)
                 {
                     result = ScalarOutcome.Fail(ScalarFailure.Ace(AceError.InvalidProcedureCall, site, ScalarOperation.Mid));
-                    return true;
-                }
-                // r-expr-1b/str-instr-compare-modes call 19: InStr(1, 'ABC', 'b', 3) = 2 (text compare).
-                if (compare > 3)
-                {
-                    result = ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.TextCompareMode, site, ScalarOperation.Mid));
                     return true;
                 }
             }
@@ -110,15 +101,20 @@ public sealed unsafe partial class ExpressionEvaluator
             ReadOnlySpan<char> s1 = Bstrs.Chars(v1.Pointer);
             ReadOnlySpan<char> s2 = Bstrs.Chars(v2.Pointer);
             int pos;
-            if (s1.Length == 0)
+            if (s1.Length > 0 && s2.Length == 0)
             {
-                pos = 0;
-            }
-            else if (s2.Length == 0)
-            {
+                // evidence/r-q129-expr-funcs/info-instr-replace-bounds-{accdb,mdb} (is_st2p30p1_e):
+                // empty string2 on non-empty string1 returns start even when start > 1073741824.
                 pos = start;
             }
-            else if (start > s1.Length)
+            else if (start > 1073741824)
+            {
+                // evidence/r-q129-expr-funcs/info-instr-replace-bounds-{accdb,mdb} (is_st2p30p1, is_stimaxm1, is_stimax):
+                // start in 1073741825..int.MaxValue fails ACE 5 when string2 is non-empty.
+                result = ScalarOutcome.Fail(ScalarFailure.Ace(AceError.InvalidProcedureCall, site, ScalarOperation.Mid));
+                return true;
+            }
+            else if (s1.Length == 0 || start > s1.Length)
             {
                 pos = 0;
             }
@@ -129,12 +125,10 @@ public sealed unsafe partial class ExpressionEvaluator
             }
             else if (_active.TextOrder is { } textOrder)
             {
-                // evidence/r-q103-ready-gate/expr-textcompare-boolcmp-and-functions-accdb (fff30e6a54.a1 calls 53-54 Row 3):
-                // omitted compare (n < 4) uses database collation ('ß' matches 'ss' -> 5), whereas explicit compare 1
-                // does not match 'ß' against 'ss' (-> 12); compare 3 with 'ß'/'ss' is unrecorded and stays refused.
-                SharpSMode sharpS = n < 4
-                    ? SharpSMode.Expand
-                    : compare == 1 ? SharpSMode.Skip : SharpSMode.Refuse;
+                // evidence/r-q103-ready-gate/expr-textcompare-boolcmp-and-functions-accdb (fff30e6a54.a1 calls 53-54 Row 3) &
+                // evidence/r-q129-expr-funcs/info-instr-replace-bounds-{accdb,mdb} (is_sharp_c3: InStr(1, 'aß', 'ss', 3) = 0):
+                // omitted compare (n < 4) uses database collation ('ß' matches 'ss'), whereas explicit compare >= 1 does not expand 'ß'.
+                SharpSMode sharpS = n < 4 ? SharpSMode.Expand : SharpSMode.Skip;
                 TextSearchStatus searchStatus = TrySearchText(s1[(start - 1)..], s2, textOrder, isInStr: true, sharpS, out int relPos, out _);
                 if (searchStatus == TextSearchStatus.UnrecordedSortOrder)
                 {
@@ -186,11 +180,12 @@ public sealed unsafe partial class ExpressionEvaluator
     /// InStrRev(stringcheck, stringmatch[, start[, compare]]) (r-expr-1/inv-string-functions call 65-66,
     /// r-expr-1b/null-propagation-functions calls 95, 99, r-expr-1b/info-result-vartype-numeric calls 179-180,
     /// r-expr-1b/str-instr-compare-modes calls 123-171,
-    /// evidence/r-q103-ready-gate/expr-textcompare-boolcmp-and-functions-accdb fff30e6a54.a1 calls 71-84): 2..4 arguments;
+    /// evidence/r-q103-ready-gate/expr-textcompare-boolcmp-and-functions-accdb fff30e6a54.a1 calls 71-84,
+    /// evidence/r-q129-expr-funcs/info-instr-replace-bounds-{accdb,mdb} ir_*): 2..4 arguments;
     /// Null stringcheck, stringmatch, start, or compare fails 3464 ("Data type mismatch in criteria expression.");
     /// start = 0, start &lt; -1, or compare &lt; 0 fails 5 ("Invalid procedure call"); start = -1 (default) searches from the end;
-    /// start &gt; Len(stringcheck) or empty stringcheck returns 0; empty stringmatch returns effective start; compare defaults
-    /// to 1 (text compare), 0 is binary, 1/2/3 use host TextOrder, compare &gt; 3 is refused by name. Returns VT_I4 (Long).
+    /// start up to int.MaxValue is accepted (start &gt; Len(stringcheck) or empty stringcheck returns 0); empty stringmatch returns
+    /// effective start; compare defaults to 1 (text compare), 0 is binary, &gt;= 1 uses host TextOrder. Returns VT_I4 (Long).
     /// </summary>
     private bool InStrRev(ref int sp, Instruction ins, out ScalarOutcome result)
     {
@@ -249,15 +244,12 @@ public sealed unsafe partial class ExpressionEvaluator
                     result = ScalarOutcome.Fail(ScalarFailure.Ace(AceError.InvalidProcedureCall, site, ScalarOperation.Mid));
                     return true;
                 }
-                if (start > 1073741824)
-                {
-                    LastFailure = ExpressionFailure.Open(ExpressionPhase.Evaluate, "NotModelled.InStrStartBound", "InStrRev start above 1073741824 is not recorded");
-                    return false;
-                }
+                // evidence/r-q129-expr-funcs/info-instr-replace-bounds-{accdb,mdb} (ir_st2p30..ir_stimax):
+                // InStrRev accepts start up to int.MaxValue (returning 0 when start > s1.Length).
             }
-            // evidence/r-q103-ready-gate/expr-textcompare-boolcmp-and-functions-accdb (fff30e6a54.a1 calls 71-72, 75, 79-80, 83):
-            // omitted compare defaults to case-insensitive text compare (1); compare 0 is binary; 1, 2, and 3 use text compare;
-            // compare < 0 fails 5; Null compare fails 3464; compare > 3 stays NotModelledCase.TextCompareMode.
+            // evidence/r-q103-ready-gate/expr-textcompare-boolcmp-and-functions-accdb (fff30e6a54.a1 calls 71-83) &
+            // evidence/r-q129-expr-funcs/info-instr-replace-bounds-{accdb,mdb} (ir_cmp0..ir_cmp4, ir_cmpm1, ir_cmpnull):
+            // omitted compare defaults to 1 (text); 0 is binary; >= 1 uses text compare; < 0 fails 5; Null fails 3464.
             int compare = 1;
             if (n == 4)
             {
@@ -277,11 +269,6 @@ public sealed unsafe partial class ExpressionEvaluator
                 if (compare < 0)
                 {
                     result = ScalarOutcome.Fail(ScalarFailure.Ace(AceError.InvalidProcedureCall, site, ScalarOperation.Mid));
-                    return true;
-                }
-                if (compare > 3)
-                {
-                    result = ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.TextCompareMode, site, ScalarOperation.Mid));
                     return true;
                 }
             }
@@ -1182,7 +1169,9 @@ public sealed unsafe partial class ExpressionEvaluator
                 NativeVariant stVal = _stack[first + 3].Value;
                 if (stVal.Vt == (ushort)VarType.Null)
                 {
-                    result = ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.NullArgument, site, ScalarOperation.Mid));
+                    // evidence/r-q129-expr-funcs/info-instr-replace-bounds-{accdb,mdb} (rp_stnull, rp_st_cnt_n, rp_expr_n):
+                    // Null start in Replace fails 3464.
+                    result = ScalarOutcome.Fail(ScalarFailure.Ace(AceError.TypeMismatch, site, ScalarOperation.Mid));
                     return true;
                 }
                 ScalarOutcome st = ScalarKernel.Apply(_descriptors[d + 3], stVal, _active);
@@ -1203,7 +1192,9 @@ public sealed unsafe partial class ExpressionEvaluator
                 NativeVariant cntVal = _stack[first + 4].Value;
                 if (cntVal.Vt == (ushort)VarType.Null)
                 {
-                    result = ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.NullArgument, site, ScalarOperation.Mid));
+                    // evidence/r-q129-expr-funcs/info-instr-replace-bounds-{accdb,mdb} (rp_cnull):
+                    // Null count in Replace fails 3464.
+                    result = ScalarOutcome.Fail(ScalarFailure.Ace(AceError.TypeMismatch, site, ScalarOperation.Mid));
                     return true;
                 }
                 ScalarOutcome cnt = ScalarKernel.Apply(_descriptors[d + 4], cntVal, _active);
@@ -1215,8 +1206,10 @@ public sealed unsafe partial class ExpressionEvaluator
                 count = (int)cnt.Value.Int64;
                 if (count < -1)
                 {
-                    LastFailure = ExpressionFailure.Open(ExpressionPhase.Evaluate, "NotModelled.ReplaceCount", $"Replace count {count} < -1 is not recorded");
-                    return false;
+                    // evidence/r-q129-expr-funcs/info-instr-replace-bounds-{accdb,mdb} (rp_cm2, rp_cm100):
+                    // Replace count < -1 fails ACE 5 (Invalid procedure call).
+                    result = ScalarOutcome.Fail(ScalarFailure.Ace(AceError.InvalidProcedureCall, site, ScalarOperation.Mid));
+                    return true;
                 }
             }
             if (n == 6)
@@ -1243,12 +1236,8 @@ public sealed unsafe partial class ExpressionEvaluator
                     result = ScalarOutcome.Fail(ScalarFailure.Ace(AceError.InvalidProcedureCall, site, ScalarOperation.Mid));
                     return true;
                 }
-                // r-expr-1b/str-replace-args calls 31, 35, 39, 43: compare 0 (binary) and 1, 2, 3 (text) are admitted.
-                if (compare > 3)
-                {
-                    result = ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.TextCompareMode, site, ScalarOperation.Mid));
-                    return true;
-                }
+                // r-expr-1b/str-replace-args calls 31..43 & evidence/r-q129-expr-funcs/info-instr-replace-bounds-{accdb,mdb}
+                // (rp_cmp0..rp_cmp4): compare 0 is binary and compare >= 1 uses text compare.
             }
             NativeVariant v0 = _stack[first].Value;
             NativeVariant v1 = _stack[first + 1].Value;

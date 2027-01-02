@@ -364,7 +364,12 @@ public sealed unsafe partial class ExpressionEvaluator
                     truth = *(float*)&bits != 0f;
                     return true;
                 }
-            case VarType.R8 or VarType.Date:
+            case VarType.Date:
+                // evidence/r-q129-expr-funcs/scalar-bool-date-coercions-{accdb,mdb} (dv_w_col, dv_w_lit0, dv_w_lit1, dv_iif_col, dv_iif_lit):
+                // Date in WHERE / IIf / Switch treats #1899-12-30# (0.0) as False and all other dates as True.
+                truth = v.Double != 0.0;
+                return true;
+            case VarType.R8:
                 if (predicateOnly)
                 {
                     LastFailure = ExpressionFailure.Open(ExpressionPhase.Evaluate, openName, $"{openContext} of type {(VarType)v.Vt} is not recorded");
@@ -385,15 +390,21 @@ public sealed unsafe partial class ExpressionEvaluator
             case VarType.Bstr:
                 {
                     ReadOnlySpan<char> s = Bstrs.Chars(v.Pointer);
+                    if (predicateOnly)
+                    {
+                        // evidence/r-q129-expr-funcs/scalar-bool-date-coercions-{accdb,mdb} (bl_eq_0str, bl_eq_00, bl_eq_0d0,
+                        // bl_eq_sp0, bl_eq_m0, bl_eq_emp, bl_w_eq_0d0, tv_ops): exact "0" is False; other strings are True.
+                        if (s.Trim().Equals("false", StringComparison.OrdinalIgnoreCase))
+                        {
+                            LastFailure = ExpressionFailure.Open(ExpressionPhase.Evaluate, openName, $"{openContext} string 'False' is not recorded");
+                            return false;
+                        }
+                        truth = !s.SequenceEqual("0");
+                        return true;
+                    }
                     ScalarOutcome num = ScalarKernel.Apply(cdblDescriptor, v, _active);
                     if (num.Succeeded)
                     {
-                        if (predicateOnly && num.Value.Double == 0.0 && !s.SequenceEqual("0"))
-                        {
-                            // Unrecorded zero-like spellings other than '0' (e.g. '0.0', ' 0 ', '-0'); matches ScalarKernel.PredicateTruth.
-                            LastFailure = ExpressionFailure.Open(ExpressionPhase.Evaluate, openName, $"{openContext} zero-spelling string is not recorded");
-                            return false;
-                        }
                         truth = num.Value.Double != 0.0;
                         return true;
                     }
@@ -656,10 +667,89 @@ public sealed unsafe partial class ExpressionEvaluator
     }
 
     /// <summary>
+    /// Unified ACE inner VARIANT tag classification shared by <see cref="EvalVarType"/> and <see cref="EvalTypeName"/>
+    /// (r-wire/expr-literal-tags, r-expr-1b/info-result-vartype-*, r-fix-expr-sql/bigint-stored-arith,
+    /// evidence/r-q129-expr-funcs/info-instr-replace-bounds-{accdb,mdb}):
+    /// Null=1/"Null", Byte(UI1)=3/"Long", YesNo/BIT(Bool, !BooleanTag)=2/"Integer", CBool/host Bool(BooleanTag)=11/"Boolean",
+    /// Integer=2/"Integer", Long=3/"Long", Single=4/"Single", Double=5/"Double", Currency=6/"Currency", Date=7/"Date",
+    /// String/GUID/Binary/LongBinary/0x...=8/"String", Decimal=14/"Decimal", BigInt=20/"LongLong".
+    /// </summary>
+    private static bool TryClassifyVariantTag(in Slot slot, out int varTypeTag, out string? typeName)
+    {
+        switch ((VarType)slot.Value.Vt)
+        {
+            case VarType.Null:
+                varTypeTag = 1;
+                typeName = "Null";
+                return true;
+            case VarType.UI1:
+                // evidence/r-q99-ready-gate/expr-clock-default-and-find-accdb &
+                // evidence/r-q129-expr-funcs/info-instr-replace-bounds-{accdb,mdb} (vt_CByte, rs_p_byte):
+                // both stored Byte fields and BYTE parameters (VT_UI1) report VarType = 3 and TypeName = "Long".
+                varTypeTag = 3;
+                typeName = "Long";
+                return true;
+            case VarType.Bool:
+            case VarType.I2:
+                if (slot.BooleanTag)
+                {
+                    varTypeTag = 11;
+                    typeName = "Boolean";
+                }
+                else
+                {
+                    varTypeTag = 2;
+                    typeName = "Integer";
+                }
+                return true;
+            case VarType.I4:
+                varTypeTag = 3;
+                typeName = "Long";
+                return true;
+            case VarType.I8:
+                varTypeTag = 20;
+                typeName = "LongLong";
+                return true;
+            case VarType.R4:
+                varTypeTag = 4;
+                typeName = "Single";
+                return true;
+            case VarType.R8:
+                varTypeTag = 5;
+                typeName = "Double";
+                return true;
+            case VarType.Currency:
+                varTypeTag = 6;
+                typeName = "Currency";
+                return true;
+            case VarType.Date:
+                varTypeTag = 7;
+                typeName = "Date";
+                return true;
+            case VarType.Bstr:
+            case VarType.Array | VarType.UI1:
+                // r-def-expr-sql/expr-literals-numeric-suffix-radix calls 287, 294 &
+                // evidence/r-q129-expr-funcs/info-instr-replace-bounds-{accdb,mdb} (vt_CBin, vt_CLongBin, vt_CGuid, ex_lit_hex,
+                // rs_p_bin_*, rs_p_lbin_*): stored Binary, LongBinary, GUID, 0x... literals, and BINARY/LONGBINARY parameters
+                // all report VarType = 8 and TypeName = "String". (Non-Null DATETIME2 is already failed 3071 before this call.)
+                varTypeTag = 8;
+                typeName = "String";
+                return true;
+            case VarType.Decimal:
+                varTypeTag = 14;
+                typeName = "Decimal";
+                return true;
+            default:
+                varTypeTag = -1;
+                typeName = null;
+                return false;
+        }
+    }
+
+    /// <summary>
     /// VarType(x) (r-wire/expr-literal-tags, r-wire/expr-conversion-tags, r-wire/expr-error-null-values,
-    /// r-expr-1b/info-result-vartype-*, r-q3-sql/iserror-forms, r-fix-expr-sql/bigint-stored-arith): returns VT_I4 with the
-    /// inner VARIANT tag (Null=1, Integer=2, Long=3, Single=4, Double=5, Currency=6, Date=7, String=8, Boolean=11, Decimal=14,
-    /// LongLong=20).
+    /// r-expr-1b/info-result-vartype-*, r-q3-sql/iserror-forms, r-fix-expr-sql/bigint-stored-arith,
+    /// evidence/r-q129-expr-funcs/info-instr-replace-bounds-{accdb,mdb}): returns VT_I4 with the inner VARIANT tag.
     /// </summary>
     private bool EvalVarType(ref int sp, out ScalarOutcome result)
     {
@@ -670,32 +760,12 @@ public sealed unsafe partial class ExpressionEvaluator
         {
             if (slot.ExtendedDateTimeTag && slot.Value.Vt != (ushort)VarType.Null)
             {
-                // evidence/r-q49-dt2-draftprops/dt2-select-funcs-convert-dao-ado-accdb: VarType(D) fails 3071 on non-Null DATETIME2.
+                // evidence/r-q49-dt2-draftprops/dt2-select-funcs-convert-dao-ado-accdb & r-q129 ac_VarType_CDt2_nn:
+                // VarType(D) fails 3071 on non-Null DATETIME2.
                 LastFailure = ExpressionFailure.Ace(ExpressionPhase.Evaluate, AceError.ExpressionTooComplex, AceError.Describe(AceError.ExpressionTooComplex));
                 return false;
             }
-            int tag = (VarType)slot.Value.Vt switch
-            {
-                VarType.Null => 1,
-                // evidence/r-q99-ready-gate/expr-clock-default-and-find-accdb (c68b9d07f5.a1 calls 378, 418, 518, 558):
-                // stored Byte field reports 3 (Long), stored YesNo (BooleanTag=false) reports 2 (Integer), slot/host VT_BOOL reports 11;
-                // unprobed slot/parameter VT_UI1 stays NotModelled.VarTypeTag.
-                VarType.UI1 when slot.StoredFieldTag => 3,
-                VarType.Bool => slot.BooleanTag ? 11 : 2,
-                VarType.I2 => slot.BooleanTag ? 11 : 2,
-                VarType.I4 => 3,
-                VarType.I8 => 20,
-                VarType.R4 => 4,
-                VarType.R8 => 5,
-                VarType.Currency => 6,
-                VarType.Date => 7,
-                VarType.Bstr => 8,
-                VarType.Decimal => 14,
-                // r-def-expr-sql/expr-literals-numeric-suffix-radix calls 287, 294: VarType(0xFF) = 8, VarType(0x10) = 8.
-                VarType.Array | VarType.UI1 when slot.ByteLiteralTag => 8,
-                _ => -1,
-            };
-            if (tag < 0)
+            if (!TryClassifyVariantTag(in slot, out int tag, out _))
             {
                 LastFailure = ExpressionFailure.Open(ExpressionPhase.Evaluate, "NotModelled.VarTypeTag", $"VarType of {(VarType)slot.Value.Vt} is not recorded");
                 return false;
@@ -712,8 +782,8 @@ public sealed unsafe partial class ExpressionEvaluator
 
     /// <summary>
     /// TypeName(x) (r-wire/expr-literal-tags, r-wire/expr-conversion-tags, r-wire/expr-error-null-values,
-    /// r-expr-1b/info-result-vartype-*, r-q3-sql/iserror-forms, r-fix-expr-sql/bigint-stored-arith): returns VT_BSTR with
-    /// the inner VARIANT type name.
+    /// r-expr-1b/info-result-vartype-*, r-q3-sql/iserror-forms, r-fix-expr-sql/bigint-stored-arith,
+    /// evidence/r-q129-expr-funcs/info-instr-replace-bounds-{accdb,mdb}): returns VT_BSTR with the inner VARIANT type name.
     /// </summary>
     private bool EvalTypeName(ref int sp, out ScalarOutcome result)
     {
@@ -724,30 +794,18 @@ public sealed unsafe partial class ExpressionEvaluator
         {
             if (slot.ExtendedDateTimeTag && slot.Value.Vt != (ushort)VarType.Null)
             {
-                // evidence/r-q49-dt2-draftprops/dt2-select-funcs-convert-dao-ado-accdb: TypeName(D) fails 3071 on non-Null DATETIME2.
+                // evidence/r-q49-dt2-draftprops/dt2-select-funcs-convert-dao-ado-accdb & r-q129 ac_TypeName_CDt2_nn:
+                // TypeName(D) fails 3071 on non-Null DATETIME2.
                 LastFailure = ExpressionFailure.Ace(ExpressionPhase.Evaluate, AceError.ExpressionTooComplex, AceError.Describe(AceError.ExpressionTooComplex));
                 return false;
             }
-            ReadOnlySpan<char> name = (VarType)slot.Value.Vt switch
+            string? name;
+            if ((VarType)slot.Value.Vt == VarType.Empty)
             {
                 // evidence/r-access-host/generated-module (access-smoke-generated-module.a1.json call 24): TypeName(VT_EMPTY) = "Empty".
-                VarType.Empty => "Empty",
-                VarType.Null => "Null",
-                VarType.Bool => slot.BooleanTag ? "Boolean" : default,
-                VarType.I2 => slot.BooleanTag ? "Boolean" : "Integer",
-                VarType.I4 => "Long",
-                VarType.I8 => "LongLong",
-                VarType.R4 => "Single",
-                VarType.R8 => "Double",
-                VarType.Currency => "Currency",
-                VarType.Date => "Date",
-                VarType.Bstr => "String",
-                VarType.Decimal => "Decimal",
-                // r-def-expr-sql/expr-literals-numeric-suffix-radix calls 287, 294: TypeName(0xFF) = "String", TypeName(0x10) = "String".
-                VarType.Array | VarType.UI1 when slot.ByteLiteralTag => "String",
-                _ => default,
-            };
-            if (name.IsEmpty)
+                name = "Empty";
+            }
+            else if (!TryClassifyVariantTag(in slot, out _, out name) || name is null)
             {
                 LastFailure = ExpressionFailure.Open(ExpressionPhase.Evaluate, "NotModelled.TypeNameTag", $"TypeName of {(VarType)slot.Value.Vt} is not recorded");
                 return false;
@@ -1054,12 +1112,10 @@ public sealed unsafe partial class ExpressionEvaluator
             NativeVariant v = _stack[first].Value;
             if (v.Vt == (ushort)VarType.Null)
             {
-                // evidence/r-q95-ready-gate/calcvba-shared-values-format-coercion-and-errors-accdb (bf094a5daa.a1 call 115):
-                // Atn(Null) fails ACE 3464 (0x800A0D88), matching Sqr/Exp/Log/Sin/Cos/Tan.
-                result = ins.Function is ExprFunction.Sqr or ExprFunction.Exp or ExprFunction.Log
-                    or ExprFunction.Sin or ExprFunction.Cos or ExprFunction.Tan or ExprFunction.Atn
-                    ? ScalarOutcome.Fail(ScalarFailure.Ace(AceError.TypeMismatch, site, ScalarOperation.CDbl))
-                    : ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.NullArgument, site, ScalarOperation.CDbl));
+                // evidence/r-q95-ready-gate/calcvba-shared-values-format-coercion-and-errors-accdb (bf094a5daa.a1 call 115) &
+                // evidence/r-q129-expr-funcs/scalar-decimal-and-null-args-{accdb,mdb} (na_sqr, na_log, na_exp):
+                // Sqr/Exp/Log/Sin/Cos/Tan/Atn on Null all fail ACE 3464 (0x800A0D88).
+                result = ScalarOutcome.Fail(ScalarFailure.Ace(AceError.TypeMismatch, site, ScalarOperation.CDbl));
                 return true;
             }
             ScalarOutcome conv = ScalarKernel.Apply(_descriptors[d], v, _active);
@@ -1172,8 +1228,10 @@ public sealed unsafe partial class ExpressionEvaluator
 
     /// <summary>
     /// Left$, Right$, Mid$, UCase$ (r-expr-1/inv-string-functions, r-expr-1b/info-result-vartype-text-date,
-    /// evidence/r-q99-ready-gate/expr-null-args-and-val-nz-date-accdb):
-    /// Null first argument fails 3464 for all four; non-Null delegates to ScalarKernel (with Mid$ Null 2nd arg staying NullArgument).
+    /// evidence/r-q99-ready-gate/expr-null-args-and-val-nz-date-accdb,
+    /// evidence/r-q129-expr-funcs/scalar-decimal-and-null-args-{accdb,mdb}):
+    /// Null first argument fails 3464 for all four; non-Null delegates to ScalarKernel (<c>Mid$('abc', Null[, 1])</c>
+    /// fails 3464 and <c>Mid$('abc', 1, Null)</c> fails 94).
     /// </summary>
     private ScalarOutcome DollarWrapper(ref int sp, Instruction ins)
     {
@@ -1189,12 +1247,8 @@ public sealed unsafe partial class ExpressionEvaluator
                 // Left$, Right$, Mid$, and UCase$ on Null first argument all fail 3464.
                 return ScalarOutcome.Fail(ScalarFailure.Ace(AceError.TypeMismatch, _descriptors[d].Site, _descriptors[d].Operation));
             }
-            if (ins.Function == ExprFunction.MidDollar && _stack[first + 1].Value.Vt == (ushort)VarType.Null)
-            {
-                // Mid$('abc', Null[, 1]) has no retained record (fdba6a3bc4.a1 probed Mid$(Null, 1, 1) and non-$ Mid);
-                // keep non-Null 1st arg + Null start on Mid$ refused as NotModelledCase.NullArgument.
-                return ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.NullArgument, _descriptors[d].Site, ScalarOperation.Mid));
-            }
+            // evidence/r-q129-expr-funcs/scalar-decimal-and-null-args-{accdb,mdb} (na_midd_sn, na_midd_sn1, na_midd_s1n):
+            // Mid$('abc', Null[, 1]) fails 3464 and Mid$('abc', 1, Null) fails 94 via ScalarKernel.MidPart.
             return n switch
             {
                 1 => ScalarKernel.Apply(_descriptors[d], a, _active),
@@ -1321,8 +1375,9 @@ public sealed unsafe partial class ExpressionEvaluator
 
     /// <summary>
     /// LeftB(s, n) and RightB(s, n) (r-def-expr-sql/expr-bytes-instrb-rightb, r-q4-values/left-bounds, r-q4-values/bounds-2,
-    /// evidence/r-q99-ready-gate/expr-null-args-and-val-nz-date-accdb):
-    /// Null text with non-Null count gives Null; non-Null text with Null count fails 3464 (Null+Null stays NullArgument);
+    /// evidence/r-q99-ready-gate/expr-null-args-and-val-nz-date-accdb,
+    /// evidence/r-q129-expr-funcs/scalar-decimal-and-null-args-{accdb,mdb}):
+    /// Null count always fails 3464 (whether first arg is text or Null); else Null text gives Null;
     /// count converts as Long (accepting up to int.MaxValue; &lt; 0 fails 5); slices raw BSTR bytes.
     /// </summary>
     private ScalarOutcome EdgeBytes(ref int sp, Instruction ins, bool fromRight)
@@ -1337,11 +1392,10 @@ public sealed unsafe partial class ExpressionEvaluator
             NativeVariant nVal = _stack[first + 1].Value;
             if (nVal.Vt == (ushort)VarType.Null)
             {
-                // evidence/r-q99-ready-gate/expr-null-args-and-val-nz-date-accdb (fdba6a3bc4.a1 calls 32-33):
-                // LeftB('abc', Null) and RightB('abc', Null) fail 3464; unprobed LeftB/RightB(Null, Null) stay NullArgument.
-                return sVal.Vt == (ushort)VarType.Null
-                    ? ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.NullArgument, site, ScalarOperation.Left))
-                    : ScalarOutcome.Fail(ScalarFailure.Ace(AceError.TypeMismatch, site, ScalarOperation.Left));
+                // evidence/r-q99-ready-gate/expr-null-args-and-val-nz-date-accdb (fdba6a3bc4.a1 calls 32-33) &
+                // evidence/r-q129-expr-funcs/scalar-decimal-and-null-args-{accdb,mdb} (na_lb_nn, na_rb_nn):
+                // LeftB/RightB with Null count always fail 3464, whether first arg is text or Null.
+                return ScalarOutcome.Fail(ScalarFailure.Ace(AceError.TypeMismatch, site, ScalarOperation.Left));
             }
             if (sVal.Vt == (ushort)VarType.Null)
             {
@@ -1380,9 +1434,10 @@ public sealed unsafe partial class ExpressionEvaluator
 
     /// <summary>
     /// MidB(s, start[, length]) (r-def-expr-sql/expr-bytes-instrb-rightb, r-q4-values/bounds-2,
-    /// evidence/r-q99-ready-gate/expr-null-args-and-val-nz-date-accdb):
-    /// Null text with non-Null args gives Null; 3-arg non-Null text with Null start fails 3464; non-Null text/start with
-    /// Null length fails 94; unprobed Null combinations stay NullArgument; start &lt; 1 or length &lt; 0 fails 5.
+    /// evidence/r-q99-ready-gate/expr-null-args-and-val-nz-date-accdb,
+    /// evidence/r-q129-expr-funcs/scalar-decimal-and-null-args-{accdb,mdb}):
+    /// Null start always fails 3464 regardless of first/third arg Nullness or arity; else Null text (including
+    /// <c>MidB(Null, 1, Null)</c>) gives Null; else Null length fails 94; start &lt; 1 or length &lt; 0 fails 5.
     /// </summary>
     private ScalarOutcome MidBytes(ref int sp, Instruction ins)
     {
@@ -1396,25 +1451,22 @@ public sealed unsafe partial class ExpressionEvaluator
             NativeVariant startVal = _stack[first + 1].Value;
             if (startVal.Vt == (ushort)VarType.Null)
             {
-                // evidence/r-q99-ready-gate/expr-null-args-and-val-nz-date-accdb (fdba6a3bc4.a1 call 35):
-                // MidB('abc', Null, 1) fails 3464; unprobed MidB(Null, Null, ...) and MidB(..., Null, Null) stay NullArgument.
-                if (sVal.Vt != (ushort)VarType.Null && n == 3 && _stack[first + 2].Value.Vt != (ushort)VarType.Null)
-                {
-                    return ScalarOutcome.Fail(ScalarFailure.Ace(AceError.TypeMismatch, site, ScalarOperation.Mid));
-                }
-                return ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.NullArgument, site, ScalarOperation.Mid));
+                // evidence/r-q99-ready-gate/expr-null-args-and-val-nz-date-accdb (fdba6a3bc4.a1 call 35) &
+                // evidence/r-q129-expr-funcs/scalar-decimal-and-null-args-{accdb,mdb} (na_mb_nn, na_mb_nn1, na_mb_ann, na_mb_an):
+                // MidB with Null start always fails 3464 regardless of first/third arg Nullness or arity.
+                return ScalarOutcome.Fail(ScalarFailure.Ace(AceError.TypeMismatch, site, ScalarOperation.Mid));
+            }
+            if (sVal.Vt == (ushort)VarType.Null)
+            {
+                // evidence/r-q129-expr-funcs/scalar-decimal-and-null-args-{accdb,mdb} (na_mb_n1n):
+                // MidB(Null, 1, Null) short-circuits on Null first argument to VT_NULL (matching Mid).
+                return ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.Null });
             }
             if (n == 3 && _stack[first + 2].Value.Vt == (ushort)VarType.Null)
             {
                 // evidence/r-q99-ready-gate/expr-null-args-and-val-nz-date-accdb (fdba6a3bc4.a1 call 34):
-                // MidB('abc', 1, Null) fails 94 (Invalid use of Null); unprobed MidB(Null, 1, Null) stays NullArgument.
-                return sVal.Vt == (ushort)VarType.Null
-                    ? ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.NullArgument, site, ScalarOperation.Mid))
-                    : ScalarOutcome.Fail(ScalarFailure.Ace(AceError.InvalidUseOfNull, site, ScalarOperation.Mid));
-            }
-            if (sVal.Vt == (ushort)VarType.Null)
-            {
-                return ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.Null });
+                // MidB('abc', 1, Null) fails 94 (Invalid use of Null).
+                return ScalarOutcome.Fail(ScalarFailure.Ace(AceError.InvalidUseOfNull, site, ScalarOperation.Mid));
             }
             ScalarOutcome stConv = ScalarKernel.Apply(_descriptors[d + 1], startVal, _active);
             if (!stConv.Succeeded)
@@ -1476,9 +1528,12 @@ public sealed unsafe partial class ExpressionEvaluator
     }
 
     /// <summary>
-    /// InStrB([start,] string1, string2[, compare]) (r-def-expr-sql/expr-bytes-instrb-rightb):
-    /// raw UTF-16LE byte search for compare 0 and 1 (other compare values named NotModelledCase.TextCompareMode);
-    /// start &lt;= 0 fails 5; Null string1/string2 yields Null; returns 1-based byte offset as VT_I4 (0 when absent).
+    /// InStrB([start,] string1, string2[, compare]) (r-def-expr-sql/expr-bytes-instrb-rightb,
+    /// evidence/r-q129-expr-funcs/info-instr-replace-bounds-{accdb,mdb},
+    /// evidence/r-q129-expr-funcs/scalar-decimal-and-null-args-{accdb,mdb}):
+    /// Null compare fails 3464 (before start/string Null checks); Null start fails 94 (even when string1/string2 is Null);
+    /// start &lt;= 0 fails 5; validates compare as Long and performs raw UTF-16LE byte search regardless of compare value;
+    /// Null string1/string2 yields Null; returns 1-based byte offset as VT_I4 (0 when absent).
     /// </summary>
     private ScalarOutcome InStrB(ref int sp, Instruction ins)
     {
@@ -1490,19 +1545,23 @@ public sealed unsafe partial class ExpressionEvaluator
         {
             int start = 1;
             int s1Slot = first, s2Slot = first + 1;
+            if (n == 4 && _stack[first + 3].Value.Vt == (ushort)VarType.Null)
+            {
+                // evidence/r-q99-ready-gate/expr-null-args-and-val-nz-date-accdb (fdba6a3bc4.a1 call 39) &
+                // evidence/r-q129-expr-funcs/info-instr-replace-bounds-{accdb,mdb} (ib_n1_cmpn) &
+                // evidence/r-q129-expr-funcs/scalar-decimal-and-null-args-{accdb,mdb} (na_ib_n0n3):
+                // Null compare in InStrB always fails 3464 (even when start or string1/string2 is also Null).
+                return ScalarOutcome.Fail(ScalarFailure.Ace(AceError.TypeMismatch, site, ScalarOperation.Mid));
+            }
             if (n >= 3)
             {
                 NativeVariant stVal = _stack[first].Value;
                 if (stVal.Vt == (ushort)VarType.Null)
                 {
-                    // evidence/r-q99-ready-gate/expr-null-args-and-val-nz-date-accdb (fdba6a3bc4.a1 call 38):
-                    // InStrB(Null, 'a', 'a') fails 94 (Invalid use of Null); unprobed Null+Null combinations stay NullArgument.
-                    if (_stack[first + 1].Value.Vt == (ushort)VarType.Null
-                        || _stack[first + 2].Value.Vt == (ushort)VarType.Null
-                        || (n == 4 && _stack[first + 3].Value.Vt == (ushort)VarType.Null))
-                    {
-                        return ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.NullArgument, site, ScalarOperation.Mid));
-                    }
+                    // evidence/r-q99-ready-gate/expr-null-args-and-val-nz-date-accdb (fdba6a3bc4.a1 call 38),
+                    // evidence/r-q129-expr-funcs/info-instr-replace-bounds-{accdb,mdb} (ib_n0_n1), &
+                    // evidence/r-q129-expr-funcs/scalar-decimal-and-null-args-{accdb,mdb} (na_ib_n0n2):
+                    // Null start in InStrB fails 94 (Invalid use of Null) even when string1 or string2 is Null.
                     return ScalarOutcome.Fail(ScalarFailure.Ace(AceError.InvalidUseOfNull, site, ScalarOperation.Mid));
                 }
                 ScalarOutcome st = ScalarKernel.Apply(_descriptors[d], stVal, _active);
@@ -1520,26 +1579,12 @@ public sealed unsafe partial class ExpressionEvaluator
             }
             if (n == 4)
             {
-                NativeVariant cmVal = _stack[first + 3].Value;
-                if (cmVal.Vt == (ushort)VarType.Null)
-                {
-                    // evidence/r-q99-ready-gate/expr-null-args-and-val-nz-date-accdb (fdba6a3bc4.a1 call 39):
-                    // InStrB(1, 'a', 'a', Null) fails 3464 (Data type mismatch); unprobed Null string1/string2 stays NullArgument.
-                    if (_stack[s1Slot].Value.Vt == (ushort)VarType.Null || _stack[s2Slot].Value.Vt == (ushort)VarType.Null)
-                    {
-                        return ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.NullArgument, site, ScalarOperation.Mid));
-                    }
-                    return ScalarOutcome.Fail(ScalarFailure.Ace(AceError.TypeMismatch, site, ScalarOperation.Mid));
-                }
-                ScalarOutcome cm = ScalarKernel.Apply(_descriptors[d + 3], cmVal, _active);
+                // evidence/r-q129-expr-funcs/info-instr-replace-bounds-{accdb,mdb} (ib_cmp2, ib_cmp3, ib_cmpm1):
+                // InStrB validates compare as Long and performs raw binary byte search regardless of compare value (-1, 0, 1, 2, 3...).
+                ScalarOutcome cm = ScalarKernel.Apply(_descriptors[d + 3], _stack[first + 3].Value, _active);
                 if (!cm.Succeeded)
                 {
                     return cm;
-                }
-                int compare = (int)cm.Value.Int64;
-                if (compare is not (0 or 1))
-                {
-                    return ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.TextCompareMode, site, ScalarOperation.Mid));
                 }
             }
             NativeVariant v1 = _stack[s1Slot].Value;
@@ -1713,19 +1758,20 @@ public sealed unsafe partial class ExpressionEvaluator
         result = default;
         try
         {
-            if (_stack[first].ExtendedDateTimeTag)
+            NativeVariant v = _stack[first].Value;
+            if (_stack[first].ExtendedDateTimeTag && v.Vt != (ushort)VarType.Null)
             {
-                LastFailure = ExpressionFailure.Open(
-                    ExpressionPhase.Evaluate,
-                    "NotModelled.ExtendedDateTimeIsNumeric",
-                    "IsNumeric on DATETIME2 is not recorded");
+                // evidence/r-q129-expr-funcs/info-instr-replace-bounds-accdb (ac_IsNumeric_CDt2_nn, ac_IsNumeric_CDt2_n):
+                // IsNumeric(CDt2) fails 3071 on non-Null DATETIME2 and returns 0 on Null DATETIME2.
+                LastFailure = ExpressionFailure.Ace(ExpressionPhase.Evaluate, AceError.ExpressionTooComplex, AceError.Describe(AceError.ExpressionTooComplex));
                 return false;
             }
-            NativeVariant v = _stack[first].Value;
             bool ok;
             switch ((VarType)v.Vt)
             {
-                case VarType.Null or VarType.Date:
+                case VarType.Null or VarType.Date or (VarType.Array | VarType.UI1):
+                    // evidence/r-q129-expr-funcs/info-instr-replace-bounds-{accdb,mdb} (vt_CBin, vt_CLongBin, ex_lit_hex, rs_p_bin_in, rs_p_lbin_in):
+                    // Binary, LongBinary, 0x... literals, and BINARY/LONGBINARY parameters return 0.
                     ok = false;
                     break;
                 case VarType.UI1 or VarType.I2 or VarType.I4 or VarType.I8 or VarType.R4 or VarType.R8 or VarType.Currency or VarType.Decimal or VarType.Bool:
@@ -1733,6 +1779,11 @@ public sealed unsafe partial class ExpressionEvaluator
                     break;
                 case VarType.Bstr:
                     {
+                        if (_stack[first].GuidTag)
+                        {
+                            ok = false;
+                            break;
+                        }
                         ScalarOutcome conv = ScalarKernel.Apply(_descriptors[d], v, _active);
                         if (!conv.Succeeded && conv.Failure.Kind == ScalarFailureKind.NotModelled)
                         {
@@ -1756,8 +1807,9 @@ public sealed unsafe partial class ExpressionEvaluator
     }
 
     /// <summary>
-    /// IsDate(x) (r-expr-1b/info-isnumeric-isdate-forms, r-expr-1/inv-date-and-info, r-expr-1b/null-propagation-functions):
-    /// returns VT_I2 -1/0 with inner BooleanTag=true; Date is -1; Null and numeric/Bool types are 0;
+    /// IsDate(x) (r-expr-1b/info-isnumeric-isdate-forms, r-expr-1/inv-date-and-info, r-expr-1b/null-propagation-functions,
+    /// evidence/r-q129-expr-funcs/info-instr-replace-bounds-{accdb,mdb}):
+    /// returns VT_I2 -1/0 with inner BooleanTag=true; Date is -1; Null, numeric, Bool, Binary, and GUID types are 0;
     /// text is 0 if it parses as a plain number (CDbl succeeds: '45000', '2000' are not dates), else -1 iff CDate succeeds
     /// (NotModelled from CDbl/CDate is propagated); unrecorded operand tags are refused by name.
     /// </summary>
@@ -1771,7 +1823,8 @@ public sealed unsafe partial class ExpressionEvaluator
             NativeVariant v = _stack[first].Value;
             if (_stack[first].ExtendedDateTimeTag && v.Vt != (ushort)VarType.Null)
             {
-                // evidence/r-q49-dt2-draftprops/dt2-select-funcs-convert-dao-ado-accdb: IsDate(D) fails 3071 on non-Null DATETIME2.
+                // evidence/r-q49-dt2-draftprops/dt2-select-funcs-convert-dao-ado-accdb & r-q129 ac_IsDate_CDt2_nn:
+                // IsDate(D) fails 3071 on non-Null DATETIME2.
                 LastFailure = ExpressionFailure.Ace(ExpressionPhase.Evaluate, AceError.ExpressionTooComplex, AceError.Describe(AceError.ExpressionTooComplex));
                 return false;
             }
@@ -1781,11 +1834,19 @@ public sealed unsafe partial class ExpressionEvaluator
                 case VarType.Date:
                     ok = true;
                     break;
-                case VarType.Null or VarType.UI1 or VarType.I2 or VarType.I4 or VarType.I8 or VarType.R4 or VarType.R8 or VarType.Currency or VarType.Decimal or VarType.Bool:
+                case VarType.Null or VarType.UI1 or VarType.I2 or VarType.I4 or VarType.I8 or VarType.R4 or VarType.R8
+                    or VarType.Currency or VarType.Decimal or VarType.Bool or (VarType.Array | VarType.UI1):
+                    // evidence/r-q129-expr-funcs/info-instr-replace-bounds-{accdb,mdb} (vt_CBin, vt_CLongBin, ex_lit_hex, rs_p_bin_id, rs_p_lbin_id):
+                    // Binary, LongBinary, 0x... literals, and BINARY/LONGBINARY parameters return 0.
                     ok = false;
                     break;
                 case VarType.Bstr:
                     {
+                        if (_stack[first].GuidTag)
+                        {
+                            ok = false;
+                            break;
+                        }
                         ScalarOutcome num = ScalarKernel.Apply(_descriptors[d], v, _active);
                         if (!num.Succeeded && num.Failure.Kind == ScalarFailureKind.NotModelled)
                         {

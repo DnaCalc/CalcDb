@@ -123,12 +123,15 @@ public sealed class Wave164BitExactExprAndNotModelledTests
             Assert.Equal(3072, ff.Number);
             Assert.Equal(ExpressionMessages.UnknownFunction, ff.Message);
         }
-        // Negative boundary (Entry 101): unprobed DefaultValue & ValidationRule stay NotModelled.Function.
-        foreach (ExpressionContext unprobedCtx in new[] { DefaultContext, ValidationContext })
+        // evidence/r-q129-expr-funcs/func-availability-contexts-{accdb,mdb} (vr_*/dv_* ColumnHistory, COALESCE, UPPER, TotallyUnknownFn):
+        // unknown functions in DefaultValue and ValidationRule fail ACE 3388.
+        foreach (ExpressionContext ruleOrDefaultCtx in new[] { DefaultContext, ValidationContext })
         {
-            using BoundExpression? u = BoundExpression.Compile(expr, Schema, unprobedCtx, out ExpressionFailure? uf);
+            using BoundExpression? u = BoundExpression.Compile(expr, Schema, ruleOrDefaultCtx, out ExpressionFailure? uf);
             Assert.Null(u);
-            Assert.Equal("NotModelled.Function", uf?.NotModelled);
+            Assert.NotNull(uf);
+            Assert.False(uf!.IsNotModelled);
+            Assert.Equal(3388, uf.Number);
         }
     }
 
@@ -178,11 +181,15 @@ public sealed class Wave164BitExactExprAndNotModelledTests
             Assert.Null(cdec1);
             Assert.Equal(3075, cdec1Fail?.Number);
         }
-        foreach (ExpressionContext unprobed in new[] { DefaultContext, ValidationContext })
+        // evidence/r-q129-expr-funcs/func-availability-contexts-{accdb,mdb} (vr_cdec2, dv_cdec2):
+        // 2-arg CDec is also admitted in DefaultValue and ValidationRule and evaluates to VT_I4 0.
+        foreach (ExpressionContext ruleOrDefaultCtx in new[] { DefaultContext, ValidationContext })
         {
-            using BoundExpression? u = BoundExpression.Compile("CDec(1.234, 2)", Schema, unprobed, out ExpressionFailure? uf);
-            Assert.Null(u);
-            Assert.Equal("NotModelled.Function", uf?.NotModelled);
+            using BoundExpression? u = BoundExpression.Compile("CDec(1.234, 2)", Schema, ruleOrDefaultCtx, out ExpressionFailure? uf);
+            Assert.Null(uf);
+            Assert.NotNull(u);
+            Assert.True(u!.Evaluate(EmptyRow.Instance), u.LastFailure?.ToString());
+            Assert.Equal(0L, u.Value.Int64);
         }
     }
 
@@ -239,11 +246,15 @@ public sealed class Wave164BitExactExprAndNotModelledTests
             Assert.False(byteDate!.Sample(out _, out string? ovfErr));
             Assert.Contains("Overflow", ovfErr, StringComparison.Ordinal);
         }
+        // evidence/r-q129-expr-funcs/func-availability-contexts-{accdb,mdb} (clk_bin_date):
+        // Binary admits Date() default binding and samples 8 little-endian OA Date bytes.
         ColumnDescriptor binCol = intCol with { Name = "VBin", TypeCode = NativeTypes.Binary, Length = 8 };
-        using (IFieldDefault? badBin = binder.BindDefault(table, binCol, "Date()", out string? binErr))
+        using (IFieldDefault? okBin = binder.BindDefault(table, binCol, "Date()", out string? binErr))
         {
-            Assert.Null(badBin);
-            Assert.StartsWith("NotModelled.Function:", binErr, StringComparison.Ordinal);
+            Assert.Null(binErr);
+            Assert.NotNull(okBin);
+            Assert.True(okBin!.Sample(out NativeVariant bv, out string? sErr), sErr);
+            Assert.Equal((ushort)(VarType.Array | VarType.UI1), bv.Vt);
         }
 
         // Field ValidationRule: <=Date(), <=Now(), <=Time() Or >=#00:00:00#

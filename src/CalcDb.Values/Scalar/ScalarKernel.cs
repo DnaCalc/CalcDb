@@ -121,26 +121,9 @@ public static unsafe partial class ScalarKernel
             return refusedRight;
         }
         VarType ta = Tag(a), tb = Tag(b);
-        bool scaled = d.Operation <= ScalarOperation.Divide;
-        if (scaled && ((ta == VarType.Decimal && !d.First.Origin.IsComputed()) || (tb == VarType.Decimal && !d.Second.Origin.IsComputed()))
-            && !IsAdmittedStoredDecimalArithmetic(d, a, b, ta, tb))
-        {
-            return Open(d, NotModelledCase.StoredDecimalArithmetic);
-        }
-        if ((ta == VarType.I8 && tb == VarType.Decimal) || (ta == VarType.Decimal && tb == VarType.I8))
-        {
-            // evidence/r-fix-expr-sql/bigint-stored-arith (39720af343.a1 calls 639..655, 999..1015, 1359..1375, 1719..1735) &
-            // evidence/r-expr-1/b-integer-widening (f50cf473da.a1 calls 349..378): BigInt + DecimalLiteral evaluates via
-            // oleaut32 VarAdd to exact VT_DECIMAL (VarType = 14); other operators or stored DECIMAL + BIGINT stay refused.
-            bool admittedBigIntPlusDecimalLiteral = d.Operation == ScalarOperation.Add
-                && ta == VarType.I8
-                && d.First.Origin != OperandOrigin.Parameter
-                && d.Second.Origin == OperandOrigin.Literal;
-            if (!admittedBigIntPlusDecimalLiteral)
-            {
-                return Open(d, NotModelledCase.BigIntWithDecimal);
-            }
-        }
+        // evidence/r-q129-expr-funcs/scalar-decimal-and-null-args-{accdb,mdb}: stored Decimal arithmetic (+, -, *, /, \, Mod, ^)
+        // against Decimal, Byte, Int, Long, Single, Double, Currency, Boolean, Date, numeric Text, Null, parameters, overflow
+        // Decimal(28,0), and ACCDB BigInt all evaluate through oleaut32 Var* (inner VarType = 14 for +,-,*,/; 3 for \,Mod; 5 for ^).
         NativeVariant r = default;
         int hr = d.Operation switch
         {
@@ -170,59 +153,6 @@ public static unsafe partial class ScalarKernel
         // (or always for '/'), so inner VarType(...) sees 5 (Double) while SQL projection to Field.Type = 16 converts
         // back to VT_I8 and raises 6 (Overflow) when out of 64-bit range (SelectCursor.TryProjectValue).
         return ScalarOutcome.Of(r);
-    }
-
-    private static unsafe bool IsAdmittedStoredDecimalArithmetic(in ScalarDescriptor d, NativeVariant* a, NativeVariant* b, VarType ta, VarType tb)
-    {
-        bool firstStored = ta == VarType.Decimal && !d.First.Origin.IsComputed();
-        bool secondStored = tb == VarType.Decimal && !d.Second.Origin.IsComputed();
-        if ((firstStored && d.First.Origin != OperandOrigin.Field)
-            || (secondStored && d.Second.Origin != OperandOrigin.Field))
-        {
-            return false;
-        }
-        if (firstStored && secondStored)
-        {
-            // fields-meta-decimal-expressions (N + N), create-fdec-dao-put & create-fdec-sql-literal (FDecS + FDecS),
-            // dec-scale-compare (c + c, a + b, a * b, a - b).
-            if (!OwnedVariant.TryReadDecimal(*a, out DecimalValue decA, out _)
-                || !OwnedVariant.TryReadDecimal(*b, out DecimalValue decB, out _))
-            {
-                return false;
-            }
-            byte sa = decA.Scale;
-            byte sb = decB.Scale;
-            bool mismatchedPair = (sa == 4 && sb == 20) || (sa == 20 && sb == 4);
-            return d.Operation switch
-            {
-                ScalarOperation.Add => sa == sb || mismatchedPair,
-                ScalarOperation.Subtract or ScalarOperation.Multiply => mismatchedPair,
-                _ => false,
-            };
-        }
-        VarType other = firstStored ? tb : ta;
-        if (other == VarType.Null)
-        {
-            return d.Operation switch
-            {
-                ScalarOperation.Add => firstStored || d.First.Declared is VarType.Currency or VarType.R8,
-                ScalarOperation.Multiply or ScalarOperation.Divide => firstStored,
-                _ => false,
-            };
-        }
-        return d.Operation switch
-        {
-            // fields-meta-decimal-expressions (N + 1), create-fdec-dao-put & create-fdec-sql-literal (FDecS + 1, FDecI + 1),
-            // dec-fixed-point-fidelity (M + 0, M + C, M + D), dec-mixed-precedence (M + L, M + C, C + M, M + D, D + M).
-            ScalarOperation.Add => (firstStored && other == VarType.I4) || other is VarType.Currency or VarType.R8,
-            // fields-meta-decimal-expressions (N * 1.5), create-fdec-dao-put & create-fdec-sql-literal (FDecS * 3, FDecI * 2),
-            // dec-fixed-point-fidelity (M * 1, M * C), dec-mixed-precedence (M * L), dec-scale-compare (c * 1).
-            ScalarOperation.Multiply => firstStored && (other is VarType.I4 or VarType.Currency || (other == VarType.Decimal && d.Second.Origin == OperandOrigin.Literal)),
-            // fields-meta-decimal-expressions (N / 2), create-fdec-dao-put & create-fdec-sql-literal (FDecS / 3, FDecI / 7),
-            // dec-fixed-point-fidelity (M / 1).
-            ScalarOperation.Divide => firstStored && other == VarType.I4,
-            _ => false,
-        };
     }
 
     /// <summary>
@@ -330,26 +260,29 @@ public static unsafe partial class ScalarKernel
     /// = &lt;&gt; &lt; &lt;= &gt; &gt;= (qualified.md "text against number comparison", "Boolean comparisons by operand origin and operator";
     /// cmp-cross-types, r-q43-schema-lval-index/bool-cmp-*): VT_I2 -1 or 0, or Null when an operand is Null.
     /// <list type="bullet">
-    /// <item>Stored <c>YESNO</c> column (<c>OperandOrigin.Field</c>): compares numerically as -1/0 against numbers; always fails
-    /// 3464 against text (all 6 operators); vs Date/Time stays refused by name (<see cref="NotModelledCase.BooleanComparison"/>).</item>
+    /// <item>Stored <c>YESNO</c> column (<c>OperandOrigin.Field</c>), <c>BIT</c> parameter, and derived Boolean: compare
+    /// numerically as -1/0 against Booleans, numbers, and Date/Time; always fail 3464 against text (all 6 operators)
+    /// (<c>r-q129</c> <c>bf_*</c>, <c>bp_*</c>, <c>bd_*</c>).</item>
     /// <item><c>True</c>/<c>False</c> literal with <c>=</c>/<c>&lt;&gt;</c>: coerces the other non-Null operand by SQL predicate
-    /// truthiness (<c>0</c>, <c>#12/30/1899#</c>, <c>'0'</c> are False; other numbers, dates, and strings including <c>''</c>,
-    /// <c>'False'</c>, <c>'x'</c>, <c>' '</c> are True; unrecorded zero-like text spellings such as <c>'0.0'</c> stay named),
-    /// symmetric in operand order.</item>
+    /// truthiness (<c>0</c>, <c>#12/30/1899#</c>, exact <c>'0'</c> are False; other numbers, dates, and strings including <c>''</c>,
+    /// <c>'00'</c>, <c>'0.0'</c>, <c>' 0 '</c>, <c>'-0'</c>, <c>'False'</c>, <c>'x'</c>, <c>' '</c> are True;
+    /// <c>r-q129</c> <c>bl_eq_*</c>), symmetric in operand order.</item>
     /// <item><c>True</c>/<c>False</c> literal with <c>&lt;</c>/<c>&lt;=</c>/<c>&gt;</c>/<c>&gt;=</c>: compares numerically as -1/0
     /// against Boolean/number/date; against text, <c>True</c> fails 3464 in both orders while <c>False</c> compares as <c>"0"</c>
     /// in Database (General) collation.</item>
     /// <item>Computed <c>VT_I2</c> Boolean expression (<c>(1=1)</c>, <c>(S &lt;&gt; 'a')</c>, <c>CBool(…)</c>): compares numerically
-    /// -1/0 against numbers; against text (all 6 operators) stringifies to <c>"-1"</c>/<c>"0"</c> and compares in Database (General)
-    /// collation; vs Date/Time stays named. <c>CInt(-1) = '-1'</c> and <c>CInt(0) = '0'</c> (<c>bool-cmp-text-disc-accdb</c> calls 105, 109)
-    /// stringify the same way while plain integer literals (<c>0 = '0'</c>, <c>-1 &lt; 'a'</c>) fail 3464.</item>
+    /// -1/0 against Booleans, numbers, and Date/Time; against text (all 6 operators) stringifies to <c>"-1"</c>/<c>"0"</c> and
+    /// compares in Database (General) collation (<c>r-q129</c> <c>bc_*</c>). <c>CInt(…)</c> against text (<c>bool-cmp-text-disc-accdb</c>
+    /// calls 105, 109; <c>r-q129</c> <c>ci_*</c>) stringifies its Int16 value and compares in Database (General) collation across
+    /// all 6 operators while plain integer literals (<c>0 = '0'</c>, <c>-1 &lt; 'a'</c>) fail 3464.</item>
     /// </list>
-    /// Two texts compare under the context's mode; a number against text fails 3464; a date literal or computed date against
-    /// text compares as less than any text (<c>#2024-03-05# = '2024-03-05'</c> is 0, <c>&lt; 'abc'</c> is -1), while a stored Date
-    /// field against text fails 3464 (Find <c>D = '1/15/2020'</c>, r-cursor-1b/find-date-forms). Numbers compare through VarCmp,
-    /// except Single/Double against Decimal: ACE converts the floating operand to Decimal (<c>VarDecFromR4</c>/<c>VarDecFromR8</c>)
-    /// and compares as Decimal, falling back to Double (<c>VarR8FromDec</c>) on Decimal overflow
-    /// (<c>r-q86-ready-gate/multi-dot-numeric-and-float-decimal-compare-accdb</c>, <c>r-expr-1b/num-sqr-exp-log-trig</c>).
+    /// Two texts compare under the context's mode; a number against text fails 3464; a date literal, expression, or function result
+    /// against text stringifies the Date under <c>c.Lcid</c> and compares both strings via <see cref="TextOrder"/>
+    /// (<c>r-q129</c> <c>dt_lit_*</c>, <c>dt_fn_*</c>), while a stored, parameter, or derived Date against text fails 3464
+    /// (Find <c>D = '1/15/2020'</c>, <c>r-cursor-1b/find-date-forms</c>; <c>r-q129</c> <c>dt_fld_*</c>, <c>dt_par_*</c>, <c>dt_der_*</c>).
+    /// Numbers compare through VarCmp, except Single/Double against Decimal: ACE converts the floating operand to Decimal
+    /// (<c>VarDecFromR4</c>/<c>VarDecFromR8</c>) and compares as Decimal, falling back to Double (<c>VarR8FromDec</c>) on Decimal
+    /// overflow (<c>r-q86-ready-gate/multi-dot-numeric-and-float-decimal-compare-accdb</c>, <c>r-expr-1b/num-sqr-exp-log-trig</c>).
     /// </summary>
     private static ScalarOutcome Compare(in ScalarDescriptor d, NativeVariant* a, NativeVariant* b, ExpressionContext c)
     {
@@ -376,10 +309,8 @@ public static unsafe partial class ScalarKernel
             }
             if (originA != BooleanOrigin.None && originB != BooleanOrigin.None)
             {
-                if (!IsAdmittedBooleanPair(d.Operation, originA, originB))
-                {
-                    return Open(d, NotModelledCase.BooleanComparison);
-                }
+                // evidence/r-q129-expr-funcs/scalar-bool-date-coercions-{accdb,mdb} (bp_lt_fld, bp_eq_pb, bd_bool):
+                // all Boolean-to-Boolean comparisons across StoredField, Literal, Computed, Parameter, and Derived compare numerically (-1/0).
                 return CompareNumeric(d, a, b, c);
             }
             return CompareMixedBoolean(d, a, b, ta, tb, originA, originB, c);
@@ -401,29 +332,45 @@ public static unsafe partial class ScalarKernel
             VarType number = textLeft ? tb : ta;
             if (number == VarType.I2 && otherContract == OperandContract.CIntFunctionResult)
             {
-                // r-q43-schema-lval-index/bool-cmp-text-disc-accdb calls 105, 109: CInt(-1) = '-1' and CInt(0) = '0'
-                // stringify to "-1"/"0" and compare in Database (General) collation. Other CInt values or operators
-                // against text have no retained record and stay refused by name rather than guessing 3464.
+                // r-q43-schema-lval-index/bool-cmp-text-disc-accdb calls 105, 109 &
+                // evidence/r-q129-expr-funcs/scalar-bool-date-coercions-{accdb,mdb} (ci_m1_ne, ci_m1_lt, ci_0_gt, ci_5_eq, ci_5_lt):
+                // CInt(...) against text stringifies the Int16 value and compares in Database (General) collation across all 6 operators.
                 short val = *(short*)&other->Int64;
-                if (d.Operation == ScalarOperation.Equal && val is -1 or 0)
-                {
-                    return CompareStringifiedBoolean(d, val == -1 ? "-1" : "0", textOp, boolIsLeft: !textLeft, c);
-                }
-                return Open(d, NotModelledCase.BooleanComparison);
+                Span<char> numBuf = stackalloc char[8];
+                val.TryFormat(numBuf, out int written, provider: System.Globalization.CultureInfo.InvariantCulture);
+                return CompareStringifiedBoolean(d, numBuf[..written], textOp, boolIsLeft: !textLeft, c);
             }
             if (number != VarType.Date)
             {
                 return Fail(d, AceError.TypeMismatch);
             }
-            if (otherContract.Origin == OperandOrigin.Field)
+            if (otherContract.Origin is OperandOrigin.Field or OperandOrigin.Parameter or OperandOrigin.Derived)
             {
+                // r-cursor-1b/find-date-forms & evidence/r-q129-expr-funcs/scalar-bool-date-coercions-{accdb,mdb}
+                // (dt_fld_*, dt_col_fld_eq, dt_w_*, dt_der_*, dt_par_*): stored, parameter, and derived Date against text fail 3464.
                 return Fail(d, AceError.TypeMismatch);
             }
-            if (otherContract.Origin is OperandOrigin.Parameter or OperandOrigin.FunctionResult or OperandOrigin.Derived)
+            // r-expr-1b/cmp-cross-types (#79, #83, #87) & evidence/r-q129-expr-funcs/scalar-bool-date-coercions-{accdb,mdb}
+            // (dt_lit_iso, dt_lit_col, dt_fn_cdate, dt_fn_ser, dt_fn_col): Date literal, expression, or function result against
+            // text stringifies the Date under c.Lcid and compares both strings via TextOrder.
+            NativeVariant dateText = default;
+            try
             {
-                return Open(d, NotModelledCase.DateAgainstText);
+                if (TextOf(d, other, c, &dateText) is { } refusedDateText)
+                {
+                    return refusedDateText;
+                }
+                NativeVariant* leftText = textLeft ? textOp : &dateText;
+                NativeVariant* rightText = textLeft ? &dateText : textOp;
+                if (TextOrder(d, leftText, rightText, c, out order) is { } open)
+                {
+                    return open;
+                }
             }
-            order = ta == VarType.Date ? -1 : 1;
+            finally
+            {
+                OleAut.VariantClear(&dateText);
+            }
         }
         else
         {
@@ -446,26 +393,6 @@ public static unsafe partial class ScalarKernel
         Parameter,
         Derived,
         InvalidRuntimeTag,
-    }
-
-    private static bool IsAdmittedBooleanPair(ScalarOperation op, BooleanOrigin a, BooleanOrigin b)
-    {
-        if (a == BooleanOrigin.Derived || b == BooleanOrigin.Derived)
-        {
-            return false;
-        }
-        if (a == BooleanOrigin.Parameter || b == BooleanOrigin.Parameter)
-        {
-            // Recorded in r-oledb-odbc (Y = pY), r-q75 (Active = pFlag), and BooleanComparisonSqlTests (pY = True):
-            // equality/inequality of a Bit parameter against a stored YESNO field or Boolean literal.
-            if (op is not (ScalarOperation.Equal or ScalarOperation.NotEqual))
-            {
-                return false;
-            }
-            BooleanOrigin other = a == BooleanOrigin.Parameter ? b : a;
-            return other is BooleanOrigin.StoredField or BooleanOrigin.Literal;
-        }
-        return true;
     }
 
     private static BooleanOrigin ClassifyBoolean(VarType tag, OperandContract contract)
@@ -510,10 +437,12 @@ public static unsafe partial class ScalarKernel
         switch (origin)
         {
             case BooleanOrigin.StoredField:
-                // r-q43-schema-lval-index/bool-cmp-origin-accdb: stored YESNO fails 3464 against text (all 6 ops) and
-                // compares numerically -1/0 against numbers.
-                // evidence/r-q103-ready-gate/expr-textcompare-boolcmp-and-functions-accdb (fff30e6a54.a1 calls 159-160 bc_dt,
-                // 187-188 bc_w4): stored YESNO also compares numerically -1/0 against DateTime across all 6 operators.
+            case BooleanOrigin.Parameter:
+            case BooleanOrigin.Derived:
+                // r-q43-schema-lval-index/bool-cmp-origin-accdb, r-q103-ready-gate/expr-textcompare-boolcmp-and-functions-accdb,
+                // & evidence/r-q129-expr-funcs/scalar-bool-date-coercions-{accdb,mdb} (bf_*, bp_*, bd_*):
+                // stored YESNO, BIT parameter, and derived Boolean fail 3464 against text (all 6 ops) and
+                // compare numerically -1/0 against numbers and DateTime across all 6 operators.
                 if (otherTag == VarType.Bstr)
                 {
                     return Fail(d, AceError.TypeMismatch);
@@ -524,14 +453,12 @@ public static unsafe partial class ScalarKernel
                 if (d.Operation is ScalarOperation.Equal or ScalarOperation.NotEqual)
                 {
                     // r-q43-schema-lval-index/bool-cmp-eq-ne-accdb, r-q43-schema-lval-index/bool-cmp-eq-ne-mdb,
-                    // r-q43-schema-lval-index/bool-cmp-text-disc-accdb call 125, r-expr-1b/cmp-cross-types:
+                    // r-q43-schema-lval-index/bool-cmp-text-disc-accdb call 125, r-expr-1b/cmp-cross-types,
+                    // & evidence/r-q129-expr-funcs/scalar-bool-date-coercions-{accdb,mdb} (bl_eq_*):
                     // True/False literal with = / <> coerces non-Null operand by SQL predicate truthiness
-                    // (0, #12/30/1899#, '0' -> False; all other numbers, dates, and strings including '',
-                    // 'False', 'x', ' ' -> True), symmetric in operand order.
-                    if (PredicateTruth(d, otherOp, otherTag, c, out bool otherTruth) is { } openTruth)
-                    {
-                        return openTruth;
-                    }
+                    // (0, #12/30/1899#, exact '0' -> False; all other numbers, dates, and strings including '',
+                    // '00', '0.0', ' 0 ', '-0', 'False', 'x', ' ' -> True), symmetric in operand order.
+                    PredicateTruth(otherOp, otherTag, out bool otherTruth);
                     return Boolean(d.Operation == ScalarOperation.Equal ? boolVal == otherTruth : boolVal != otherTruth);
                 }
                 // r-q43-schema-lval-index/bool-cmp-order-accdb, r-q43-schema-lval-index/bool-cmp-order-mdb,
@@ -547,21 +474,17 @@ public static unsafe partial class ScalarKernel
                 return CompareNumeric(d, a, b, c);
 
             case BooleanOrigin.Computed:
-                // r-q43-schema-lval-index/bool-cmp-origin-accdb, bool-cmp-text-disc-accdb, r-q42-field-rule-and/edge-forms-*:
-                // computed VT_I2 Boolean ((1=1), (S <> 'a'), CBool(...)) compares numerically -1/0 against numbers;
-                // against text (all 6 ops) stringifies to "-1"/"0" in Database (General) collation; vs Date/Time is open.
+                // r-q43-schema-lval-index/bool-cmp-origin-accdb, bool-cmp-text-disc-accdb, r-q42-field-rule-and/edge-forms-*,
+                // & evidence/r-q129-expr-funcs/scalar-bool-date-coercions-{accdb,mdb} (bc_*):
+                // computed VT_I2 Boolean ((1=1), (S <> 'a'), CBool(...)) compares numerically -1/0 against numbers and DateTime;
+                // against text (all 6 ops) stringifies to "-1"/"0" in Database (General) collation.
                 if (otherTag == VarType.Bstr)
                 {
                     return CompareStringifiedBoolean(d, boolVal ? "-1" : "0", otherOp, boolLeft, c);
                 }
-                if (otherTag == VarType.Date)
-                {
-                    return Open(d, NotModelledCase.BooleanComparison);
-                }
                 return CompareNumeric(d, a, b, c);
 
             default:
-                // Boolean parameter or derived/UNION Boolean column against non-Boolean has no retained record.
                 return Open(d, NotModelledCase.BooleanComparison);
         }
     }
@@ -603,34 +526,21 @@ public static unsafe partial class ScalarKernel
         return Boolean(Holds(d.Operation, order));
     }
 
-    private static ScalarOutcome? PredicateTruth(in ScalarDescriptor d, NativeVariant* v, VarType tag, ExpressionContext c, out bool truth)
+    private static void PredicateTruth(NativeVariant* v, VarType tag, out bool truth)
     {
         if (tag == VarType.Bstr)
         {
-            ReadOnlySpan<char> s = Bstrs.Chars(v->Pointer);
-            if (s.SequenceEqual("0"))
-            {
-                truth = false;
-                return null;
-            }
-            NativeVariant num = default;
-            int hr = OleAut.VariantChangeTypeEx(&num, v, c.Lcid, 0, (ushort)VarType.R8);
-            if (hr >= 0 && num.Double == 0.0)
-            {
-                // Unrecorded zero-like spellings other than '0' (e.g. '0.0', '00', ' 0 ', '-0').
-                truth = false;
-                return Open(d, NotModelledCase.BooleanComparison);
-            }
-            truth = true;
-            return null;
+            // evidence/r-q129-expr-funcs/scalar-bool-date-coercions-{accdb,mdb} (bl_eq_0str, bl_eq_00, bl_eq_0d0, bl_eq_sp0,
+            // bl_eq_m0, bl_eq_emp, bl_w_eq_0d0): exact "0" is False; every other string including "00", "0.0", " 0 ", "-0", "" is True.
+            truth = !Bstrs.Chars(v->Pointer).SequenceEqual("0");
+            return;
         }
         if (tag == VarType.Date)
         {
             truth = v->Double != 0.0;
-            return null;
+            return;
         }
         truth = !IsZero(v);
-        return null;
     }
 
     private static bool Holds(ScalarOperation op, int order) => op switch
@@ -828,8 +738,11 @@ public static unsafe partial class ScalarKernel
     }
 
     /// <summary>
-    /// A logical operand's truth: a number is true when non-zero (<c>2.5 And 3</c>, <c>CByte(6) And CLng(3)</c>); text that
-    /// is not a number is true (<c>'x' And True</c>) and numeric text by its value (<c>'6' And 3</c>).
+    /// A logical operand's truth: a number or Date is true when non-zero (<c>2.5 And 3</c>, <c>CByte(6) And CLng(3)</c>,
+    /// <c>Not #1899-12-30#</c>); text is False for exact <c>'0'</c>, refused as <see cref="NotModelledCase.TextTruthValue"/>
+    /// for unrecorded <c>'False'</c> (trimmed, case-insensitive, matching <c>TryEvalTruth</c>), and True for all other strings
+    /// (<c>''</c>, <c>'00'</c>, <c>'0.0'</c>, <c>' 0 '</c>, <c>'-0'</c>, <c>'True'</c>, <c>'x'</c>, <c>'6'</c>;
+    /// <c>r-q129</c> <c>tv_ops</c>).
     /// </summary>
     private static ScalarOutcome? TruthOf(in ScalarDescriptor d, NativeVariant* v, ExpressionContext c, out Truth truth)
     {
@@ -840,25 +753,24 @@ public static unsafe partial class ScalarKernel
             case VarType.Null:
                 return null;
             case VarType.Bstr:
+                // evidence/r-q129-expr-funcs/scalar-bool-date-coercions-{accdb,mdb} (tv_ops: Not '' = 0, Not '0' = -1,
+                // '' And True = -1, '0' And True = 0, '' Or False = -1, '0' Or False = 0): exact "0" is False;
+                // unrecorded "False" (trimmed, case-insensitive) stays NotModelledCase.TextTruthValue (matching TryEvalTruth);
+                // all other strings are True.
                 {
-                    NativeVariant n = default;
-                    int hr = OleAut.VariantChangeTypeEx(&n, v, c.Lcid, 0, (ushort)VarType.R8);
-                    if (hr == OleAut.DISP_E_TYPEMISMATCH && Bstrs.Chars(v->Pointer).Length > 0)
+                    ReadOnlySpan<char> s = Bstrs.Chars(v->Pointer);
+                    if (s.Trim().Equals("false", StringComparison.OrdinalIgnoreCase))
                     {
-                        truth = Truth.True;
-                        return null;
+                        return Open(d, NotModelledCase.TextTruthValue);
                     }
-                    if (hr >= 0 && n.Double != 0)
-                    {
-                        truth = Truth.True;
-                        return null;
-                    }
-                    // '' and text equal to zero are not recorded as logical operands (the WHERE consumer admits '' and
-                    // rejects '0', but acceptance is a separate policy, II-10 §9).
-                    return Open(d, NotModelledCase.TextTruthValue);
+                    truth = s.SequenceEqual("0") ? Truth.False : Truth.True;
+                    return null;
                 }
             case VarType.Date:
-                return Open(d, NotModelledCase.DateTruthValue);
+                // evidence/r-q129-expr-funcs/scalar-bool-date-coercions-{accdb,mdb} (dv_not_col, dv_and_col, dv_or_col,
+                // dv_xor_col, dv_eqv_col, dv_imp_col, dv_lit_ops): #1899-12-30# (0.0) is False; all non-zero dates are True.
+                truth = v->Double != 0.0 ? Truth.True : Truth.False;
+                return null;
         }
         if (Admit(d, v) is { } refused)
         {

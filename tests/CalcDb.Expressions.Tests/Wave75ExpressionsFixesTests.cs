@@ -407,11 +407,11 @@ public sealed unsafe class Wave75ExpressionsFixesTests
         TableDefinition table = MakeMinimalTable(dt2Col, longCol, intCol);
         var binder = new ExpressionRuleBinder(ctx);
 
+        // evidence/r-q129-expr-funcs/func-availability-contexts-accdb (after_dt2_now_def):
+        // Now() in DefaultValue is admitted on DATETIME2.
         using IFieldDefault? dt2Def = binder.BindDefault(table, dt2Col, "Now()", out string? dt2NotAdmitted);
-        Assert.Null(dt2Def);
-        Assert.NotNull(dt2NotAdmitted);
-        Assert.StartsWith("NotModelled.ExtendedDateTimeClockDefault:", dt2NotAdmitted, StringComparison.Ordinal);
-        Assert.DoesNotContain("non-DateTime", dt2NotAdmitted, StringComparison.OrdinalIgnoreCase);
+        Assert.NotNull(dt2Def);
+        Assert.Null(dt2NotAdmitted);
 
         // evidence/r-q93-ready-gate/expr-financial-math-bitexact-and-notmodelled-accdb (b4ce3ced09.a1 calls 188..190, 230..231) &
         // evidence/r-q95-ready-gate/calcvba-shared-values-format-coercion-and-errors-accdb (bf094a5daa.a1 calls 153..203):
@@ -435,11 +435,14 @@ public sealed unsafe class Wave75ExpressionsFixesTests
             Assert.Contains("Overflow", sampleFail, StringComparison.Ordinal);
         }
 
+        // evidence/r-q129-expr-funcs/func-availability-contexts-{accdb,mdb} (clk_bin_date, clk_ole_now):
+        // Binary admits Now() default binding and samples 8 little-endian OA Date bytes.
         ColumnDescriptor binCol = intCol with { Name = "Bin", TypeCode = NativeTypes.Binary, Length = 8 };
         using IFieldDefault? binDef = binder.BindDefault(table, binCol, "Now()", out string? binNotAdmitted);
-        Assert.Null(binDef);
-        Assert.NotNull(binNotAdmitted);
-        Assert.StartsWith("NotModelled.Function:", binNotAdmitted, StringComparison.Ordinal);
+        Assert.NotNull(binDef);
+        Assert.Null(binNotAdmitted);
+        Assert.True(binDef!.Sample(out NativeVariant bv, out string? binSampleErr), binSampleErr);
+        Assert.Equal((ushort)(VarType.Array | VarType.UI1), bv.Vt);
     }
 
     // -------------------------------------------------------------------------

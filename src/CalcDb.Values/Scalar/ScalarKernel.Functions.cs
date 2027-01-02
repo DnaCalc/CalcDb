@@ -393,12 +393,12 @@ public static unsafe partial class ScalarKernel
 
     /// <summary>
     /// Mid (qualified.md EXPR-INVENTORY; <c>r-expr-1b/null-propagation-functions</c> call 51;
-    /// <c>evidence/r-q99-ready-gate/expr-null-args-and-val-nz-date-accdb</c> <c>fdba6a3bc4.a1</c> calls 21..23, 45..57):
+    /// <c>evidence/r-q99-ready-gate/expr-null-args-and-val-nz-date-accdb</c> <c>fdba6a3bc4.a1</c> calls 21..23, 45..57;
+    /// <c>evidence/r-q129-expr-funcs/scalar-decimal-and-null-args-{accdb,mdb}</c> <c>na_mid_*</c>):
     /// the start converts as a Long and must be 1 to 2^30 (0 and 1073741825 fail 5; a start past the text gives "");
-    /// the optional length is bounded as in <see cref="EdgePart"/>. A Null start with 3-arg text/Null and non-Null length
-    /// or 2-arg text fails 3464; Null text (including <c>Mid(Null, 1, Null)</c>) gives Null; a Null length with non-Null
-    /// text fails 94; unrecorded Null combinations (<c>Mid(Null, Null)</c>, <c>Mid(..., Null, Null)</c>, non-Bstr 2-arg)
-    /// stay <see cref="NotModelledCase.NullArgument"/>.
+    /// the optional length is bounded as in <see cref="EdgePart"/>. A Null start in 2-arg or 3-arg Mid always fails 3464
+    /// regardless of first/third arg type or Nullness; else Null text (including <c>Mid(Null, 1, Null)</c>) gives Null;
+    /// else a Null length fails 94.
     /// </summary>
     private static ScalarOutcome MidPart(in ScalarDescriptor d, NativeVariant* a, NativeVariant* start, NativeVariant* length, ExpressionContext c)
     {
@@ -406,15 +406,10 @@ public static unsafe partial class ScalarKernel
         {
             // evidence/r-q99-ready-gate/expr-null-args-and-val-nz-date-accdb (fdba6a3bc4.a1 calls 22-23),
             // evidence/r-q96-ready-gate/calcvba-vba-string-date-array-and-error-edges-accdb (71c347521d.a1 call 112),
-            // and r-expr-1/a-optional-arguments call 45:
-            // 3-arg Mid(text-or-Null, Null, non-Null) and 2-arg Mid(Bstr, Null) fail 3464;
-            // unrecorded Mid(Null, Null), Mid(..., Null, Null), and non-Bstr 2-arg Mid(x, Null) stay NotModelledCase.NullArgument.
-            if ((length is not null && Tag(length) != VarType.Null && Tag(a) is VarType.Bstr or VarType.Null)
-                || (length is null && Tag(a) == VarType.Bstr))
-            {
-                return Fail(d, AceError.TypeMismatch);
-            }
-            return Open(d, NotModelledCase.NullArgument);
+            // r-expr-1/a-optional-arguments call 45, &
+            // evidence/r-q129-expr-funcs/scalar-decimal-and-null-args-{accdb,mdb} (na_mid_nn, na_mid_ann, na_mid_nnn, na_mid_numn):
+            // Null start in 2-arg or 3-arg Mid always fails 3464 (Data type mismatch) regardless of first/third arg type or Nullness.
+            return Fail(d, AceError.TypeMismatch);
         }
         if (Tag(a) == VarType.Null)
         {

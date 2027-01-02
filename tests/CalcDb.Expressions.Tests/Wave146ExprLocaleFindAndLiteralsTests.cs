@@ -119,16 +119,26 @@ public sealed unsafe class Wave146ExprLocaleFindAndLiteralsTests
         }
     }
 
-    [Theory]
-    [InlineData("@p")]
-    [InlineData("@@IDENTITY")]
-    [InlineData("1@p")]
-    public void Parameter_marker_at_sign_neighbours_stay_not_modelled(string expr)
+    [Fact]
+    public void Parameter_marker_at_sign_neighbours_match_r_q129()
     {
-        // Negative boundary: preserve NotModelled.ParameterMarker for @p / @@IDENTITY / 1@p.
-        using ExpressionSyntax syntax = ExpressionSyntax.ParseFragment(expr, 0, out _);
-        Assert.NotNull(syntax.Failure);
-        Assert.Equal("NotModelled.ParameterMarker", syntax.Failure!.NotModelled);
+        // @p without allowForeignParameterMarkers stays NotModelled.ParameterMarker.
+        using (ExpressionSyntax atP = ExpressionSyntax.ParseFragment("@p", 0, out _))
+        {
+            Assert.NotNull(atP.Failure);
+            Assert.Equal("NotModelled.ParameterMarker", atP.Failure!.NotModelled);
+        }
+
+        // evidence/r-q129-expr-funcs/param-markers-contexts-{accdb,mdb} (lx_at2_foo, lx_1atp):
+        // @@IDENTITY and 1@p in SQL fragments fail syntax error (MissingOperator, fullClauseExcerpt).
+        foreach (string expr in new[] { "@@IDENTITY", "1@p" })
+        {
+            using ExpressionSyntax syntax = ExpressionSyntax.ParseFragment(expr, 0, out _);
+            Assert.NotNull(syntax.Failure);
+            Assert.False(syntax.Failure!.IsNotModelled);
+            Assert.Equal(ExpressionMessages.MissingOperator, syntax.Failure.Message);
+            Assert.True(syntax.Failure.FullClauseExcerpt);
+        }
     }
 
     [Theory]
@@ -256,7 +266,8 @@ public sealed unsafe class Wave146ExprLocaleFindAndLiteralsTests
         Assert.True(tnLit!.Evaluate(new EmptyRow()));
         Assert.Equal("String", Bstrs.Chars(tnLit.Value.Pointer).ToString());
 
-        // Negative boundary: a non-literal VT_ARRAY|VT_UI1 value (e.g. from a Variant slot / StrConv) stays NotModelled.
+        // evidence/r-q129-expr-funcs/info-instr-replace-bounds-{accdb,mdb} (vt_CBin, vt_CLongBin, rs_p_bin_*, rs_p_lbin_*):
+        // non-DATETIME2 VT_ARRAY|VT_UI1 values (Binary/LongBinary columns and parameters) report VarType = 8 and TypeName = "String".
         nint psa = SafeArrays.Create(VarType.UI1, (0, 1));
         *(byte*)SafeArrays.ElementPointer(psa, 0) = 0xFF;
         using OwnedVariant nonLiteralBytes = OwnedVariant.TakeArray(psa, VarType.UI1);
@@ -265,13 +276,13 @@ public sealed unsafe class Wave146ExprLocaleFindAndLiteralsTests
 
         using BoundExpression? vtBin = BoundExpression.Compile("VarType(BinCol)", binSchema, QueryContext, out ExpressionFailure? f3);
         Assert.Null(f3);
-        Assert.False(vtBin!.Evaluate(binRow));
-        Assert.Equal("NotModelled.VarTypeTag", vtBin.LastFailure!.NotModelled);
+        Assert.True(vtBin!.Evaluate(binRow), vtBin.LastFailure?.ToString());
+        Assert.Equal(8, unchecked((int)vtBin.Value.Int64));
 
         using BoundExpression? tnBin = BoundExpression.Compile("TypeName(BinCol)", binSchema, QueryContext, out ExpressionFailure? f4);
         Assert.Null(f4);
-        Assert.False(tnBin!.Evaluate(binRow));
-        Assert.Equal("NotModelled.TypeNameTag", tnBin.LastFailure!.NotModelled);
+        Assert.True(tnBin!.Evaluate(binRow), tnBin.LastFailure?.ToString());
+        Assert.Equal("String", Bstrs.Chars(tnBin.Value.Pointer).ToString());
     }
 
     [Fact]

@@ -114,10 +114,12 @@ public sealed unsafe class Wave98BigIntCDecTests
         Assert.NotEqual(0u, dPow62.High32);
         Assert.False(dPow62.TryToAceBigInt(out _));
 
+        // evidence/r-q129-expr-funcs/scalar-decimal-and-null-args-accdb (bg_add..bg_radd):
+        // BigInt paired with Decimal across +, -, *, / evaluates via oleaut32 Var* to exact VT_DECIMAL (VarType = 14).
         ScalarDescriptor mulDesc = ScalarDescriptor.Binary(ScalarOperation.Multiply, 0, OperandContract.Field(VarType.I8), OperandContract.Literal);
         ScalarOutcome rMul = ScalarKernel.Apply(mulDesc, b5, lit15, QueryCtx);
-        Assert.False(rMul.Succeeded);
-        Assert.Equal(ScalarFailureKind.NotModelled, rMul.Failure.Kind);
-        Assert.Equal(NotModelledCase.BigIntWithDecimal, rMul.Failure.Case);
+        Assert.True(rMul.Succeeded);
+        Assert.Equal((ushort)VarType.Decimal, rMul.Value.Vt);
+        Assert.Equal(7.5m, OwnedVariant.ReadDecimal(rMul.Value).ToDecimal());
     }
 }

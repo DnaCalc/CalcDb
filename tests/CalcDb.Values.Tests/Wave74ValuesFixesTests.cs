@@ -121,18 +121,20 @@ public sealed class Wave74ValuesFixesTests
         Assert.Equal(
             NotModelledCase.BooleanComparison,
             ScalarKernel.Apply(ScalarDescriptor.Binary(ScalarOperation.Equal, 8, OperandContract.Parameter(VarType.Bool), OperandContract.BooleanLiteral), *str.Pointer, BoolLit(true), GeneralCtx).Failure.Case);
+        // evidence/r-q129-expr-funcs/scalar-bool-date-coercions-{accdb,mdb} (bp_lt_fld, bp_eq_pb, bd_bool):
+        // Bit parameter and derived Boolean pairs compare numerically (-1 < 0 is -1, -1 = -1 is -1).
         Assert.Equal(
-            NotModelledCase.BooleanComparison,
-            ScalarKernel.Apply(ScalarDescriptor.Binary(ScalarOperation.Less, 9, OperandContract.Parameter(VarType.Bool), OperandContract.BooleanLiteral), yt, BoolLit(false), GeneralCtx).Failure.Case);
+            -1,
+            (short)ScalarKernel.Apply(ScalarDescriptor.Binary(ScalarOperation.Less, 9, OperandContract.Parameter(VarType.Bool), OperandContract.BooleanLiteral), yt, BoolLit(false), GeneralCtx).Value.Int64);
         Assert.Equal(
-            NotModelledCase.BooleanComparison,
-            ScalarKernel.Apply(ScalarDescriptor.Binary(ScalarOperation.Equal, 10, OperandContract.Parameter(VarType.Bool), OperandContract.Parameter(VarType.Bool)), yt, yt, GeneralCtx).Failure.Case);
+            -1,
+            (short)ScalarKernel.Apply(ScalarDescriptor.Binary(ScalarOperation.Equal, 10, OperandContract.Parameter(VarType.Bool), OperandContract.Parameter(VarType.Bool)), yt, yt, GeneralCtx).Value.Int64);
         Assert.Equal(
-            NotModelledCase.BooleanComparison,
-            ScalarKernel.Apply(ScalarDescriptor.Binary(ScalarOperation.Equal, 11, OperandContract.Derived(VarType.Bool), OperandContract.Field(VarType.Bool)), yt, yt, GeneralCtx).Failure.Case);
+            -1,
+            (short)ScalarKernel.Apply(ScalarDescriptor.Binary(ScalarOperation.Equal, 11, OperandContract.Derived(VarType.Bool), OperandContract.Field(VarType.Bool)), yt, yt, GeneralCtx).Value.Int64);
         Assert.Equal(
-            NotModelledCase.BooleanComparison,
-            ScalarKernel.Apply(ScalarDescriptor.Binary(ScalarOperation.Equal, 12, OperandContract.Parameter(VarType.Bool), OperandContract.Derived(VarType.Bool)), yt, yt, GeneralCtx).Failure.Case);
+            -1,
+            (short)ScalarKernel.Apply(ScalarDescriptor.Binary(ScalarOperation.Equal, 12, OperandContract.Parameter(VarType.Bool), OperandContract.Derived(VarType.Bool)), yt, yt, GeneralCtx).Value.Int64);
     }
 
     [Fact]

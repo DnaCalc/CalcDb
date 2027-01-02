@@ -381,44 +381,4 @@ public static class FunctionInventory
             new FunctionMetadata("Input", FunctionAvailability.NotAvailableInQuery, FunctionSemanticFamily.AccessHost, HostCapabilityIds.SandboxSystem("input"), IsSandboxBlockedInExpressionService: true, RequiresHostContext: true)));
         return names;
     }
-
-    /// <summary>
-    /// Non-Jet SQL function names recorded as 3085 ("Undefined function '…' in expression.") in queries by
-    /// <c>evidence/r-def-expr-sql/expr-nonjet-function-names</c> and <c>evidence/r-fix-expr-sql/array-functions-split-only</c>
-    /// (kept query-only unless also recorded in <see cref="FindRecordedUnknownFunctions"/> so unprobed Find criteria
-    /// retain <c>NotModelled.Function</c>).
-    /// </summary>
-    private static readonly HashSet<string> QueryOnlyUnknownFunctions = new(StringComparer.OrdinalIgnoreCase)
-    {
-        "COALESCE", "NULLIF", "IFNULL", "CONVERT",
-        "UPPER", "LOWER", "LENGTH", "CHAR_LENGTH", "CHARACTER_LENGTH", "SUBSTRING", "SUBSTR", "CONCAT",
-        "GETDATE", "SYSDATE", "TODAY",
-        "CEILING", "CEIL", "FLOOR", "POWER", "SQRT", "TRUNC", "TRUNCATE", "RAND", "RANDOM", "NEWID", "UUID",
-        "STR_TO_DATE", "DATE_ADD",
-        "REPLICATE", "REVERSE", "STUFF", "CHARINDEX", "ASCII", "CHAR", "NCHAR", "UNICODE",
-        "SIGN", "LN",
-        "USER", "DATABASE", "VERSION", "LAST_INSERT_ID", "DB_NAME", "OBJECT_ID",
-        // r-expr-1/bind-names-and-literals (6d103e5942.a1 call 61: SELECT NoSuchFunc(1) FROM One -> 3085);
-        // r-def-expr-sql/params-undeclared-host-names (80b9661c4f.a1 calls 333.count, 335: SELECT ID FROM Dm WHERE ID = NoSuch(1) -> 3085).
-        "NoSuchFunc", "NoSuch",
-        // r-fix-expr-sql/array-functions-split-only (0b22e64004.a1 calls 51, 95, 216, 227, 238):
-        // LBound, IRR, NPV, MIRR fail 3085 in standalone queries (and 3072 in FindFirst via FindRecordedUnknownFunctions).
-        "LBound", "IRR", "NPV", "MIRR",
-    };
-
-    /// <summary>
-    /// Subset of standalone-unknown function names additionally recorded as 3072 (<c>"Unknown function name"</c>)
-    /// in <c>FindFirst</c> criteria by
-    /// <c>evidence/r-q93-ready-gate/expr-financial-math-bitexact-and-notmodelled-accdb</c> (calls 144..149) and
-    /// <c>evidence/r-q99-ready-gate/expr-clock-default-and-find-accdb</c> (<c>c68b9d07f5.a1</c> call 360: <c>LBound</c>).
-    /// Non-Find non-Query contexts (e.g. <c>DefaultValue</c>/<c>ValidationRule</c>) remain <c>NotModelled.Function</c>.
-    /// </summary>
-    private static readonly HashSet<string> FindRecordedUnknownFunctions = new(StringComparer.OrdinalIgnoreCase)
-    {
-        "ColumnHistory", "COALESCE", "SQRT", "IRR", "NPV", "MIRR", "LBound",
-    };
-
-    public static bool IsQueryOnlyUnknownFunction(string name) => QueryOnlyUnknownFunctions.Contains(name);
-
-    public static bool IsFindRecordedUnknownFunction(string name) => FindRecordedUnknownFunctions.Contains(name);
 }

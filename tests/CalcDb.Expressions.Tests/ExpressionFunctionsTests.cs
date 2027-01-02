@@ -202,14 +202,16 @@ public sealed class ExpressionFunctionsTests
         Assert.True(tnBig.Evaluate(bigRow), tnBig.LastFailure?.ToString());
         Assert.Equal("LongLong", Bstrs.Chars(tnBig.Value.Pointer).ToString());
 
+        // evidence/r-q129-expr-funcs/info-instr-replace-bounds-{accdb,mdb} (vt_CByte, rs_p_byte):
+        // Byte (VT_UI1) reports VarType = 3 and TypeName = "Long".
         var byteSchema = new SingleSlotSchema("B", VarType.UI1, StaticType.Value);
         using BoundExpression vtByte = Bind("VarType(B)", schema: byteSchema);
         using BoundExpression tnByte = Bind("TypeName(B)", schema: byteSchema);
         var byteRow = new SingleSlotRow(new NativeVariant { Vt = (ushort)VarType.UI1, Int64 = 7 });
-        Assert.False(vtByte.Evaluate(byteRow));
-        Assert.Equal("NotModelled.VarTypeTag", vtByte.LastFailure!.NotModelled);
-        Assert.False(tnByte.Evaluate(byteRow));
-        Assert.Equal("NotModelled.TypeNameTag", tnByte.LastFailure!.NotModelled);
+        Assert.True(vtByte.Evaluate(byteRow), vtByte.LastFailure?.ToString());
+        Assert.Equal(3, (int)vtByte.Value.Int64);
+        Assert.True(tnByte.Evaluate(byteRow), tnByte.LastFailure?.ToString());
+        Assert.Equal("Long", Bstrs.Chars(tnByte.Value.Pointer).ToString());
     }
 
     [Theory]
@@ -360,9 +362,19 @@ public sealed class ExpressionFunctionsTests
             Assert.Null(tanFindFail);
             Assert.NotNull(tanFind);
         }
+        // evidence/r-q129-expr-funcs/func-availability-contexts-{accdb,mdb} (vr_cos, vr_tan):
+        // Cos and Tan are admitted in ValidationRule, DefaultValue, and CalculatedColumn as well.
         var validationContext = new ExpressionContext(FindContext.Lcid, FindContext.Compare, FindContext.DatabaseOrder, ExpressionUse.ValidationRule);
-        AssertBindOpen("Cos(0)", "NotModelled.Function", context: validationContext);
-        AssertBindOpen("Tan(0)", "NotModelled.Function", context: validationContext);
+        using (BoundExpression? cosVr = BoundExpression.Compile("Cos(0)", emptySchema, validationContext, out ExpressionFailure? cosVrFail))
+        {
+            Assert.Null(cosVrFail);
+            Assert.NotNull(cosVr);
+        }
+        using (BoundExpression? tanVr = BoundExpression.Compile("Tan(0)", emptySchema, validationContext, out ExpressionFailure? tanVrFail))
+        {
+            Assert.Null(tanVrFail);
+            Assert.NotNull(tanVr);
+        }
     }
 
     [Theory]
@@ -708,12 +720,13 @@ public sealed class ExpressionFunctionsTests
         AssertEvalAce("Replace('abc', 'b', Null)", 3464);
         AssertEvalAce("Replace('abc', 'b', 'x', 0)", 5);
         AssertEvalAce("Replace('aaa', 'a', 'b', -1, -1)", 5);
-        // r-expr-1b/str-replace-args call 43: compare = 3 uses text compare; compare > 3 stays NotModelled.Scalar.TextCompareMode.
+        // r-expr-1b/str-replace-args call 43 & evidence/r-q129-expr-funcs/info-instr-replace-bounds-{accdb,mdb} (rp_cmp3, rp_cmp4):
+        // compare >= 1 (including 3 and 4) uses text compare.
         if (QueryContext.TextOrder is not null)
         {
             AssertText("Replace('aaa', 'a', 'b', 1, -1, 3)", "bbb");
+            AssertText("Replace('AaA', 'a', 'b', 1, -1, 4)", "bbb");
         }
-        AssertEvalOpen("Replace('aaa', 'a', 'b', 1, -1, 4)", "NotModelled.Scalar.TextCompareMode");
         AssertEvalOpen("Replace(String(65535, 'a'), 'a', String(65535, 'b'))", "NotModelled.StringLengthBound");
         AssertBindAce("Replace('abc', 'b')", 3075);
         AssertEvalAce("StrReverse(Null)", 3464);
@@ -890,9 +903,10 @@ public sealed class ExpressionFunctionsTests
     }
 
     [Fact]
-    public void NoSuchFunction_is_inventoried_as_Unknown_and_fails_3085_or_3072_without_NotModelled_Function()
+    public void NoSuchFunction_is_inventoried_as_Unknown_and_fails_3085_or_3072_or_3388_without_NotModelled_Function()
     {
-        // evidence/r-cat-1/field-rules calls 31..35: DefaultValue put of NoSuchFunction() resolves as Unknown (3072 -> DAO 3388).
+        // evidence/r-cat-1/field-rules calls 31..35 & evidence/r-q129-expr-funcs/func-availability-contexts-{accdb,mdb} (vr_nz, dv_nz):
+        // FunctionAvailability.Unknown resolves to 3388 in DefaultValue/ValidationRule, 3072 in Find, and 3085 in Query.
         FunctionInventory.Entry? entry = FunctionInventory.Resolve("NoSuchFunction");
         Assert.NotNull(entry);
         Assert.Equal(FunctionAvailability.Unknown, entry!.Value.Availability);
@@ -900,8 +914,16 @@ public sealed class ExpressionFunctionsTests
         using BoundExpression? defaultBound = BoundExpression.Compile("NoSuchFunction()", new EmptySchema(), new ExpressionContext(7177, TextCompareMode.Database, use: ExpressionUse.DefaultValue), out ExpressionFailure? defaultFailure);
         Assert.Null(defaultBound);
         Assert.NotNull(defaultFailure);
-        Assert.Equal(3072, defaultFailure!.Number);
-        Assert.Equal(ExpressionMessages.UnknownFunction, defaultFailure.Message);
+        Assert.False(defaultFailure!.IsNotModelled);
+        Assert.Equal(3388, defaultFailure.Number);
+        Assert.Equal("NoSuchFunction", defaultFailure.Subject);
+
+        using BoundExpression? findBound = BoundExpression.Compile("NoSuchFunction() = 1", new EmptySchema(), new ExpressionContext(7177, TextCompareMode.Database, use: ExpressionUse.Find), out ExpressionFailure? findFailure);
+        Assert.Null(findBound);
+        Assert.NotNull(findFailure);
+        Assert.False(findFailure!.IsNotModelled);
+        Assert.Equal(3072, findFailure.Number);
+        Assert.Equal(ExpressionMessages.UnknownFunction, findFailure.Message);
 
         AssertBindAce("NoSuchFunction()", 3085);
     }

@@ -123,7 +123,9 @@ public sealed unsafe partial class ExpressionEvaluator
                         stack[sp].BorrowedBytesOffset = 0;
                         stack[sp].BorrowedBytesLength = 0;
                         ColumnSemanticFlags flags = cell.Flags;
-                        if (cell.Value.Vt == (ushort)VarType.Bool && (flags & ColumnSemanticFlags.StoredField) == 0)
+                        // evidence/r-q129-expr-funcs/info-instr-replace-bounds-{accdb,mdb} (rs_p_bit):
+                        // PARAMETERS p BIT (VT_BOOL) reports VarType = 2 and TypeName = "Integer", like stored YESNO.
+                        if (cell.Value.Vt == (ushort)VarType.Bool && ins.Op != Op.LoadParam && (flags & ColumnSemanticFlags.StoredField) == 0)
                         {
                             flags |= ColumnSemanticFlags.Boolean;
                         }
@@ -150,7 +152,7 @@ public sealed unsafe partial class ExpressionEvaluator
                         stack[sp].HasBorrowedBytes = false;
                         stack[sp].BorrowedBytesOffset = 0;
                         stack[sp].BorrowedBytesLength = 0;
-                        stack[sp].BooleanTag = legacyVal.Vt == (ushort)VarType.Bool;
+                        stack[sp].BooleanTag = ins.Op != Op.LoadParam && legacyVal.Vt == (ushort)VarType.Bool;
                         stack[sp].ExtendedDateTimeTag = ins.Flag;
                         stack[sp].GuidTag = ins.GuidFlag && legacyVal.Vt is not ((ushort)VarType.Null or (ushort)VarType.Empty);
                         stack[sp].ByteLiteralTag = false;

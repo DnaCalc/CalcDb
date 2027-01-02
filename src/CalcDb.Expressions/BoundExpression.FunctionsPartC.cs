@@ -1458,33 +1458,9 @@ public sealed unsafe partial class ExpressionEvaluator
             bool intervalNull = intervalArg.Vt == (ushort)VarType.Null;
             if (numNull || startNull || stopNull || intervalNull)
             {
-                // evidence/r-q103-ready-gate/expr-textcompare-boolcmp-and-functions-accdb (fff30e6a54.a1 calls 217-218 Row 10,
-                // 228-237): Null in number, start, stop, or interval returns Null when all non-Null siblings are valid;
-                // precedence between Null and invalid/non-numeric siblings is unrecorded and stays NotModelledCase.NullArgument.
-                int validStart = 0, validStop = 0, validInterval = 1;
-                if (!startNull && (!TryConvertInt32(_descriptors[d + 1], startArg, _active, out validStart, out _) || validStart < 0))
-                {
-                    return ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.NullArgument, _descriptors[d + 1].Site, ScalarOperation.CLng));
-                }
-                if (!stopNull && !TryConvertInt32(_descriptors[d + 2], stopArg, _active, out validStop, out _))
-                {
-                    return ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.NullArgument, _descriptors[d + 2].Site, ScalarOperation.CLng));
-                }
-                if (!startNull && !stopNull && validStop <= validStart)
-                {
-                    return ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.NullArgument, _descriptors[d + 1].Site, ScalarOperation.CLng));
-                }
-                if (!intervalNull && (!TryConvertInt32(_descriptors[d + 3], intervalArg, _active, out validInterval, out _) || validInterval < 1))
-                {
-                    return ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.NullArgument, _descriptors[d + 3].Site, ScalarOperation.CLng));
-                }
-                if (!numNull && numArg.Vt is not ((ushort)VarType.I8 or (ushort)VarType.Decimal or (ushort)VarType.Currency))
-                {
-                    if (!TryConvertDouble(_descriptors[d], numArg, _active, out _, out _))
-                    {
-                        return ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.NullArgument, _descriptors[d].Site, ScalarOperation.CDbl));
-                    }
-                }
+                // evidence/r-q103-ready-gate/expr-textcompare-boolcmp-and-functions-accdb (fff30e6a54.a1 calls 217-218, 228-237) &
+                // evidence/r-q129-expr-funcs/scalar-decimal-and-null-args-{accdb,mdb} (na_pt_badst..na_pt_iv_badst):
+                // Null in any of Partition's 4 arguments short-circuits to VT_NULL even when sibling arguments are invalid/non-numeric.
                 return ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.Null });
             }
             if (!TryConvertInt32(_descriptors[d + 1], startArg, _active, out int start, out ScalarOutcome fail)

@@ -150,12 +150,16 @@ public sealed class Wave96ExprParityTests
             Assert.Equal((ushort)VarType.I4, findExpr.Value.Vt);
             Assert.Equal(0L, findExpr.Value.Int64);
         }
+        // evidence/r-q129-expr-funcs/func-availability-contexts-{accdb,mdb} (dv_cdec2):
+        // 2-arg CDec in DefaultValue is admitted and evaluates to VT_I4 0.
         var defaultContext = new ExpressionContext(1033, TextCompareMode.Database, DatabaseCollation.For(new TextSortOrder(0x0409, 0, 0)), ExpressionUse.DefaultValue);
         using (BoundExpression? defaultExpr = BoundExpression.Compile("CDec(1, 2)", schema, defaultContext, out ExpressionFailure? defaultFail))
         {
-            Assert.Null(defaultExpr);
-            Assert.NotNull(defaultFail);
-            Assert.Equal("NotModelled.Function", defaultFail!.NotModelled);
+            Assert.Null(defaultFail);
+            Assert.NotNull(defaultExpr);
+            Assert.True(defaultExpr!.Evaluate(new EmptyRow()), defaultExpr.LastFailure?.ToString());
+            Assert.Equal((ushort)VarType.I4, defaultExpr.Value.Vt);
+            Assert.Equal(0L, defaultExpr.Value.Int64);
         }
     }
 
@@ -178,20 +182,24 @@ public sealed class Wave96ExprParityTests
     }
 
     [Theory]
-    [InlineData("[Len](1)")]
-    [InlineData("VBA.Len(1)")]
-    [InlineData("[VBA].[CLng](1)")]
-    [InlineData("`CDec`(1)")]
-    [InlineData("[VBA].CDec(1)")]
-    [InlineData("VBA.[CDec](1)")]
-    [InlineData("VBA.CDbl(1)")]
-    [InlineData("[VBA].[CCur](1)")]
-    public void Unprobed_bracketed_and_qualified_calls_stay_not_modelled(string expression)
+    [InlineData("[Len](1)", "[Len]")]
+    [InlineData("VBA.Len(1)", "VBA.Len")]
+    [InlineData("[VBA].[CLng](1)", "[VBA].[CLng]")]
+    [InlineData("`CDec`(1)", "`CDec`")]
+    [InlineData("[VBA].CDec(1)", "[VBA].CDec")]
+    [InlineData("VBA.[CDec](1)", "VBA.[CDec]")]
+    [InlineData("VBA.CDbl(1)", "VBA.CDbl")]
+    [InlineData("[VBA].[CCur](1)", "[VBA].[CCur]")]
+    public void Bracketed_and_qualified_calls_fail_3085_with_raw_spelling_per_r_q129(string expression, string expectedName)
     {
+        // evidence/r-q129-expr-funcs/func-availability-contexts-{accdb,mdb} (sel_brk_*, sel_vba*, sel_bt_*):
+        // bracketed, backticked, and dot-qualified calls in standalone SQL queries fail 3085 with their raw spelling.
         var schema = new EmptySchema();
         using BoundExpression? expr = BoundExpression.Compile(expression, schema, QueryContext, out ExpressionFailure? fail);
         Assert.Null(expr);
         Assert.NotNull(fail);
-        Assert.Equal("NotModelled.Function", fail!.NotModelled);
+        Assert.False(fail!.IsNotModelled, fail.ToString());
+        Assert.Equal(3085, fail.Number);
+        Assert.Equal($"Undefined function '{expectedName}' in expression.", fail.Message);
     }
 }
