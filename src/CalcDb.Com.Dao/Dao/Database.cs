@@ -5215,12 +5215,12 @@ internal sealed unsafe class DatabaseObject : DaoObject
         string? defaultValue)
     {
         string propertyLabel = property.ToString();
-        if (PrecheckFieldLvPropWrite(tableDef, propertyLabel, out TransactionCoordinator workspace, out _) is { } precheck)
+        if (PrecheckFieldLvPropWrite(tableDef, propertyLabel, out TransactionCoordinator workspace, out TableDefinition? def) is { } precheck)
         {
             return precheck;
         }
         if (property == FieldMetadataProperty.DefaultValue
-            && FieldValidationRuleValidator.ValidateDefaultValue(tableDef.Name, column, defaultValue!, CreateExpressionContext(ExpressionUse.DefaultValue), isAccdb: Profile.IsAce, cache: _workspace.Transactions.Depth == 0 ? _session.ExpressionPrograms : null) is { } validationFailure)
+            && FieldValidationRuleValidator.ValidateDefaultValue(tableDef.Name, column, defaultValue!, CreateExpressionContext(ExpressionUse.DefaultValue), isAccdb: Profile.IsAce, cache: _workspace.Transactions.Depth == 0 ? _session.ExpressionPrograms : null, table: def) is { } validationFailure)
         {
             return CallResult.Fail(validationFailure);
         }

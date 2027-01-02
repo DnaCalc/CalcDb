@@ -247,7 +247,7 @@ public sealed unsafe class Wave39ComDaoIdentityAndQueryDefTests : IDisposable
         AssertDaoError(Method(db, "OpenRecordset", "SELECT @@IDENTITY", 1), 3011, "DAO.Database");
         AssertNotModelled(Method(db, "OpenRecordset", "SELECT @@IDENTITY", 2), "NotModelled.IdentityRecordsetType");
         AssertNotModelled(Method(db, "OpenRecordset", "SELECT @@IDENTITY"), "NotModelled.IdentityRecordsetType");
-        AssertNotModelled(Method(db, "OpenRecordset", "SELECT @@IDENTITY AS [Ident]", 4), "NotModelled.ParameterMarker");
+        AssertNotModelled(Method(db, "OpenRecordset", "SELECT @@IDENTITY AS [Ident]", 4), "NotModelled.IdentityQuery");
 
         // Explicit AutoNumber assignment during Recordset.AddNew marks @@IDENTITY as unrecorded until a generated insert.
         Assert.Null(Method(rs, "AddNew").Failure);

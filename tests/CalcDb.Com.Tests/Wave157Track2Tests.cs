@@ -392,8 +392,9 @@ public sealed unsafe class Wave157Track2Tests : IDisposable
         Ok(Method(rs, "Close"));
 
         // Unrecorded Decimal expression (1.5 + 2.25: mixed-scale Decimal literals -> DAO type 20 without recorded precision/scale)
-        // retains explicit NotModelled.AdoDecimalExpressionMetadata refusal,
-        // and mixed-scale stored Decimal addition (N + N2) retains NotModelled.ExpressionFieldType.
+        // retains explicit NotModelled.AdoDecimalExpressionMetadata refusal, while mixed-scale stored Decimal addition
+        // (N DECIMAL(18,4) + N2 DECIMAL(10,2)) reports exact ADO metadata per evidence/r-q129-expr-funcs/scalar-decimal-and-null-args-accdb
+        // (ars_ado_d2_d4: adNumeric=131, DefinedSize=19, Precision=max(18-4,10-2)+max(4,2)=18, NumericScale=4, Attributes=114).
         AdoRecordsetObject rsCdec = Recover<AdoRecordsetObject>(Ok(Method(cn, "Execute", "SELECT 1.5 + 2.25 AS DecExpr FROM D")));
         DispatchObject cdecFlds = Recover<DispatchObject>(Ok(Get(rsCdec, "Fields")));
         DispatchObject cdecCol = Item(cdecFlds, "DecExpr");
@@ -404,8 +405,11 @@ public sealed unsafe class Wave157Track2Tests : IDisposable
         AdoRecordsetObject rsMixed = Recover<AdoRecordsetObject>(Ok(Method(cn, "Execute", "SELECT N + N2 AS MixN FROM D")));
         DispatchObject mixedFlds = Recover<DispatchObject>(Ok(Get(rsMixed, "Fields")));
         DispatchObject mixedCol = Item(mixedFlds, "MixN");
-        Failure mixFail = Fail(Get(mixedCol, "Precision"));
-        Assert.Contains("NotModelled.ExpressionFieldType", mixFail.Description);
+        Assert.Equal(131, Int32Value(Ok(Get(mixedCol, "Type"))));
+        Assert.Equal(19, Int32Value(Ok(Get(mixedCol, "DefinedSize"))));
+        Assert.Equal(18, ByteValue(Ok(Get(mixedCol, "Precision"))));
+        Assert.Equal(4, ByteValue(Ok(Get(mixedCol, "NumericScale"))));
+        Assert.Equal(114, Int32Value(Ok(Get(mixedCol, "Attributes"))));
         Ok(Method(rsMixed, "Close"));
 
         // Shape classification without SQL re-parse: verify BoundSelect-backed AdoSelectShape directly and

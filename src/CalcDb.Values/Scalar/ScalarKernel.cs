@@ -1044,7 +1044,8 @@ public static unsafe partial class ScalarKernel
     private static ScalarOutcome? Admit(in ScalarDescriptor d, NativeVariant* v) => Tag(v) switch
     {
         VarType.Null or VarType.Bstr or VarType.UI1 or VarType.I2 or VarType.I4 or VarType.I8 or VarType.R4 or VarType.R8
-            or VarType.Currency or VarType.Decimal or VarType.Date or VarType.Bool => null,
+            or VarType.Currency or VarType.Date or VarType.Bool => null,
+        VarType.Decimal => OwnedVariant.TryReadDecimal(*v, out _, out _) ? null : Failure(d, OleAut.E_INVALIDARG),
         VarType.Empty => Open(d, NotModelledCase.EmptyOperand),
         _ => Open(d, NotModelledCase.UnsupportedOperandType),
     };

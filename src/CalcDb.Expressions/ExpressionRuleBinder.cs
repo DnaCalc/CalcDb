@@ -100,7 +100,8 @@ public sealed class ExpressionRuleBinder(ExpressionContext query) : IMutationRul
         ColumnDescriptor column,
         string text,
         out string? notAdmitted,
-        out ExpressionFailure? bindFailure)
+        out ExpressionFailure? bindFailure,
+        ExpressionProgramCache? cache = null)
     {
         bindFailure = null;
         string trimmed = text.TrimEnd('\0');
@@ -186,7 +187,18 @@ public sealed class ExpressionRuleBinder(ExpressionContext query) : IMutationRul
                 }
             }
         }
-        ExpressionProgram? program = ExpressionProgram.Compile(compileSource, new NoFields(), _default, out ExpressionFailure? failure);
+        ExpressionFailure? failure = null;
+        ExpressionProgram? program = cache is null
+            ? ExpressionProgram.Compile(compileSource, new NoFields(), _default, out failure)
+            : cache.GetOrAdd(
+                new ExpressionProgramCacheKey(
+                    compileSource,
+                    cache.CurrentSchemaGeneration,
+                    "empty-default",
+                    ExpressionProgramCache.BuildCollationKey(_default),
+                    _default.Use,
+                    HasHostContext: false),
+                () => ExpressionProgram.Compile(compileSource, new NoFields(), _default, out failure));
         if (program is null)
         {
             if (failure is { IsNotModelled: false })

@@ -227,8 +227,8 @@ public sealed unsafe class Wave81ComDaoAceParityTests : IDisposable
         AssertNotModelled(Method(db, "OpenRecordset", "SELECT @@IDENTITY AS v FROM EmptyT", 4), "NotModelled.IdentityFromRowCount");
         AssertNotModelled(Method(db, "OpenRecordset", "SELECT @@IDENTITY AS v FROM Two", 4), "NotModelled.IdentityFromRowCount");
         AssertNotModelled(Method(db, "OpenRecordset", "SELECT @@IDENTITY AS v FROM NoSuchTable", 4), "NotModelled.IdentityFromSource");
-        AssertNotModelled(Method(db, "OpenRecordset", "SELECT @@IDENTITY FROM One", 4), "NotModelled.ParameterMarker");
-        AssertNotModelled(Method(db, "OpenRecordset", "SELECT @@IDENTITY AS [v] FROM One", 4), "NotModelled.ParameterMarker");
+        AssertNotModelled(Method(db, "OpenRecordset", "SELECT @@IDENTITY FROM One", 4), "NotModelled.IdentityQuery");
+        AssertNotModelled(Method(db, "OpenRecordset", "SELECT @@IDENTITY AS [v] FROM One", 4), "NotModelled.IdentityQuery");
         AssertNotModelled(Method(db, "OpenRecordset", "SELECT @@IDENTITY AS v FROM One", 2), "NotModelled.IdentityRecordsetType");
 
         Assert.Null(Method(db, "Close").Failure);

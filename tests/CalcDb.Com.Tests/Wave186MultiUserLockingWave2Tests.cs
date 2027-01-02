@@ -621,7 +621,10 @@ public sealed unsafe class Wave186MultiUserLockingWave2Tests : ComManagedTestBas
         Assert.Equal(FailureKind.NotModelled, dt2Fail!.Kind);
         Assert.StartsWith("NotModelled.ExtendedDateTimeClockDefault", dt2Fail.Description, StringComparison.Ordinal);
 
-        Failure? binFail = FieldValidationRuleValidator.ValidateDefaultValue("TClock", binCol, "=Timer()", ctx);
+        // evidence/r-q129-expr-funcs/func-availability-contexts-accdb, func-availability-contexts-mdb (after_clk_bin_timer):
+        // Binary admits Timer() and Date(); unrecorded Binary + Now() stays refused by name.
+        Assert.Null(FieldValidationRuleValidator.ValidateDefaultValue("TClock", binCol, "=Timer()", ctx));
+        Failure? binFail = FieldValidationRuleValidator.ValidateDefaultValue("TClock", binCol, "=Now()", ctx);
         Assert.NotNull(binFail);
         Assert.Equal(FailureKind.NotModelled, binFail!.Kind);
         Assert.StartsWith("NotModelled.Function", binFail.Description, StringComparison.Ordinal);

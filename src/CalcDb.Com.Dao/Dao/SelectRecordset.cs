@@ -5139,7 +5139,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             && _deletedOrdinals is not { Count: > 0 }
             && _deletedRows is not { Count: > 0 }
             && _deletedJoinChildRows is not { Count: > 0 }
-            && !(Plan.IsUnion && colCount == 1 && !IsMdb && !_hasOrderBy && RecordsetType == 4)
+            && !(Plan.IsUnion && !_hasOrderBy && RecordsetType is 2 or 4 or 8)
             && TransactionRefusal("Field.Value") is null
             && IsBulkCursorReadable(resultColumns, IsMdb, RecordsetType, out hasAccdbSnapshotOleColumn);
         long requestedCells = (long)count * colCount;
@@ -5991,13 +5991,11 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
     }
 
     private bool IsUnionAllRowFetchFailure(SqlFailure fetch) =>
-        !IsMdb
-        && !_isDerived
+        !_isDerived
         && _queryEntry is null
         && Plan.IsUnion
         && !_hasOrderBy
-        && Cursor.Columns.Count == 1
-        && RecordsetType == 4
+        && RecordsetType is 2 or 4 or 8
         && !fetch.IsNotModelled
         && fetch.Phase == SqlPhase.Fetch
         && fetch.Number == AceError.ExpressionTooComplex;
@@ -6036,11 +6034,12 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         {
             if (IsUnionAllRowFetchFailure(fetch) && rowsRead > 0 && move == MoveOutcome.Moved && !Cursor.Eof && !Cursor.Bof)
             {
-                // evidence/r-par-1/err-union-bad-late-arm (calls 12-15, 25, 52-55, 69):
-                // on an ACCDB ad-hoc single-column pure UNION ALL (no ORDER BY) snapshot, hitting a failing row (3071)
-                // during GetRows stops returning S_OK with the rows read so far, leaves EOF=False positioned on the
-                // failing row (whose Value reads VT_NULL on the next GetRows), and records DAO 3021 ("No current record.")
-                // from DAO.Recordset in DBEngine.Errors.
+                // evidence/r-par-1/err-union-bad-late-arm (calls 12-15, 25, 52-55, 69) &
+                // evidence/r-q126-order-agg-union/union-all-row-failures-accdb, union-all-row-failures-mdb (f35..f39):
+                // on a pure UNION ALL (no ORDER BY) Snapshot/Dynaset/ForwardOnly cursor, hitting a failing row (3071)
+                // during GetRows stops returning S_OK with the good prefix read so far and leaves EOF=False positioned
+                // on the failing row. Single-column ACCDB snapshots record DAO 3021 (r-par-1); multi-column/Dynaset/MDB
+                // UNION ALL keeps DAO 3071 (r-q126 f35..f39).
                 _deletedCurrent = false;
                 _deletedCursorOrdinal = -1;
                 _deletedAddedRowIndex = -1;
@@ -6048,7 +6047,9 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 _selectOrdinal = nextOrdinal;
                 _movedSinceOpen = true;
                 CaptureNewlyPopulatedSnapshotRows(_selectOrdinal);
-                Engine.Record(Failure.Dao(3021, Source, DaoErrors.NoCurrentRecord));
+                Engine.Record(!IsMdb && Cursor.Columns.Count == 1 && RecordsetType == 4
+                    ? Failure.Dao(3021, Source, DaoErrors.NoCurrentRecord)
+                    : Failure.Dao(3071, Source, DaoErrors.ExpressionTooComplex));
                 reachedEnd = true;
                 return true;
             }
@@ -9217,11 +9218,17 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         {
             return cached;
         }
-        // Gate 4 Finding 2: prefer a zero-allocation fixed-width scalar column to stand _readers[0] without touching
-        // post-write Text/Memo/Binary/OLE pages when resolving RowId for an isolated snapshot epoch.
-        int standIndex = _fastScalarStandCol >= 0 ? _fastScalarStandCol : 0;
-        _ = Cursor.Read(standIndex, out _, out _);
-        RowId? rid = (((IExpressionRow)Cursor).Source(0) as RowReader)?.Current;
+        // W225B Gate 4 Minor #3: obtain the current row's base RowId directly from SelectCursor without
+        // decoding any base column or touching post-write live-cache pages.
+        RowId? rid = Cursor.TryStandCurrentRowId(out RowId stood)
+            ? stood
+            : null;
+        if (rid is null)
+        {
+            int standIndex = _fastScalarStandCol >= 0 ? _fastScalarStandCol : 0;
+            _ = Cursor.Read(standIndex, out _, out _);
+            rid = (((IExpressionRow)Cursor).Source(0) as RowReader)?.Current;
+        }
         if (rid is not null)
         {
             _lastIsolatedSnapshotOrdinal = _selectOrdinal;
@@ -9237,13 +9244,20 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         {
             return false;
         }
-        int standIndex = _fastScalarStandCol >= 0 ? _fastScalarStandCol : 0;
-        _ = Cursor.Read(standIndex, out _, out _);
-        if (_directBaseReader?.Current is not { } rid)
+        RowId? rid = Cursor.TryStandCurrentRowId(out RowId stood)
+            ? stood
+            : null;
+        if (rid is null)
+        {
+            int standIndex = _fastScalarStandCol >= 0 ? _fastScalarStandCol : 0;
+            _ = Cursor.Read(standIndex, out _, out _);
+            rid = _directBaseReader?.Current;
+        }
+        if (rid is not { } resolvedRid)
         {
             return false;
         }
-        return TryOpenAndPositionDeferredViewReader(rid, out reader);
+        return TryOpenAndPositionDeferredViewReader(resolvedRid, out reader);
     }
 
     private bool TryOpenAndPositionDeferredViewReader(RowId rid, out RowReader? reader)

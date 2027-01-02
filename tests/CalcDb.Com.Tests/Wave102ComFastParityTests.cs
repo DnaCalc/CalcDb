@@ -191,8 +191,9 @@ public sealed unsafe class Wave102ComFastParityTests : ComManagedTestBase
         Ok(Method(u0, "Close"));
 
         // Refused neighbours: non-UNION WHERE fetch failure (3071) stays refused at GetRows as NotModelled.GetRowsFetchFailure;
-        // non-Snapshot UNION ALL stays NotModelled.UnionAllRowFailure, while distinct UNION (#27) and top-level
-        // single-column UNION ALL ... ORDER BY (#71, r-par-1/err-union-bad-late-arm) fail ACE 3464 at OpenRecordset.
+        // Dynaset UNION ALL with late row failure now opens and delivers good prefix + VT_NULL per
+        // evidence/r-q126-order-agg-union/union-all-row-failures-accdb (f07_a1r1_clng_d), while distinct UNION (#27) and
+        // top-level single-column UNION ALL ... ORDER BY (#71, r-par-1/err-union-bad-late-arm) fail ACE 3464 at OpenRecordset.
         SelectRecordsetObject nonUnionFail = Recover<SelectRecordsetObject>(Ok(Method(db, "OpenRecordset",
             "SELECT id FROM ER WHERE CLng(tx) > 0", DbOpenSnapshot)));
         using (OwnedVariant nu0 = TakeArray(Ok(Method(nonUnionFail, "GetRows", 30))))
@@ -202,9 +203,18 @@ public sealed unsafe class Wave102ComFastParityTests : ComManagedTestBase
         AssertNotModelledCode(Method(nonUnionFail, "GetRows", 30), "NotModelled.GetRowsFetchFailure");
         Ok(Method(nonUnionFail, "Close"));
 
-        AssertNotModelledCode(Method(db, "OpenRecordset",
-            "SELECT CLng(tx) AS v FROM ER UNION ALL SELECT id AS v FROM ER WHERE id < 50", DbOpenDynaset),
-            "NotModelled.UnionAllRowFailure");
+        SelectRecordsetObject uDyn = Recover<SelectRecordsetObject>(Ok(Method(db, "OpenRecordset",
+            "SELECT CLng(tx) AS v FROM ER UNION ALL SELECT id AS v FROM ER WHERE id < 50", DbOpenDynaset)));
+        using (OwnedVariant d0 = TakeArray(Ok(Method(uDyn, "GetRows", 30))))
+        {
+            Assert.Equal([(0, 1), (0, 30)], SafeArrays.Shape(d0.Pointer->Pointer));
+        }
+        using (OwnedVariant d1 = TakeArray(Ok(Method(uDyn, "GetRows", 30))))
+        {
+            Assert.Equal([(0, 1), (0, 29)], SafeArrays.Shape(d1.Pointer->Pointer));
+        }
+        Assert.False(BoolValue(Ok(Get(uDyn, "EOF"))));
+        Ok(Method(uDyn, "Close"));
         AssertDaoFailure(Method(db, "OpenRecordset",
             "SELECT id AS v FROM ER WHERE id < 50 UNION SELECT CLng(tx) AS v FROM ER", DbOpenSnapshot),
             3464, "DAO.Database", null, publishesErrorInfo: false);

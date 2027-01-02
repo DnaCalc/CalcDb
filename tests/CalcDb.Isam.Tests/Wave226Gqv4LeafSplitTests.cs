@@ -3,6 +3,8 @@ using CalcDb.Format;
 using CalcDb.Isam.Edit;
 using CalcDb.Isam.Transactions;
 using CalcDb.Storage;
+using CalcDb.Catalog;
+using CalcDb.Isam;
 
 namespace CalcDb.Isam.Tests;
 
@@ -1930,6 +1932,112 @@ public sealed class Wave226Gqv4LeafSplitTests
         {
             notAdmitted = null;
             return null;
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 8. Sealed r-q130-gqv4-prefix-leaf-split ACE 16 frozen-fixture replays
+    // -------------------------------------------------------------------------
+
+    [Theory]
+    [InlineData("5db66da6dd52afdb9abe1b04ce488a59a5157a1dd4ecab698741398dedd7ff94", 1803, 2024, 1, 1, new[] { 278, 1525 }, new[] { 0, 11 }, new[] { 2, 555 })] // gqv4-date-prefix-leaf-split-start-accdb
+    [InlineData("5cf93994e5ef29041924ef72249c905f34287fedc7e4075f750888994b686a8b", 1803, 2024, 1, 1, new[] { 278, 1525 }, new[] { 0, 11 }, new[] { 2, 555 })] // gqv4-date-prefix-leaf-split-start-mdb
+    [InlineData("5db66da6dd52afdb9abe1b04ce488a59a5157a1dd4ecab698741398dedd7ff94", 1803, 2026, 1, 1, new[] { 1802, 1 }, new[] { 11, 0 }, new[] { 1, 3603 })] // gqv4-date-prefix-leaf-split-end-accdb
+    [InlineData("5cf93994e5ef29041924ef72249c905f34287fedc7e4075f750888994b686a8b", 1803, 2026, 1, 1, new[] { 1802, 1 }, new[] { 11, 0 }, new[] { 1, 3603 })] // gqv4-date-prefix-leaf-split-end-mdb
+    [InlineData("f8a7592610a14fc72902fd99c84ca2cacbac23579edf64b80d36917cd8ab3906", 4001, 2024, 1, 1, new[] { 1802, 278, 1525 }, new[] { 11, 0, 11 }, new[] { 1, 2, 555 })] // gqv4-date-prefix-leaf-split-middle-accdb
+    [InlineData("c37ac97d68370a07ffa25f477f3056584d4175f3fa35c1306d94beaf906cd040", 4001, 2024, 1, 1, new[] { 1802, 278, 1525 }, new[] { 11, 0, 11 }, new[] { 1, 2, 555 })] // gqv4-date-prefix-leaf-split-middle-mdb
+    [InlineData("134ea20e833d5a0bd34a6e00ff5961c553c6720a4ecfdf1b35b98762b07d93d3", 601, 2024, 1, 1, new[] { 278, 323 }, new[] { 0, 11 }, new[] { 2, 2959 })] // gqv4-date-prefix-leaf-split-nonfull-600-accdb
+    public void RQ130_FrozenFixtures_DatePrefixLeafSplit_MatchesAce16Exact2LeafShape(
+        string fixtureSha256,
+        int insertId,
+        int year,
+        int month,
+        int day,
+        int[] expectedLeafCounts,
+        int[] expectedLeafPrefixes,
+        int[] expectedLeafFreeBytes)
+    {
+        // Replays all 7 sealed ACE 16 probe cases in evidence/r-q130-gqv4-prefix-leaf-split/:
+        // gqv4-date-prefix-leaf-split-start-accdb, gqv4-date-prefix-leaf-split-start-mdb,
+        // gqv4-date-prefix-leaf-split-end-accdb, gqv4-date-prefix-leaf-split-end-mdb,
+        // gqv4-date-prefix-leaf-split-middle-accdb, gqv4-date-prefix-leaf-split-middle-mdb,
+        // gqv4-date-prefix-leaf-split-nonfull-600-accdb (R-FMT-2 gqv4).
+        byte[] raw = NativeFixtures.Read(fixtureSha256);
+        ulong pageCount = (ulong)(raw.Length / PageSize);
+        using var file = new SparseVirtualDatabaseFile(pageCount, PageSize);
+        for (uint p = 0; p < pageCount; p++)
+        {
+            file.SetPage(p, raw[(int)(p * PageSize)..(int)((p + 1) * PageSize)]);
+        }
+        var cache = new PageCache(file, file.Incarnation, PageSize, 256);
+        CatalogSnapshot catalog = CatalogBootstrap.Open(cache, D, pageCount, out CatalogFailure? catErr)!;
+        Assert.Null(catErr);
+        CatalogEntry entry = catalog.LocalTables(D).Single(e => string.Equals(e.Name, "T", StringComparison.OrdinalIgnoreCase));
+        TableDefinition table = TableDefDecoder.Decode(
+            TableDefSegmentView.Open((uint)entry.Id, p =>
+            {
+                using PinLeaseResult lease = new PageSource(cache).PinLease(p);
+                return lease.Succeeded ? lease.Bytes.ToArray() : (ReadOnlyMemory<byte>?)null;
+            }, D, 8, out string? segErr)!,
+            (uint)entry.Id,
+            D,
+            out string? tdefErr)!;
+        Assert.Null(segErr);
+        Assert.Null(tdefErr);
+
+        LogicalIndex logicalIx = table.LogicalIndexes.Single(ix => string.Equals(ix.Name, "IX_D", StringComparison.OrdinalIgnoreCase));
+        PhysicalIndex physical = table.PhysicalIndexes.Single(p => p.Number == logicalIx.PhysicalNumber);
+
+        // Collect all initial leaf entries before the uncovered insert via IndexNavigator.
+        var initialEntries = new List<byte[]>();
+        var preNav = new IndexNavigator(new PageSource(cache), D, physical, table.FirstPage);
+        IndexPosition? pos = preNav.First();
+        Assert.Null(preNav.LastFailure);
+        while (pos is { } cur)
+        {
+            initialEntries.Add(IndexEntryInsert.EncodeEntry(preNav.KeyBytes(cur)!, cur.Row));
+            pos = preNav.Next(cur);
+            Assert.Null(preNav.LastFailure);
+        }
+
+        double insertOa = new DateTime(year, month, day, 0, 0, 0, DateTimeKind.Unspecified).ToOADate();
+        NativeValue[] values =
+        [
+            new NativeValue(NativeKind.Long) { Integer = insertId },
+            new NativeValue(NativeKind.DateTime) { Bits = unchecked((ulong)BitConverter.DoubleToInt64Bits(insertOa)) },
+        ];
+        using PrivateOverlay ov = cache.CreateOverlay(LockerA);
+        using MutationSemantics semantics = MutationSemantics.Compile("T", table, properties: null, NoRules.Instance, D.IndexDescriptor);
+        var writer = new SameWidthWriter(new TableFootprints(cache, D, table, pageCount));
+        CompiledChange compiled = writer.CompileInsert(semantics, values, autoNumberFloor: null, seen: ov);
+        Assert.True(compiled.Change is not null, $"CompileInsert failed: {compiled.NotWritten}");
+        Assert.NotNull(compiled.Change.InsertedRow);
+        RowId placed = compiled.Change.InsertedRow.Value;
+
+        foreach (PageEdit pe in compiled.Change.Edits)
+        {
+            EditResult er = ov.Edit(pe.Page, pe.Delta);
+            Assert.True(er.Succeeded, $"Overlay edit page {pe.Page} failed: {er.Failure} {er.Detail}");
+        }
+        PublicationOutcome pub = cache.Publish(ov, file);
+        Assert.True(pub.Succeeded, $"Publish failed: {pub.Failure}");
+
+        byte[] insertedEntry = IndexEntryInsert.EncodeEntry(EncodeDateKey(insertOa), placed);
+        List<byte[]> expected = SortedWith(initialEntries, insertedEntry);
+        List<uint> leaves = AssertBTreeInvariants(cache, table, physical, expected);
+
+        Assert.Equal(expectedLeafCounts.Length, leaves.Count);
+        var source = new PageSource(cache);
+        for (int i = 0; i < leaves.Count; i++)
+        {
+            using PinLeaseResult pin = source.PinLease(leaves[i]);
+            Assert.True(pin.Succeeded);
+            IndexPage leaf = IndexPages.Decode(pin.Bytes, D, out string? leafErr)!;
+            Assert.Null(leafErr);
+            Assert.True(leaf.IsLeaf);
+            Assert.Equal(expectedLeafCounts[i], IndexPages.Entries(leaf).Length);
+            Assert.Equal(expectedLeafPrefixes[i], leaf.PrefixLength);
+            Assert.Equal(expectedLeafFreeBytes[i], leaf.FreeCount);
         }
     }
 }

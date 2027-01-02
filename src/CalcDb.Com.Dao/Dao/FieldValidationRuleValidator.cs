@@ -151,6 +151,29 @@ internal static class FieldValidationRuleValidator
                     _ => Failure.NotImplemented($"Field.ValidationRule put with unrecorded syntax error ({bindFailure.Message}; qualified.md r-q37 Open)"),
                 };
             }
+            if (bindFailure is { Phase: ExpressionPhase.Bind, Number: 3388 })
+            {
+                // evidence/r-q129-expr-funcs/func-availability-contexts-accdb, func-availability-contexts-mdb
+                // (vr_colhist, vr_coalesce, vr_upper, vr_dfirst, vr_nz, vr_unknown, vr_brk_abs) &
+                // r-expr-1/mut-validation-rules call 236 (CVErr): unknown/domain/bracketed functions fail DAO 3388.
+                string unknownFn = bindFailure.Subject ?? FindFirstUnknownFunction(syntax.Root) ?? "";
+                return Failure.Dao(
+                    3388,
+                    "DAO.Field",
+                    unknownFn.Length > 0
+                        ? $"Unknown function '{unknownFn}' in validation expression or default value on '{tableName}.{column.Name}'."
+                        : bindFailure.Message);
+            }
+            if (bindFailure is { Phase: ExpressionPhase.Bind, Number: 3313 })
+            {
+                // evidence/r-q129-expr-funcs/func-availability-contexts-accdb, func-availability-contexts-mdb (vr_genguid):
+                // GenGUID() in Field.ValidationRule fails DAO 3313 ("Cannot place this validation expression on this field.").
+                return Failure.Dao(3313, "DAO.Field", bindFailure.Message);
+            }
+            if (bindFailure is { Phase: ExpressionPhase.Bind, Number: 3072, Message: ExpressionMessages.FunctionNotAvailable })
+            {
+                return Failure.Dao(3072, "DAO.Field", bindFailure.Message);
+            }
             if (bindFailure is { Phase: ExpressionPhase.Bind, Number: 3072, Message: ExpressionMessages.UnknownFunction }
                 && FindFirstUnknownFunction(syntax.Root) is { } unknownFunction)
             {
@@ -196,7 +219,14 @@ internal static class FieldValidationRuleValidator
     /// (<c>evidence/r-cat-1/field-rules</c> calls 26–35, <c>evidence/r-cat-1b/field-defaultvalue-inputs-text</c>,
     /// <c>evidence/r-q56-dao-ddl-props/field-default-required-put-accdb</c>).
     /// </summary>
-    public static Failure? ValidateDefaultValue(string tableName, ColumnDescriptor column, string text, ExpressionContext context, bool isAccdb = true, ExpressionProgramCache? cache = null)
+    public static Failure? ValidateDefaultValue(
+        string tableName,
+        ColumnDescriptor column,
+        string text,
+        ExpressionContext context,
+        bool isAccdb = true,
+        ExpressionProgramCache? cache = null,
+        TableDefinition? table = null)
     {
         if (text.Length == 0)
         {
@@ -229,50 +259,99 @@ internal static class FieldValidationRuleValidator
             return Failure.NotImplemented($"Field.DefaultValue put with unrecorded syntax error ({syntax.Failure?.Message}; qualified.md r-cat-1/r-cat-1b)");
         }
 
-        // Unquoted bare names on a Text column (e.g. "abc", 255x'd') are stored as text defaults in ACE
-        // (evidence/r-cat-1b/field-defaultvalue-inputs-text calls 11, 61; r-q56-dao-ddl-props/field-default-required-put-accdb).
+        // Unquoted bare names on a Text column (e.g. "abc", 255x'd', bare "Time") are stored as text defaults in ACE
+        // (evidence/r-cat-1b/field-defaultvalue-inputs-text calls 11, 61; r-q56-dao-ddl-props/field-default-required-put-accdb;
+        // evidence/r-q129-expr-funcs/func-availability-contexts-accdb, func-availability-contexts-mdb clk_txt_bare_t).
         if (column.TypeCode == NativeTypes.Text && syntax.Root.Kind == SyntaxKind.Name)
         {
             return null;
         }
 
-        // Date(), Now(), Time(), and Timer() evaluate at DefaultValue runtime on DateTime/Text/Memo/Long/Integer/
-        // Double/Currency/Byte/YesNo/Single/Decimal/BigInt fields
-        // (evidence/r-cat-1b/field-defaultvalue-inputs-text #46;
+        bool isBareNow = syntax.Root is { Kind: SyntaxKind.Name, Bracketed: false, Text: { } bareNowText }
+            && string.Equals(bareNowText, "Now", StringComparison.OrdinalIgnoreCase);
+        bool isBareDateOrTime = syntax.Root is { Kind: SyntaxKind.Name, Bracketed: false, Text: { } bareDtText }
+            && (string.Equals(bareDtText, "Date", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(bareDtText, "Time", StringComparison.OrdinalIgnoreCase));
+
+        // Date(), Now(), Time(), and Timer() (plus bare Now) evaluate at DefaultValue runtime on recorded types:
+        // evidence/r-cat-1b/field-defaultvalue-inputs-text #46;
         // evidence/r-q63-ready-gate/edit-publication-remaining-accdb-mdb c7b9842800.a1 calls 251..255;
         // evidence/r-q93-ready-gate/expr-financial-math-bitexact-and-notmodelled-accdb b4ce3ced09.a1 calls 184..195, 225..231;
         // evidence/r-q95-ready-gate/calcvba-shared-values-format-coercion-and-errors-accdb bf094a5daa.a1 calls 153..277;
         // evidence/r-q99-ready-gate/expr-clock-default-and-find-accdb c68b9d07f5.a1 calls 28..313;
-        // evidence/r-q108-ready-gate/expr-functions-contexts-and-complex-edges-accdb-mdb 1e75b79cd3.a1 calls 336 ACCDB, 880 MDB:
-        // TD.C6 DOUBLE DefaultValue = "=Timer()");
-        // unrecorded column types (ExtendedDateTime, Binary, Ole, Guid, Complex, and non-DOUBLE MDB Timer()) keep NotModelled refusals.
-        string? hostClockFn = FindHostClockFunction(syntax.Root);
-        if (hostClockFn is not null)
+        // evidence/r-q108-ready-gate/expr-functions-contexts-and-complex-edges-accdb-mdb 1e75b79cd3.a1 calls 336 ACCDB, 880 MDB;
+        // evidence/r-q129-expr-funcs/func-availability-contexts-accdb, func-availability-contexts-mdb (clk_bin_date, clk_bin_timer,
+        // clk_ole_now, clk_guid_date, clk_dt_bare_d, clk_dt_bare_n, clk_txt_bare_t, after_dt2_now_def, after_dt2_bare_date_def):
+        // Binary admits Date()/Timer(), Ole (LongBinary) admits Now(), ACCDB ExtendedDateTime (DateTime2) admits Now(),
+        // and Guid + host clock / non-text bare Date/Time fall through to ExpressionRuleBinder.BindDefault for ACE 13 (Type mismatch).
+        string? hostClockFn = isBareNow ? "Now" : FindHostClockFunction(syntax.Root);
+        if (hostClockFn is not null && !isBareDateOrTime)
         {
-            if (column.TypeCode == NativeTypes.ExtendedDateTime)
+            bool hasDate = ContainsCall(syntax.Root, "Date");
+            bool hasNow = isBareNow || ContainsCall(syntax.Root, "Now");
+            bool hasTime = ContainsCall(syntax.Root, "Time");
+            bool hasTimer = ContainsCall(syntax.Root, "Timer");
+
+            if (column.TypeCode == NativeTypes.Guid)
             {
-                return Failure.NotModelled(
-                    "NotModelled.ExtendedDateTimeClockDefault",
-                    $"host-clock function {hostClockFn}() in DefaultValue on DATETIME2 column '{tableName}.{column.Name}'");
+                // r-q129-expr-funcs/func-availability-contexts-accdb, func-availability-contexts-mdb (clk_guid_date):
+                // delegate to ExpressionRuleBinder.BindDefault so GUID + host-clock surfaces ACE 13 ("Type mismatch").
             }
-            bool hasTimer = string.Equals(hostClockFn, "Timer", StringComparison.OrdinalIgnoreCase)
-                || ContainsCall(syntax.Root, "Timer");
-            bool isNewlyRecordedAccdbType = column.TypeCode is NativeTypes.Byte or NativeTypes.Boolean or NativeTypes.Single
-                or NativeTypes.Numeric or NativeTypes.BigInt;
-            bool isRecordedBaseType = column.TypeCode is NativeTypes.DateTime or NativeTypes.Text or NativeTypes.Memo
-                or NativeTypes.Long or NativeTypes.Integer or NativeTypes.Double or NativeTypes.Currency;
-            bool isRecordedDecimalShape = column.TypeCode == NativeTypes.Numeric
-                && column.NumericPrecision == 18
-                && column.NumericScale == 4;
-            bool admitted = isAccdb
-                ? (isRecordedBaseType || (isNewlyRecordedAccdbType && (column.TypeCode != NativeTypes.Numeric || isRecordedDecimalShape)))
-                : (hasTimer ? column.TypeCode == NativeTypes.Double : isRecordedBaseType);
-            if (!admitted)
+            else if (column.TypeCode == NativeTypes.ExtendedDateTime)
             {
-                string refusedFn = !isAccdb && hasTimer && column.TypeCode != NativeTypes.Double ? "Timer" : hostClockFn;
-                return Failure.NotModelled(
-                    "NotModelled.Function",
-                    $"host-clock function {refusedFn}() in DefaultValue on {(isAccdb ? "ACCDB" : "MDB")} column '{tableName}.{column.Name}' (native type 0x{column.TypeCode:X2}, p={column.NumericPrecision}, s={column.NumericScale})");
+                // r-q129-expr-funcs/func-availability-contexts-accdb (after_dt2_now_def): ACCDB DATETIME2 admits Now();
+                // Date(), Time(), and Timer() on DATETIME2 stay refused by name.
+                if (!(isAccdb && hasNow && !hasDate && !hasTime && !hasTimer))
+                {
+                    string refusedDt2Fn = hasTimer ? "Timer" : hasDate ? "Date" : hasTime ? "Time" : hostClockFn;
+                    return Failure.NotModelled(
+                        "NotModelled.ExtendedDateTimeClockDefault",
+                        $"host-clock function {refusedDt2Fn}() in DefaultValue on DATETIME2 column '{tableName}.{column.Name}'");
+                }
+            }
+            else if (column.TypeCode == NativeTypes.Binary)
+            {
+                // r-q129-expr-funcs/func-availability-contexts-accdb, func-availability-contexts-mdb (clk_bin_date, clk_bin_timer):
+                // Binary admits Date() and Timer() on both ACCDB and MDB; Now()/Time() stay refused by name.
+                if (hasNow || hasTime)
+                {
+                    string refusedBinFn = hasNow ? "Now" : "Time";
+                    return Failure.NotModelled(
+                        "NotModelled.Function",
+                        $"host-clock function {refusedBinFn}() in DefaultValue on {(isAccdb ? "ACCDB" : "MDB")} column '{tableName}.{column.Name}' (native type 0x{column.TypeCode:X2}, p={column.NumericPrecision}, s={column.NumericScale})");
+                }
+            }
+            else if (column.TypeCode == NativeTypes.Ole)
+            {
+                // r-q129-expr-funcs/func-availability-contexts-accdb, func-availability-contexts-mdb (clk_ole_now):
+                // LongBinary (Ole) admits Now() on both ACCDB and MDB; Date()/Time()/Timer() stay refused by name.
+                if (hasDate || hasTime || hasTimer)
+                {
+                    string refusedOleFn = hasTimer ? "Timer" : hasDate ? "Date" : "Time";
+                    return Failure.NotModelled(
+                        "NotModelled.Function",
+                        $"host-clock function {refusedOleFn}() in DefaultValue on {(isAccdb ? "ACCDB" : "MDB")} column '{tableName}.{column.Name}' (native type 0x{column.TypeCode:X2}, p={column.NumericPrecision}, s={column.NumericScale})");
+                }
+            }
+            else
+            {
+                bool isNewlyRecordedAccdbType = column.TypeCode is NativeTypes.Byte or NativeTypes.Boolean or NativeTypes.Single
+                    or NativeTypes.Numeric or NativeTypes.BigInt;
+                bool isRecordedBaseType = column.TypeCode is NativeTypes.DateTime or NativeTypes.Text or NativeTypes.Memo
+                    or NativeTypes.Long or NativeTypes.Integer or NativeTypes.Double or NativeTypes.Currency;
+                bool isRecordedDecimalShape = column.TypeCode == NativeTypes.Numeric
+                    && column.NumericPrecision == 18
+                    && column.NumericScale == 4;
+                bool admitted = isAccdb
+                    ? (isRecordedBaseType || (isNewlyRecordedAccdbType && (column.TypeCode != NativeTypes.Numeric || isRecordedDecimalShape)))
+                    : (hasTimer ? column.TypeCode == NativeTypes.Double : isRecordedBaseType);
+                if (!admitted)
+                {
+                    string refusedFn = !isAccdb && hasTimer && column.TypeCode != NativeTypes.Double ? "Timer" : hostClockFn;
+                    return Failure.NotModelled(
+                        "NotModelled.Function",
+                        $"host-clock function {refusedFn}() in DefaultValue on {(isAccdb ? "ACCDB" : "MDB")} column '{tableName}.{column.Name}' (native type 0x{column.TypeCode:X2}, p={column.NumericPrecision}, s={column.NumericScale})");
+                }
             }
         }
 
@@ -285,14 +364,27 @@ internal static class FieldValidationRuleValidator
             context.TextOrder,
             context.Ansi92Like);
 
-        ExpressionFailure? bindFailure = null;
-        ExpressionProgram? bound = CompileCached(
-            cache,
-            source,
-            "empty-default",
-            evalContext,
-            () => ExpressionProgram.Compile(source, EmptySchema.Instance, evalContext, out bindFailure));
-        if (bound is null)
+        TableDefinition effectiveTable = table ?? new TableDefinition
+        {
+            FirstPage = 0,
+            Segments = [],
+            TableType = 0x4E,
+            RowCount = 0,
+            AutoNumber = 0,
+            ComplexAutoNumber = 0,
+            MaxColumns = 1,
+            ColumnCount = 1,
+            VariableColumns = 0,
+            LogicalIndexCount = 0,
+            RealIndexCount = 0,
+            OwnedMap = default,
+            FreeMap = default,
+            Columns = [column],
+        };
+
+        var ruleBinder = new ExpressionRuleBinder(evalContext);
+        using IFieldDefault? boundDefault = ruleBinder.BindDefault(effectiveTable, column, source, out string? notAdmitted, out ExpressionFailure? bindFailure, cache);
+        if (boundDefault is null)
         {
             if (bindFailure is { IsNotModelled: true })
             {
@@ -304,40 +396,76 @@ internal static class FieldValidationRuleValidator
                     ? Failure.Dao(3320, "DAO.Field", SyntaxErrorDescription)
                     : Failure.NotImplemented($"Field.DefaultValue put with unrecorded syntax error ({bindFailure.Message}; qualified.md r-cat-1/r-cat-1b)");
             }
+            if (bindFailure is { Phase: ExpressionPhase.Bind, Number: 3388 })
+            {
+                // evidence/r-cat-1/field-rules calls 31-35 & evidence/r-q129-expr-funcs/func-availability-contexts-accdb,
+                // func-availability-contexts-mdb (dv_colhist, dv_coalesce, dv_upper, dv_dfirst, dv_nz, dv_unknown, dv_brk_abs):
+                // 3388 from DAO.Field, no IErrorInfo.
+                string unknownFn = bindFailure.Subject ?? FindFirstUnknownFunction(syntax.Root) ?? "";
+                return Failure.Dao(
+                    3388,
+                    "DAO.Field",
+                    unknownFn.Length > 0
+                        ? $"Unknown function '{unknownFn}' in validation expression or default value on '{tableName}.{column.Name}'."
+                        : bindFailure.Message);
+            }
+            if (bindFailure is { Phase: ExpressionPhase.Bind, Number: 3072, Message: ExpressionMessages.FunctionNotAvailable })
+            {
+                // evidence/r-q129-expr-funcs/func-availability-contexts-accdb, func-availability-contexts-mdb (dv_input):
+                // Input(1, 1) in Field.DefaultValue fails DAO 3072 ("Function is not available in expressions").
+                return Failure.Dao(3072, "DAO.Field", bindFailure.Message);
+            }
             if (bindFailure is { Phase: ExpressionPhase.Bind, Number: 3072, Message: ExpressionMessages.UnknownFunction }
                 && FindFirstUnknownFunction(syntax.Root) is { } unknownFunction)
             {
-                // evidence/r-cat-1/field-rules calls 31-35: 3388 from DAO.Field, no IErrorInfo.
                 return Failure.Dao(
                     3388,
                     "DAO.Field",
                     $"Unknown function '{unknownFunction}' in validation expression or default value on '{tableName}.{column.Name}'.");
             }
+            if (bindFailure is { Phase: ExpressionPhase.Bind, Number: 13 })
+            {
+                // evidence/r-q129-expr-funcs/func-availability-contexts-accdb, func-availability-contexts-mdb
+                // (clk_guid_date, clk_dt_bare_d, after_dt2_bare_date_def): DAO 13 ("Type mismatch", no help file, HelpContext -1, no IErrorInfo).
+                return Failure.Dao(13, "DAO.Field", bindFailure.Message);
+            }
+            if (notAdmitted is not null)
+            {
+                if (TrySplitNotModelled(notAdmitted, out string nmCode, out string nmDetail))
+                {
+                    return Failure.NotModelled(nmCode, nmDetail);
+                }
+                return Failure.NotImplemented($"Field.DefaultValue put not admitted ({notAdmitted})");
+            }
             return Failure.NotImplemented($"Field.DefaultValue put that fails binding ({bindFailure?.Number}: {bindFailure?.Message}; not recorded)");
         }
 
-        using ExpressionEvaluator evaluator = bound.CreateEvaluator();
-        if (!evaluator.Evaluate(EmptyRow.Instance, evalContext))
+        if (!boundDefault.Sample(out NativeVariant evaluated, out string? sampleFail))
         {
-            ExpressionFailure? evalFail = evaluator.LastFailure;
-            if (evalFail is { IsNotModelled: true })
+            if (sampleFail is not null)
             {
-                return Failure.NotModelled(evalFail.NotModelled ?? "NotModelled.DefaultValueEval", evalFail.Message);
+                if (TrySplitNotModelled(sampleFail, out string nmCode, out string nmDetail))
+                {
+                    return Failure.NotModelled(nmCode, nmDetail);
+                }
+                if (TryParseAceErrorPrefix(sampleFail, out int aceNum, out string aceMsg))
+                {
+                    // evidence/r-q63-ready-gate/edit-publication-remaining-accdb-mdb c7b9842800.a1 call 262 ("1/0"): DAO 11;
+                    // evidence/r-q95-ready-gate / r-q99-ready-gate: Byte/YesNo clock default overflow: DAO 6;
+                    // runtime Type mismatch: DAO 13.
+                    if (aceNum is AceError.DivisionByZero or AceError.Overflow or 13)
+                    {
+                        return Failure.Dao(aceNum, "DAO.Field", aceMsg);
+                    }
+                }
+                if (sampleFail.Contains("hr 0x80020005", StringComparison.OrdinalIgnoreCase))
+                {
+                    return Failure.Dao(13, "DAO.Field", "Type mismatch");
+                }
             }
-            // evidence/r-q63-ready-gate/edit-publication-remaining-accdb-mdb c7b9842800.a1 call 262 ("1/0"):
-            // VBA runtime division by zero fails DAO 11 (0x800A000B) from DAO.Field with no help file, HelpContext -1, no IErrorInfo.
-            if (evalFail is { Number: AceError.DivisionByZero })
-            {
-                return Failure.Dao(AceError.DivisionByZero, "DAO.Field", evalFail.Message);
-            }
-            if (evalFail is { Number: 13 })
-            {
-                return Failure.Dao(13, "DAO.Field", evalFail.Message);
-            }
-            return Failure.NotImplemented($"Field.DefaultValue put evaluation failure ({evalFail?.Number}: {evalFail?.Message}; not recorded)");
+            return Failure.NotImplemented($"Field.DefaultValue put evaluation failure ({sampleFail}; not recorded)");
         }
 
-        NativeVariant evaluated = evaluator.Value;
         if (evaluated.Vt == (ushort)VarType.Null)
         {
             return null;
@@ -368,13 +496,13 @@ internal static class FieldValidationRuleValidator
         NativeVariant candidate = evaluated;
         // BUG-CRB-059 (evidence/r-q66-ready-gate/value-diff-defaults-and-dup-create-sql-accdb 69b549cbae.a1 calls 59-61,
         // matching EditFrame.cs): only draft DECIMAL(38, 0) is recorded as accepting fractional non-clock DefaultValue
-        // strings; ACCDB host-clock defaults (=Timer()/=Date()/=Now()/=Time()) on DECIMAL(18, 4) scale-truncate to 4 digits
-        // (evidence/r-q99-ready-gate/expr-clock-default-and-find-accdb c68b9d07f5.a1 calls 28, 35, 42, 49);
-        // other over-scale defaults on DECIMAL(p, s) columns stay refused cleanly via AssignmentConversion.
+        // strings; ACCDB host-clock defaults (=Timer()/=Date()/=Now()/=Time()) on DECIMAL(18, 4) are rounded by
+        // ExpressionRuleBinder.Default.Sample to 4 digits (evidence/r-q99-ready-gate/expr-clock-default-and-find-accdb
+        // c68b9d07f5.a1 calls 28, 35, 42, 49); other over-scale defaults on DECIMAL(p, s) stay refused via AssignmentConversion.
         bool allowDecimalScaleTruncation = column.TypeCode == NativeTypes.Numeric
             && evaluated.Vt != (ushort)VarType.Null
-            && ((column.NumericPrecision == 38 && column.NumericScale == 0)
-                || (isAccdb && hostClockFn is not null && column.NumericPrecision == 18 && column.NumericScale == 4));
+            && column.NumericPrecision == 38
+            && column.NumericScale == 0;
         if (allowDecimalScaleTruncation)
         {
             unsafe
@@ -397,19 +525,14 @@ internal static class FieldValidationRuleValidator
 
         // evidence/r-q95-ready-gate/calcvba-shared-values-format-coercion-and-errors-accdb (bf094a5daa.a1 calls 163, 176) and
         // evidence/r-q99-ready-gate/expr-clock-default-and-find-accdb (c68b9d07f5.a1 calls 72, 120, 144, 180, 204, 240):
-        // Integer (Int16), Byte (0..255), and YesNo (signed Int16 -32768..32767) clock defaults outside range fail
-        // DAO 6 (0x800A0006, "Overflow", DAO.Field, HelpFile=null, HelpContext=-1, no IErrorInfo), whereas in-range
-        // values (=Time(), =Timer() / 1000) succeed.
-        if ((column.TypeCode == NativeTypes.Integer && (candidate.Type == VarType.Date || hostClockFn is not null))
-            || (hostClockFn is not null && column.TypeCode is NativeTypes.Byte or NativeTypes.Boolean))
+        // Integer (Int16) Date/clock defaults outside range fail DAO 6 (0x800A0006, "Overflow", DAO.Field, HelpFile=null,
+        // HelpContext=-1, no IErrorInfo); Byte/YesNo clock defaults are validated by ExpressionRuleBinder.CheckClockDefaultRange.
+        if (column.TypeCode == NativeTypes.Integer && (candidate.Type == VarType.Date || hostClockFn is not null))
         {
             if (TryExtractNumericDouble(in candidate, evalContext.Lcid, out double numericValue))
             {
                 double rounded = Math.Round(numericValue, MidpointRounding.ToEven);
-                (double minVal, double maxVal) = column.TypeCode == NativeTypes.Byte
-                    ? ((double)byte.MinValue, (double)byte.MaxValue)
-                    : ((double)short.MinValue, (double)short.MaxValue);
-                if (double.IsNaN(rounded) || rounded < minVal || rounded > maxVal)
+                if (double.IsNaN(rounded) || rounded < short.MinValue || rounded > short.MaxValue)
                 {
                     return Failure.Dao(6, "DAO.Field", "Overflow");
                 }
@@ -717,5 +840,38 @@ internal static class FieldValidationRuleValidator
                 result = 0;
                 return false;
         }
+    }
+
+    private static bool TrySplitNotModelled(string text, out string code, out string detail)
+    {
+        if (text.StartsWith("NotModelled.", StringComparison.Ordinal))
+        {
+            int colon = text.IndexOf(':');
+            if (colon > 0)
+            {
+                code = text[..colon].Trim();
+                detail = text[(colon + 1)..].Trim();
+                return true;
+            }
+            code = text.Trim();
+            detail = text.Trim();
+            return true;
+        }
+        code = string.Empty;
+        detail = string.Empty;
+        return false;
+    }
+
+    private static bool TryParseAceErrorPrefix(string text, out int number, out string message)
+    {
+        int colon = text.IndexOf(':');
+        if (colon > 0 && int.TryParse(text.AsSpan(0, colon).Trim(), out number))
+        {
+            message = text[(colon + 1)..].Trim();
+            return true;
+        }
+        number = 0;
+        message = string.Empty;
+        return false;
     }
 }

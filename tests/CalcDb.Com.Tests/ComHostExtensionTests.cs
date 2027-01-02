@@ -708,7 +708,9 @@ public sealed unsafe partial class ComHostExtensionTests
                     nint rsPtr = OpenSelectRecordset(dbPtr, "SELECT ID, S FROM T ORDER BY ID", 2);
                     try
                     {
-                        // 1. Standalone default: FindFirst fails NotModelled.Function (DISP_E_EXCEPTION with scode E_NOTIMPL) and Query expression fails ACE 3085 cleanly.
+                        // 1. Standalone default: FindFirst fails ACE 3072 ("Unknown function name", 0x800A0C00;
+                        // evidence/r-q129-expr-funcs/func-availability-contexts-accdb, func-availability-contexts-mdb)
+                        // and Query expression fails ACE 3085 cleanly.
                         int findFirstId = GetDispId(rsPtr, "FindFirst");
                         NativeVariant critVar = new() { Vt = (ushort)VarType.Bstr, Pointer = SysAllocString("CalcDbEcho(ID) = 2") };
                         DispParams findDp = new() { Args = (nint)(&critVar), ArgCount = 1 };
@@ -716,7 +718,8 @@ public sealed unsafe partial class ComHostExtensionTests
                         int hrStandalone = ((delegate* unmanaged<nint, int, Guid*, uint, ushort, DispParams*, NativeVariant*, ExcepInfo*, uint*, int>)(*(nint**)rsPtr)[6])(
                             rsPtr, findFirstId, &iidNull, 1033, (ushort)InvokeKind.Method, &findDp, null, &findEx, null);
                         Assert.Equal(HResults.DISP_E_EXCEPTION, hrStandalone);
-                        Assert.Equal(HResults.E_NOTIMPL, findEx.Scode);
+                        Assert.Equal(unchecked((int)0x800A0C00), findEx.Scode);
+                        Assert.Equal("Unknown function name", Marshal.PtrToStringBSTR(findEx.Description));
                         FreeExcepInfo(ref findEx);
 
                         {
@@ -725,9 +728,13 @@ public sealed unsafe partial class ComHostExtensionTests
                             Assert.Equal(3085, nzFail!.Number);
                         }
                         {
+                            // evidence/r-q129-expr-funcs/func-availability-contexts-accdb, func-availability-contexts-mdb (sel_unknown):
+                            // standalone unknown function in Query fails ACE 3085 ("Undefined function 'CalcDbEcho' in expression.").
                             ExpressionProgram? missingHostExpr = db.CompileExpression("CalcDbEcho(42)", Schema, ExpressionUse.Query, out ExpressionFailure? standaloneFail);
                             Assert.Null(missingHostExpr);
-                            Assert.True(standaloneFail!.IsNotModelled);
+                            Assert.NotNull(standaloneFail);
+                            Assert.False(standaloneFail!.IsNotModelled);
+                            Assert.Equal(3085, standaloneFail.Number);
                         }
 
                         // 2. Opt-in ComHostExtensionSession attached to Database executes UDF on Select.FindFirst and direct CompileExpression.
@@ -892,8 +899,11 @@ public sealed unsafe partial class ComHostExtensionTests
                         _ = ReleaseCom(errsPtr);
                     }
 
+                    // evidence/r-q129-expr-funcs/func-availability-contexts-accdb, func-availability-contexts-mdb:
+                    // standalone unknown function in SELECT/WHERE fails ACE 3085 (0x800A0C0D; WHERE binds before SELECT list).
                     Assert.Equal(HResults.DISP_E_EXCEPTION, TryOpenSelectRecordset(dbPtr, "SELECT HostDouble(ID) AS D FROM T1 WHERE HostFilter(ID) <> 0 ORDER BY ID", 4, out _, out ExcepInfo detachedEx));
-                    Assert.Equal(HResults.E_NOTIMPL, detachedEx.Scode);
+                    Assert.Equal(unchecked((int)0x800A0C0D), detachedEx.Scode);
+                    Assert.Equal("Undefined function 'HostFilter' in expression.", Marshal.PtrToStringBSTR(detachedEx.Description));
                     FreeExcepInfo(ref detachedEx);
 
                     // 2. Attach ComHostExtensionSession registering COM IDispatch UDFs.
@@ -1146,7 +1156,8 @@ public sealed unsafe partial class ComHostExtensionTests
 
                         db.HostContext = null;
                         Assert.Equal(HResults.DISP_E_EXCEPTION, TryInvokeStr1(selRs, "FindFirst", "HostDouble(V) = 40", out ExcepInfo sDetAfterEx));
-                        Assert.StartsWith("NotModelled.Function:", Marshal.PtrToStringBSTR(sDetAfterEx.Description));
+                        Assert.Equal(unchecked((int)0x800A0C00), sDetAfterEx.Scode);
+                        Assert.Equal("Unknown function name", Marshal.PtrToStringBSTR(sDetAfterEx.Description));
                         FreeExcepInfo(ref sDetAfterEx);
 
                         // Swap to x3 -> SAME text "HostDouble(V) = 40" rebinds (10/20/30 * 3 != 40 -> NoMatch=True, row 0).
@@ -2031,214 +2042,214 @@ public sealed unsafe partial class ComHostExtensionTests
             switch (dispId)
             {
                 case 1: // CalcDbEcho(x)
-                {
-                    if (count != 1) return HResults.DISP_E_BADPARAMCOUNT;
-                    if (result is not null)
                     {
-                        NativeVariant src = rgvarg[0];
-                        if (src.Vt == (ushort)VarType.Bstr)
+                        if (count != 1) return HResults.DISP_E_BADPARAMCOUNT;
+                        if (result is not null)
+                        {
+                            NativeVariant src = rgvarg[0];
+                            if (src.Vt == (ushort)VarType.Bstr)
+                            {
+                                result->Vt = (ushort)VarType.Bstr;
+                                result->Pointer = src.Pointer == 0 ? 0 : SysAllocString(Marshal.PtrToStringBSTR(src.Pointer));
+                            }
+                            else
+                            {
+                                *result = src;
+                            }
+                        }
+                        return HResults.S_OK;
+                    }
+                case 2: // CalcDbOpt(Optional a, Optional b = 7)
+                    {
+                        if (count != 2) return HResults.DISP_E_BADPARAMCOUNT;
+                        // Reversed DISPPARAMS: rgvarg[1] is a (logical 0), rgvarg[0] is b (logical 1).
+                        NativeVariant a = rgvarg[1];
+                        NativeVariant b = rgvarg[0];
+                        bool isMissing = a.Vt == (ushort)VarType.Error && unchecked((int)a.Int64) == HostInvocation.DispEParamNotFound;
+                        string typeName = (VarType)a.Vt switch
+                        {
+                            VarType.Error => "Error",
+                            VarType.Null => "Null",
+                            VarType.Empty => "Empty",
+                            VarType.I4 => "Long",
+                            VarType.Bstr => "String",
+                            _ => ((VarType)a.Vt).ToString(),
+                        };
+                        int bVal = *(int*)&b.Int64;
+                        if (result is not null)
                         {
                             result->Vt = (ushort)VarType.Bstr;
-                            result->Pointer = src.Pointer == 0 ? 0 : SysAllocString(Marshal.PtrToStringBSTR(src.Pointer));
+                            result->Pointer = SysAllocString($"{isMissing}|{typeName}|{bVal}");
                         }
-                        else
-                        {
-                            *result = src;
-                        }
+                        return HResults.S_OK;
                     }
-                    return HResults.S_OK;
-                }
-                case 2: // CalcDbOpt(Optional a, Optional b = 7)
-                {
-                    if (count != 2) return HResults.DISP_E_BADPARAMCOUNT;
-                    // Reversed DISPPARAMS: rgvarg[1] is a (logical 0), rgvarg[0] is b (logical 1).
-                    NativeVariant a = rgvarg[1];
-                    NativeVariant b = rgvarg[0];
-                    bool isMissing = a.Vt == (ushort)VarType.Error && unchecked((int)a.Int64) == HostInvocation.DispEParamNotFound;
-                    string typeName = (VarType)a.Vt switch
-                    {
-                        VarType.Error => "Error",
-                        VarType.Null => "Null",
-                        VarType.Empty => "Empty",
-                        VarType.I4 => "Long",
-                        VarType.Bstr => "String",
-                        _ => ((VarType)a.Vt).ToString(),
-                    };
-                    int bVal = *(int*)&b.Int64;
-                    if (result is not null)
-                    {
-                        result->Vt = (ushort)VarType.Bstr;
-                        result->Pointer = SysAllocString($"{isMissing}|{typeName}|{bVal}");
-                    }
-                    return HResults.S_OK;
-                }
                 case 3: // CalcDbDouble(Double x)
-                {
-                    if (count != 1) return HResults.DISP_E_BADPARAMCOUNT;
-                    if (rgvarg[0].Vt != (ushort)VarType.R8)
                     {
-                        if (puArgErr is not null) *puArgErr = 0;
-                        return HResults.DISP_E_TYPEMISMATCH;
-                    }
-                    if (result is not null)
-                    {
-                        result->Vt = (ushort)VarType.R8;
-                        result->Double = rgvarg[0].Double * 2.0;
-                    }
-                    return HResults.S_OK;
-                }
-                case 4: // CalcDbCheckArgs(a, b, c) — reports failing rgvarg index via *puArgErr!
-                {
-                    if (count != 3) return HResults.DISP_E_BADPARAMCOUNT;
-                    for (uint rg = 0; rg < count; rg++)
-                    {
-                        int val = *(int*)&rgvarg[rg].Int64;
-                        if (val < 0)
+                        if (count != 1) return HResults.DISP_E_BADPARAMCOUNT;
+                        if (rgvarg[0].Vt != (ushort)VarType.R8)
                         {
-                            if (puArgErr is not null) *puArgErr = rg;
+                            if (puArgErr is not null) *puArgErr = 0;
                             return HResults.DISP_E_TYPEMISMATCH;
                         }
+                        if (result is not null)
+                        {
+                            result->Vt = (ushort)VarType.R8;
+                            result->Double = rgvarg[0].Double * 2.0;
+                        }
+                        return HResults.S_OK;
                     }
-                    if (result is not null)
+                case 4: // CalcDbCheckArgs(a, b, c) — reports failing rgvarg index via *puArgErr!
                     {
-                        result->Vt = (ushort)VarType.I4;
-                        *(int*)&result->Int64 = 1;
-                    }
-                    return HResults.S_OK;
-                }
-                case 5: // MutatePair(ByRef a As Long, ByRef b As Long) As Variant (returns VT_BYREF|VT_BSTR)
-                {
-                    if (count != 2) return HResults.DISP_E_BADPARAMCOUNT;
-                    // Reversed DISPPARAMS: rgvarg[1] is a, rgvarg[0] is b.
-                    NativeVariant argA = rgvarg[1];
-                    NativeVariant argB = rgvarg[0];
-                    if (argA.Vt != (ushort)(VarType.I4 | VarType.ByRef) || argB.Vt != (ushort)(VarType.I4 | VarType.ByRef))
-                    {
-                        return HResults.DISP_E_TYPEMISMATCH;
-                    }
-                    int* pA = (int*)argA.Pointer;
-                    int* pB = (int*)argB.Pointer;
-                    int beforeB = *pB;
-                    *pA += 10;
-                    int afterB = *pB;
-
-                    OverwriteIndirectReturn($"{beforeB}->{afterB}");
-                    if (result is not null)
-                    {
-                        result->Vt = (ushort)(VarType.Bstr | VarType.ByRef);
-                        result->Pointer = (nint)_indirectReturnCell;
-                    }
-                    return HResults.S_OK;
-                }
-                case 6: // FailDeferred(mode)
-                {
-                    if (count != 1) return HResults.DISP_E_BADPARAMCOUNT;
-                    int mode = *(int*)&rgvarg[0].Int64;
-                    PublishErrorInfo("ComUdfHost", "Immediate IErrorInfo detail");
-                    if (excepInfo is not null)
-                    {
-                        *excepInfo = default;
-                        excepInfo->Scode = unchecked((int)0x800A9C68);
-                        excepInfo->DeferredFillIn = mode == 1
-                            ? (nint)(delegate* unmanaged<ExcepInfo*, int>)&DeferredFillSuccess
-                            : (nint)(delegate* unmanaged<ExcepInfo*, int>)&DeferredFillFail;
-                    }
-                    return HResults.DISP_E_EXCEPTION;
-                }
-                case 7: // ReentrantCallback(x)
-                {
-                    ReentrantCallCount++;
-                    _onReentrantCall?.Invoke();
-                    if (result is not null)
-                    {
-                        result->Vt = (ushort)VarType.Bstr;
-                        result->Pointer = SysAllocString("reentered");
-                    }
-                    return HResults.S_OK;
-                }
-                case 8: // HostTag (PropertyGet)
-                {
-                    if ((flags & 2) == 0) return HResults.DISP_E_MEMBERNOTFOUND;
-                    if (result is not null)
-                    {
-                        result->Vt = (ushort)VarType.Bstr;
-                        result->Pointer = SysAllocString("com-host-v1");
-                    }
-                    return HResults.S_OK;
-                }
-                case 9: // HostSetting (PropertyPut with DISPID_PROPERTYPUT = -3)
-                {
-                    if ((flags & 4) == 0 || count != 1 || parameters->NamedArgCount != 1)
-                    {
-                        return HResults.DISP_E_PARAMNOTFOUND;
-                    }
-                    int* named = (int*)parameters->NamedArgs;
-                    if (named[0] != -3)
-                    {
-                        return HResults.DISP_E_PARAMNOTFOUND;
-                    }
-                    LastHostSetting = *(int*)&rgvarg[0].Int64;
-                    return HResults.S_OK;
-                }
-                case 10: // CalcDbEnvOk()
-                {
-                    if (result is not null)
-                    {
-                        result->Vt = (ushort)VarType.Bool;
-                        *(short*)&result->Int64 = -1;
-                    }
-                    return HResults.S_OK;
-                }
-                case 11: // HostCounter (PropertyGet + PropertyPut)
-                {
-                    if ((flags & 2) != 0)
-                    {
+                        if (count != 3) return HResults.DISP_E_BADPARAMCOUNT;
+                        for (uint rg = 0; rg < count; rg++)
+                        {
+                            int val = *(int*)&rgvarg[rg].Int64;
+                            if (val < 0)
+                            {
+                                if (puArgErr is not null) *puArgErr = rg;
+                                return HResults.DISP_E_TYPEMISMATCH;
+                            }
+                        }
                         if (result is not null)
                         {
                             result->Vt = (ushort)VarType.I4;
-                            *(int*)&result->Int64 = HostCounterValue;
+                            *(int*)&result->Int64 = 1;
                         }
                         return HResults.S_OK;
                     }
-                    if ((flags & 4) != 0 && count == 1 && parameters->NamedArgCount == 1
-                        && ((int*)parameters->NamedArgs)[0] == -3)
+                case 5: // MutatePair(ByRef a As Long, ByRef b As Long) As Variant (returns VT_BYREF|VT_BSTR)
                     {
-                        HostCounterValue = *(int*)&rgvarg[0].Int64;
+                        if (count != 2) return HResults.DISP_E_BADPARAMCOUNT;
+                        // Reversed DISPPARAMS: rgvarg[1] is a, rgvarg[0] is b.
+                        NativeVariant argA = rgvarg[1];
+                        NativeVariant argB = rgvarg[0];
+                        if (argA.Vt != (ushort)(VarType.I4 | VarType.ByRef) || argB.Vt != (ushort)(VarType.I4 | VarType.ByRef))
+                        {
+                            return HResults.DISP_E_TYPEMISMATCH;
+                        }
+                        int* pA = (int*)argA.Pointer;
+                        int* pB = (int*)argB.Pointer;
+                        int beforeB = *pB;
+                        *pA += 10;
+                        int afterB = *pB;
+
+                        OverwriteIndirectReturn($"{beforeB}->{afterB}");
+                        if (result is not null)
+                        {
+                            result->Vt = (ushort)(VarType.Bstr | VarType.ByRef);
+                            result->Pointer = (nint)_indirectReturnCell;
+                        }
                         return HResults.S_OK;
                     }
-                    return HResults.DISP_E_MEMBERNOTFOUND;
-                }
+                case 6: // FailDeferred(mode)
+                    {
+                        if (count != 1) return HResults.DISP_E_BADPARAMCOUNT;
+                        int mode = *(int*)&rgvarg[0].Int64;
+                        PublishErrorInfo("ComUdfHost", "Immediate IErrorInfo detail");
+                        if (excepInfo is not null)
+                        {
+                            *excepInfo = default;
+                            excepInfo->Scode = unchecked((int)0x800A9C68);
+                            excepInfo->DeferredFillIn = mode == 1
+                                ? (nint)(delegate* unmanaged<ExcepInfo*, int>)&DeferredFillSuccess
+                                : (nint)(delegate* unmanaged<ExcepInfo*, int>)&DeferredFillFail;
+                        }
+                        return HResults.DISP_E_EXCEPTION;
+                    }
+                case 7: // ReentrantCallback(x)
+                    {
+                        ReentrantCallCount++;
+                        _onReentrantCall?.Invoke();
+                        if (result is not null)
+                        {
+                            result->Vt = (ushort)VarType.Bstr;
+                            result->Pointer = SysAllocString("reentered");
+                        }
+                        return HResults.S_OK;
+                    }
+                case 8: // HostTag (PropertyGet)
+                    {
+                        if ((flags & 2) == 0) return HResults.DISP_E_MEMBERNOTFOUND;
+                        if (result is not null)
+                        {
+                            result->Vt = (ushort)VarType.Bstr;
+                            result->Pointer = SysAllocString("com-host-v1");
+                        }
+                        return HResults.S_OK;
+                    }
+                case 9: // HostSetting (PropertyPut with DISPID_PROPERTYPUT = -3)
+                    {
+                        if ((flags & 4) == 0 || count != 1 || parameters->NamedArgCount != 1)
+                        {
+                            return HResults.DISP_E_PARAMNOTFOUND;
+                        }
+                        int* named = (int*)parameters->NamedArgs;
+                        if (named[0] != -3)
+                        {
+                            return HResults.DISP_E_PARAMNOTFOUND;
+                        }
+                        LastHostSetting = *(int*)&rgvarg[0].Int64;
+                        return HResults.S_OK;
+                    }
+                case 10: // CalcDbEnvOk()
+                    {
+                        if (result is not null)
+                        {
+                            result->Vt = (ushort)VarType.Bool;
+                            *(short*)&result->Int64 = -1;
+                        }
+                        return HResults.S_OK;
+                    }
+                case 11: // HostCounter (PropertyGet + PropertyPut)
+                    {
+                        if ((flags & 2) != 0)
+                        {
+                            if (result is not null)
+                            {
+                                result->Vt = (ushort)VarType.I4;
+                                *(int*)&result->Int64 = HostCounterValue;
+                            }
+                            return HResults.S_OK;
+                        }
+                        if ((flags & 4) != 0 && count == 1 && parameters->NamedArgCount == 1
+                            && ((int*)parameters->NamedArgs)[0] == -3)
+                        {
+                            HostCounterValue = *(int*)&rgvarg[0].Int64;
+                            return HResults.S_OK;
+                        }
+                        return HResults.DISP_E_MEMBERNOTFOUND;
+                    }
                 case 12: // HostDouble(Double x)
-                {
-                    if (count != 1) return HResults.DISP_E_BADPARAMCOUNT;
-                    if (rgvarg[0].Vt != (ushort)VarType.R8)
                     {
-                        if (puArgErr is not null) *puArgErr = 0;
-                        return HResults.DISP_E_TYPEMISMATCH;
+                        if (count != 1) return HResults.DISP_E_BADPARAMCOUNT;
+                        if (rgvarg[0].Vt != (ushort)VarType.R8)
+                        {
+                            if (puArgErr is not null) *puArgErr = 0;
+                            return HResults.DISP_E_TYPEMISMATCH;
+                        }
+                        if (result is not null)
+                        {
+                            result->Vt = (ushort)VarType.R8;
+                            result->Double = rgvarg[0].Double * 2.0;
+                        }
+                        return HResults.S_OK;
                     }
-                    if (result is not null)
-                    {
-                        result->Vt = (ushort)VarType.R8;
-                        result->Double = rgvarg[0].Double * 2.0;
-                    }
-                    return HResults.S_OK;
-                }
                 case 13: // HostFilter(Long x)
-                {
-                    if (count != 1) return HResults.DISP_E_BADPARAMCOUNT;
-                    if (rgvarg[0].Vt != (ushort)VarType.I4)
                     {
-                        if (puArgErr is not null) *puArgErr = 0;
-                        return HResults.DISP_E_TYPEMISMATCH;
+                        if (count != 1) return HResults.DISP_E_BADPARAMCOUNT;
+                        if (rgvarg[0].Vt != (ushort)VarType.I4)
+                        {
+                            if (puArgErr is not null) *puArgErr = 0;
+                            return HResults.DISP_E_TYPEMISMATCH;
+                        }
+                        if (result is not null)
+                        {
+                            int v = *(int*)&rgvarg[0].Int64;
+                            result->Vt = (ushort)VarType.I4;
+                            *(int*)&result->Int64 = v > 1 ? 1 : 0;
+                        }
+                        return HResults.S_OK;
                     }
-                    if (result is not null)
-                    {
-                        int v = *(int*)&rgvarg[0].Int64;
-                        result->Vt = (ushort)VarType.I4;
-                        *(int*)&result->Int64 = v > 1 ? 1 : 0;
-                    }
-                    return HResults.S_OK;
-                }
                 default:
                     return HResults.DISP_E_MEMBERNOTFOUND;
             }

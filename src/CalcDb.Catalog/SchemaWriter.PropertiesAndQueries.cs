@@ -1001,10 +1001,12 @@ public sealed partial class SchemaWriter
             || column.IsAutoNumber
             || (column.TypeCode is not (NativeTypes.Long or NativeTypes.Text or NativeTypes.Integer or NativeTypes.Double)
                 && !(propertyLabel == nameof(FieldMetadataProperty.DefaultValue)
-                    && column.TypeCode is NativeTypes.DateTime or NativeTypes.Byte or NativeTypes.Single or NativeTypes.Currency or NativeTypes.Boolean or NativeTypes.Memo or NativeTypes.Numeric)))
+                    && column.TypeCode is NativeTypes.DateTime or NativeTypes.Byte or NativeTypes.Single
+                        or NativeTypes.Currency or NativeTypes.Boolean or NativeTypes.Memo or NativeTypes.Numeric
+                        or NativeTypes.Binary or NativeTypes.Ole or NativeTypes.Guid or NativeTypes.ExtendedDateTime)))
         {
             return new SchemaOutcome(
-                new SchemaRefusal(null, $"setting Field.{propertyLabel} on column '{column.Name}' (native type 0x{column.TypeCode:X2}{(column.IsAutoNumber ? ", AutoNumber" : "")}{(column.CalculatedResultType is not null ? ", calculated" : "")}) is not recorded: evidence/r-q37-valrule-put, r-q62-ready-gate/dao-rich-tables-and-mdb-props-gaps, r-q63-ready-gate/edit-publication-remaining-accdb-mdb, & r-q66-ready-gate/value-diff-defaults-and-dup-create-sql-accdb record Long, Integer, Double, Text, and DefaultValue on DateTime/Byte/Single/Currency/YesNo/Memo/Decimal columns"),
+                new SchemaRefusal(null, $"setting Field.{propertyLabel} on column '{column.Name}' (native type 0x{column.TypeCode:X2}{(column.IsAutoNumber ? ", AutoNumber" : "")}{(column.CalculatedResultType is not null ? ", calculated" : "")}) is not recorded: evidence/r-q37-valrule-put, r-q62-ready-gate/dao-rich-tables-and-mdb-props-gaps, r-q63-ready-gate/edit-publication-remaining-accdb-mdb, r-q66-ready-gate/value-diff-defaults-and-dup-create-sql-accdb, & r-q129-expr-funcs/func-availability-contexts-accdb record Long, Integer, Double, Text, and DefaultValue on DateTime/Byte/Single/Currency/YesNo/Memo/Decimal/Binary/Ole/Guid/ExtendedDateTime columns"),
                 default,
                 _pageCount);
         }

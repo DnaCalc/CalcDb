@@ -6417,6 +6417,41 @@ public sealed class SameWidthWriter(TableFootprints footprints, bool allowCatalo
                     : SplitLeaf(physical, leafPage, leaf, lower, lowerPrefix, upper, upperPrefix, newEntry, allocator, seen, edits, descentPath, out failure);
             }
         }
+        // R-FMT-2 gqv4 (evidence/r-q130-gqv4-prefix-leaf-split/gqv4-date-prefix-leaf-split-start-accdb,
+        // gqv4-date-prefix-leaf-split-start-mdb, gqv4-date-prefix-leaf-split-middle-accdb,
+        // gqv4-date-prefix-leaf-split-middle-mdb, gqv4-date-prefix-leaf-split-nonfull-600-accdb):
+        // when an uncovered key inserts before entries[0] on a prefix-compressed leaf and the halving lower half
+        // overflows prefix=0 page capacity (e.g. 902 or 301 13-byte entries > 278), ACE 16 always splits into 2 leaves:
+        // lower gets prefix=0 capped at the maximum entries fitting in EntryAreaBytes (278 entries, free=2), and upper
+        // keeps the remaining entries under the leaf's existing stored prefix (prefix=11, free=555 / 2,959).
+        if (allowUncoveredRecompress && !covered && leaf.PrefixLength > 0 && IndexKeys.Compare(newEntry, entries[0]) < 0)
+        {
+            int area = _d.IndexPage.EntryAreaBytes;
+            int lowerUsed = newEntry.Length;
+            int oldInLower = 0;
+            while (oldInLower < entries.Length - 1 && lowerUsed + entries[oldInLower].Length <= area)
+            {
+                lowerUsed += entries[oldInLower].Length;
+                oldInLower++;
+            }
+            if (lowerUsed <= area && oldInLower < entries.Length)
+            {
+                List<byte[]> capLower = new(1 + oldInLower);
+                capLower.Add(newEntry);
+                for (int i = 0; i < oldInLower; i++)
+                {
+                    capLower.Add(entries[i]);
+                }
+                List<byte[]> capUpper = [.. entries[oldInLower..]];
+                int capUpperPrefix = capUpper.Count > 1 ? leaf.PrefixLength : 0;
+                if (IndexEntryPayloadBytes(capUpper, capUpperPrefix) <= area)
+                {
+                    return leafPage == physical.RootPage
+                        ? SplitRoot(physical, leaf, capLower, 0, capUpper, capUpperPrefix, allocator, seen, edits, out failure, copyLower: true, copyUpper: true)
+                        : SplitLeaf(physical, leafPage, leaf, capLower, 0, capUpper, capUpperPrefix, newEntry, allocator, seen, edits, descentPath, out failure);
+                }
+            }
+        }
         List<byte[]> all = [.. entries];
         int insertAt = all.FindIndex(e => IndexKeys.Compare(e, newEntry) > 0);
         all.Insert(insertAt < 0 ? all.Count : insertAt, newEntry);
