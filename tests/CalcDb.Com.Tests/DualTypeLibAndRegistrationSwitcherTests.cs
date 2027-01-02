@@ -703,7 +703,7 @@ public sealed unsafe partial class DualTypeLibAndRegistrationSwitcherTests
             Assert.Equal(c.Description, entry.Description);
         }
 
-        Assert.Equal(new Version(1, 4, 1, 0), typeof(TypeLibrary).Assembly.GetName().Version);
-        Assert.Equal(new Version(1, 4, 1, 0), typeof(ActivationProfile).Assembly.GetName().Version);
+        Assert.Equal(new Version(1, 4, 2, 0), typeof(TypeLibrary).Assembly.GetName().Version);
+        Assert.Equal(new Version(1, 4, 2, 0), typeof(ActivationProfile).Assembly.GetName().Version);
     }
 }
