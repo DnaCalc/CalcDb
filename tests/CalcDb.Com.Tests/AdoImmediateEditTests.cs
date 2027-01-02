@@ -1138,7 +1138,7 @@ public sealed unsafe class AdoImmediateEditTests
             // while adCmdText (1) executes action DML and leaves the Recordset closed (State=0).
             nint rsNoRec = New(OwnRecordset);
             AssertError(
-                Call(rsNoRec, "Open", "INSERT INTO W (Code, V, S) VALUES ('nope', 1, 'x')", new Dispatch(cn), 0, 1, 129),
+                Call(rsNoRec, "Open", "INSERT INTO W (ID, Code, V, S) VALUES (9000, 'nope', 1, 'x')", new Dispatch(cn), 0, 1, 129),
                 unchecked((int)0x800A0BB9),
                 expectedSource: "ADODB.Recordset",
                 expectedHelpContext: 1240641,
@@ -1155,7 +1155,7 @@ public sealed unsafe class AdoImmediateEditTests
             Release(rsVerify);
 
             nint rsIns = New(OwnRecordset);
-            Assert.Null(Call(rsIns, "Open", "INSERT INTO W (Code, V, S) VALUES ('rs-open-ok', 1, 'x')", new Dispatch(cn), 0, 1, 1).Failure);
+            Assert.Null(Call(rsIns, "Open", "INSERT INTO W (ID, Code, V, S) VALUES (9001, 'rs-open-ok', 1, 'x')", new Dispatch(cn), 0, 1, 1).Failure);
             Assert.Equal(0, Get(rsIns, "State"));
             Release(rsIns);
             nint rsVerifyOk = (nint)Call(cn, "Execute", "SELECT COUNT(*) FROM W WHERE Code = 'rs-open-ok'", Missing, 1).Value!;

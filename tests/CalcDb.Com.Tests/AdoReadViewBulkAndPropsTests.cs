@@ -965,11 +965,23 @@ public sealed unsafe class AdoReadViewBulkAndPropsTests
             Assert.Null(Call(tblBinRs, "Close").Failure);
             Release(tblBinRs);
 
+            // evidence/r-q130-gqv4-prefix-leaf-split/ado-getstring-types-accdb: GetString formats Decimal via
+            // VariantChangeTypeEx (stripping trailing zeros) and refuses unrecorded ForwardOnly adVarBinary (204).
             nint dRs = New(OwnRecordset);
             Assert.Null(Call(dRs, "Open", "SELECT D FROM T WHERE D IS NOT NULL", new Dispatch(aCn), 0, 1, 1).Failure);
-            Assert.Equal(HResults.E_NOTIMPL, Call(dRs, "GetString", 2, 1).Failure!.Value.Scode);
+            Outcome dStr = Call(dRs, "GetString", 2, 1);
+            Assert.Null(dStr.Failure);
+            string dFormatted = Assert.IsType<string>(dStr.Value);
+            Assert.EndsWith("\r", dFormatted, StringComparison.Ordinal);
+            Assert.True(dFormatted.Length > 1);
             Assert.Null(Call(dRs, "Close").Failure);
             Release(dRs);
+
+            nint binFwdRs = New(OwnRecordset);
+            Assert.Null(Call(binFwdRs, "Open", "SELECT B FROM T WHERE B IS NOT NULL", new Dispatch(aCn), 0, 1, 1).Failure);
+            Assert.Equal(HResults.E_NOTIMPL, Call(binFwdRs, "GetString", 2, 1).Failure!.Value.Scode);
+            Assert.Null(Call(binFwdRs, "Close").Failure);
+            Release(binFwdRs);
         }
         finally
         {

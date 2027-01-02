@@ -457,7 +457,7 @@ public sealed unsafe class Wave192R104DdlFkFieldTypeAndMdbInteriorTests
                 Assert.Equal(3000000001L, ReadInt64(cur, 5));
             }
 
-            // evidence/r-q126-order-agg-union/union-types-core (u39, u71, u73) & union-types-decimal (d24):
+            // evidence/r-q126-order-agg-union/union-types-core-accdb (u39, u71, u73) & union-types-decimal-accdb (d24):
             // Null UNION Dec18/BigInt -> Text (10, 255); Null UNION G stays NotModelled.UnionType (ACE u39 truncates to [Null]); D2 UNION Null -> ACE 3464.
             using (BoundSelect pDecNull = Prepare(db, "SELECT Null AS Dec18 FROM FT WHERE ID = 1 UNION SELECT Dec18 FROM FT WHERE ID = 1"))
             {

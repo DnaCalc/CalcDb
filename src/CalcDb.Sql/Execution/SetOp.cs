@@ -780,7 +780,7 @@ public sealed unsafe class SetOp : IPhysicalOperator
         }
         if (to.Target == VarType.Decimal)
         {
-            // r-fix-expr-sql/union-types-decimal & r-q126-order-agg-union/union-types-decimal (d01..d29):
+            // r-fix-expr-sql/union-types-decimal & r-q126-order-agg-union/union-types-decimal-accdb (d01..d29):
             // Convert Decimal/Currency/Bool/Byte/Int/Long/BigInt to 96-bit Decimal and rescale to target scale;
             // precision/scale overflow fails ACE 3761.
             DecimalValue dv;
@@ -810,7 +810,7 @@ public sealed unsafe class SetOp : IPhysicalOperator
                 : to.DecimalScale;
             if (to.DecimalScale is byte logicalScale)
             {
-                // evidence/r-q126-order-agg-union/union-types-decimal (d13):
+                // evidence/r-q126-order-agg-union/union-types-decimal-accdb (d13):
                 // Currency carries 4 fractional digits (e.g. 1.2345); do not force exact down-scaling to a smaller
                 // logical Decimal scale (such as scale 2) when converting a Currency arm into Decimal(p, s) UNION ALL.
                 byte checkScale = vt == VarType.Currency ? Math.Max(logicalScale, (byte)4) : logicalScale;

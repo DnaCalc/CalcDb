@@ -79,7 +79,7 @@ public sealed unsafe class Wave95SqlInProcParityTests
         }
 
         // Unprobed neighbours: AVG / VAR over Precision-38 Scale-0 Decimal still stay NotModelled.AggregateArgumentType at bind;
-        // evidence/r-q126-order-agg-union/agg-mixed-and-edge-types (a42..a45): MAX(FDec) and SUM(FDec) on Null rows open cleanly.
+        // evidence/r-q126-order-agg-union/agg-mixed-and-edge-types-accdb (a42..a45): MAX(FDec) and SUM(FDec) on Null rows open cleanly.
         AssertBindNotModelled(db, "SELECT AVG(FDec) AS A FROM T WHERE ID >= 3", "NotModelled.AggregateArgumentType");
         AssertBindNotModelled(db, "SELECT VAR(FDec) AS V FROM T WHERE ID >= 3", "NotModelled.AggregateArgumentType");
         using (BoundSelect maxPlan = Prepare(db, "SELECT MAX(FDec) AS MN FROM T WHERE ID >= 3"))

@@ -21,7 +21,7 @@ internal readonly record struct UnionConversion(
 /// <summary>
 /// The output type of a union column (qualified.md R-SQL-1 SQL-UNION-01..04; r-sql-1/union-types,
 /// r-sql-13b/union-all-numeric-ladder, r-q-expr-sql/union-null-first, r-fix-expr-sql/union-types-decimal,
-/// r-q104-ready-gate, and r-q126-order-agg-union/union-types-core + union-types-decimal).
+/// r-q104-ready-gate, and r-q126-order-agg-union/union-types-core-accdb + union-types-decimal-accdb).
 /// </summary>
 internal static class UnionTypes
 {
