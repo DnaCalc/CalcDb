@@ -880,14 +880,10 @@ public sealed unsafe class Wave162Defects1And3CollectAndMdbRecordCountTests : Co
 
         Ok(Method(mdb, "Close"));
 
-        // Read-only table-type Collect put fails 3020 from DAO.Field without IErrorInfo
-        // (evidence/r-q127-dao-ado-cursor/dao-collect-put-edit-mdb call 10).
+        // Read-only Database.ReadOnly table-type Collect put stays refused by name (r-q127 call 10 only recorded ReadOnly:=False + Options=dbReadOnly).
         DatabaseObject mdbRo = Recover<DatabaseObject>(Ok(Method(eng, "OpenDatabase", mdbPath, false, true)));
         RecordsetObject tblRo = Recover<RecordsetObject>(Ok(Method(mdbRo, "OpenRecordset", "Groups", 1)));
-        Failure tblRoPut = Fail(Put(tblRo, "Collect", "Code", "X"));
-        Assert.Equal(3020, tblRoPut.Number);
-        Assert.Equal("DAO.Field", tblRoPut.Source);
-        Assert.False(tblRoPut.PublishesErrorInfo);
+        AssertNotModelled(Put(tblRo, "Collect", "Code", "X"), "NotModelled.CollectPutReadOnly");
         Ok(Method(tblRo, "Close"));
         Ok(Method(mdbRo, "Close"));
     }

@@ -350,8 +350,7 @@ public sealed unsafe class DaoWiringTests : IDisposable
         Named(Get(indexProperties, "Item", 0)); // only the Count is recorded
 
         Assert.Equal((VarType.Bool, 0L), Scalar(Get(memo, "DataUpdatable"))); // read-only open: every family False
-        // evidence/r-q127-dao-ado-cursor/dao-collect-put-edit-accdb, -mdb (call 16): read-only dynaset Collect put fails 3027 DAO.Field without IErrorInfo.
-        Fails(Put(rs, "Collect", "K"), 3027, "DAO.Field", errorInfo: false);
+        Named(Put(rs, "Collect", "K")); // Database.ReadOnly dynaset Collect put stays refused by name (r-q127 call 16 only recorded ReadOnly:=False + Options=dbReadOnly)
     }
 
     /// <summary>

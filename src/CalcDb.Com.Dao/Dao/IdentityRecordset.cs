@@ -349,7 +349,7 @@ internal sealed unsafe class IdentityRecordsetObject : DaoObject, IDatabaseRecor
         // (e0c88af29b.a1 ACCDB calls 226, 237; Jet 4 MDB calls 388, 399) and
         // evidence/r-q127-dao-ado-cursor/dao-collect-get-accdb, dao-collect-get-mdb (calls 347..359):
         // index resolution runs before EOF check (missing/Null/Empty/Missing/out-of-range -> 3265 DAO.Fields,
-        // VT_DISPATCH -> 3421 DAO.Fields, no IErrorInfo); at EOF ordinal 0 fails 3021 DAO.Recordset without IErrorInfo.
+        // no IErrorInfo); at EOF ordinal 0 fails 3021 DAO.Recordset without IErrorInfo.
         if (!DaoChunkReader.TryResolveIdentityCollectOrdinal(item, this, out CallResult indexError))
         {
             return indexError;

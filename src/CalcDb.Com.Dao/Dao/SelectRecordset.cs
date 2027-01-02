@@ -142,16 +142,22 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         }
         bool isReadOnly = RecordsetType is 4 or 8
             || DaoPositionController.IsForwardOnly(RecordsetType, _options)
-            || IsKnownNonUpdatable
-            || Database.ReadOnly
-            || (_options & 4) != 0;
+            || IsKnownNonUpdatable;
         if (isReadOnly)
         {
             return DaoChunkReader.CollectPutFailure(MutationError.ReadOnly, "Cannot update. Database or object is read-only.");
         }
-        if (RecordsetType != 2)
+        if (RecordsetType != 2 || Database.ReadOnly || (_options & 4) != 0 || (_appendOnly && !HasPendingEdit))
         {
-            return CallResult.Fail(Failure.NotModelled("NotModelled.QueryRecordsetEdit", $"Collect put on a type {RecordsetType} query recordset (not recorded)"));
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.QueryRecordsetEdit",
+                $"Collect put on a type {RecordsetType} query recordset (ReadOnly={Database.ReadOnly}, Options={_options}, AppendOnly={_appendOnly}; not recorded)"));
+        }
+        if (!HasPendingEdit && !_isSingleTableRowSelect)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.QueryRecordsetEdit",
+                "Collect put without Edit on a non-single-table SELECT dynaset (not recorded)"));
         }
         ResultColumn rc = Cursor.Columns[i];
         bool isExpr = rc.Origin != ColumnOrigin.BaseColumn;
@@ -160,14 +166,15 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         int sourceIndex = -1;
         if (!isExpr && rc.SourceColumn is { } sc)
         {
+            EditFrame? sourceFrame = FrameForSourceIfEditing(sc.SourceIndex);
             bool allowedSource = _isSingleTableRowSelect
                 ? sc.SourceIndex == 0
-                : (_isUpdatableJoin && sc.SourceIndex is 0 or 1) || sc.SourceIndex == _distinctRowEditSource;
+                : IsUpdatableInnerJoin && sc.SourceIndex is 0 or 1 && sourceFrame is { Mode: EditMode.Edit };
             if (allowedSource)
             {
                 col = sc.Column;
                 sourceIndex = sc.SourceIndex;
-                frame = FrameForSourceIfEditing(sc.SourceIndex);
+                frame = sourceFrame;
             }
             else if (HasPendingEdit)
             {
@@ -178,7 +185,16 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         }
         else if (isExpr && HasPendingEdit)
         {
-            frame = _frame is { Mode: not EditMode.None } ? _frame : (_joinFrames is { Length: > 0 } ? _joinFrames[0] : null);
+            if (_isSingleTableRowSelect && _frame is { Mode: EditMode.Edit })
+            {
+                frame = _frame;
+            }
+            else
+            {
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.QueryRecordsetEditCollectPut",
+                    $"Collect put on expression column {rc.Name} outside single-table Edit on a SELECT recordset (not recorded)"));
+            }
         }
         if (frame is null && !HasPendingEdit && Cursor.Updatable is null)
         {
@@ -1648,7 +1664,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             || _deletedJoinChildRows is { Count: > 0 }
             || _deletedOrdinals is { Count: > 0 }
             || _keyset.HasAnyAddedSlots;
-        bool allowMutatedJoin = _isUpdatableJoin && _joinKeys is { Kind: JoinKind.Inner };
+        bool allowMutatedJoin = IsUpdatableInnerJoin && !_keyset.HasAnyAddedSlots;
         if (hasMutations && !_isSingleTableRowSelect && !allowMutatedJoin)
         {
             return CallResult.Fail(Failure.NotModelled(
@@ -1725,7 +1741,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             || _deletedJoinChildRows is { Count: > 0 }
             || _deletedOrdinals is { Count: > 0 }
             || _keyset.HasAnyAddedSlots;
-        bool allowMutatedJoin = _isUpdatableJoin && _joinKeys is { Kind: JoinKind.Inner };
+        bool allowMutatedJoin = IsUpdatableInnerJoin && !_keyset.HasAnyAddedSlots;
         if (hasMutations && !_isSingleTableRowSelect && !allowMutatedJoin)
         {
             return CallResult.Fail(Failure.NotModelled(
@@ -1794,7 +1810,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             || _deletedJoinChildRows is { Count: > 0 }
             || _deletedOrdinals is { Count: > 0 }
             || _keyset.HasAnyAddedSlots;
-        bool allowMutatedJoin = _isUpdatableJoin && _joinKeys is { Kind: JoinKind.Inner };
+        bool allowMutatedJoin = IsUpdatableInnerJoin && !_keyset.HasAnyAddedSlots;
         if (!_isSingleTableRowSelect)
         {
             if (hasMutations && !allowMutatedJoin)
@@ -1870,7 +1886,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             || _deletedJoinChildRows is { Count: > 0 }
             || _deletedOrdinals is { Count: > 0 }
             || _keyset.HasAnyAddedSlots;
-        bool allowMutatedJoin = _isUpdatableJoin && _joinKeys is { Kind: JoinKind.Inner };
+        bool allowMutatedJoin = IsUpdatableInnerJoin && !_keyset.HasAnyAddedSlots;
         if (hasMutations && !_isSingleTableRowSelect && !allowMutatedJoin)
         {
             return CallResult.Fail(Failure.NotModelled(
@@ -2180,13 +2196,6 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         if (!_isUpdatableJoin && _deletedJoinChildRows is { Count: > 0 })
         {
             return CallResult.Fail(Failure.NotModelled("NotModelled.QueryRecordsetMoveAfterDelete", "Recordset.MoveNext on a SELECT recordset after Delete (not recorded)"));
-        }
-        if (_selectBeforeAndAfter || Cursor.PositionTag == PositionTag.BeforeAndAfter)
-        {
-            // evidence/r-q127-dao-ado-cursor/dao-position-dynaset-select-edges-accdb, dao-position-dynaset-select-edges-mdb
-            // (calls 229, 258): MoveNext() from BeforeAndAfter recovers onto row 0 (BOF=False, EOF=False).
-            _selectBeforeAndAfter = false;
-            return MoveFirst();
         }
         if (BeforeAndAfterOrAllDeletedMoveGuard() is { } guard)
         {
@@ -4775,8 +4784,14 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             case DaoStartBookmarkKind.Refused:
                 return sbRefusal;
             case DaoStartBookmarkKind.ByteArray:
+                if (!_isSingleTableRowSelect || _appendOnly)
+                {
+                    return CallResult.Fail(Failure.NotModelled(
+                        "NotModelled.QueryRecordsetMoveStartBookmark",
+                        "Move with a Byte array StartBookmark on a non-single-table or append-only SELECT recordset (not recorded)"));
+                }
                 // evidence/r-q127-dao-ado-cursor/dao-position-dynaset-select-edges-accdb, -mdb (call 419):
-                // invalid Byte array StartBookmark on SELECT dynaset fails 3159 (even when Rows == Int32.MaxValue).
+                // invalid Byte array StartBookmark on single-table SELECT dynaset fails 3159 (even when Rows == Int32.MaxValue).
                 if (!IsValidSelectDynasetBookmark(startBookmark))
                 {
                     return Fail(3159, "Not a valid bookmark.");
@@ -4813,25 +4828,12 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 // Move(0) from BeforeAndAfter fails 3021 leaving BOF=-1, EOF=-1.
                 return Fail(3021, DaoErrors.NoCurrentRecord);
             }
-            if (rows.Value > 0 && rows.Value != int.MaxValue)
+            if (rows.Value == 1)
             {
                 // evidence/r-q127-dao-ado-cursor/dao-position-dynaset-select-edges-accdb, -mdb (calls 223, 252):
                 // Move(1) from BeforeAndAfter recovers onto row 0 (BOF=0, EOF=0).
                 _selectBeforeAndAfter = false;
-                CallResult first = MoveFirst();
-                if (first.Failure is not null || rows.Value == 1)
-                {
-                    return first;
-                }
-                for (int step = 1; step < rows.Value; step++)
-                {
-                    CallResult stepRes = MoveNext();
-                    if (stepRes.Failure is not null || IsAtEof)
-                    {
-                        return stepRes;
-                    }
-                }
-                return CallResult.Nothing;
+                return MoveFirst();
             }
         }
         if (BeforeAndAfterOrAllDeletedMoveGuard() is { } moveGuard)
@@ -9222,6 +9224,8 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             && target >= 0
             && target < Cursor.RecordCount + _keyset.SlotCount;
     }
+
+    internal bool IsUpdatableInnerJoin => _isUpdatableJoin && _joinKeys is { Kind: JoinKind.Inner };
 }
 
 /// <summary>The VARIANT result of a value the SQL layer made: a result cell, or a QueryDef's parameter value.</summary>
@@ -10916,7 +10920,7 @@ internal sealed unsafe class SelectFieldObject : DaoObject
                     bool recordedCollectEdit =
                         (frame.Mode == EditMode.Edit
                             && ((recordset.IsSingleTableRowSelect && sc.SourceIndex == 0)
-                                || (recordset.IsUpdatableJoin && sc.SourceIndex is 0 or 1)))
+                                || (recordset.IsUpdatableInnerJoin && sc.SourceIndex is 0 or 1)))
                         || (frame.Mode == EditMode.AddNew
                             && recordset.IsSingleTableRowSelect
                             && sc.SourceIndex == 0

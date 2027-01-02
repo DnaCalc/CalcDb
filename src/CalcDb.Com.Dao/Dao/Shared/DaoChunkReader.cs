@@ -61,7 +61,9 @@ internal static unsafe class DaoChunkReader
         int? found = recordset.FindField(item, out bool objectIndex);
         if (objectIndex)
         {
-            error = CallResult.Fail(Failure.Dao(3421, "DAO.Fields", DaoErrors.ConversionError));
+            error = CallResult.Fail(Failure.NotModelled(
+                "NotModelled.IdentityCollectIndexType",
+                "Collect(VT_DISPATCH) on SELECT @@IDENTITY recordset (not recorded in r-q127 calls 347..359)"));
             return false;
         }
         if (found != 0)
@@ -241,9 +243,7 @@ internal static unsafe class DaoChunkReader
                 or MutationError.Conversion
                 or MutationError.ReadOnlyCalculatedField
                 or MutationError.NoEdit
-                or MutationError.ReadOnly
-                or MutationError.RuleWithText
-                or MutationError.RuleWithoutText)
+                or MutationError.ReadOnly)
         {
             return CollectPutFailure(err.Number, err.Describe());
         }

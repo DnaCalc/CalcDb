@@ -869,13 +869,11 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
             CaptureSeeChangesRow();
             return CallResult.Nothing;
         }
-        if (forward
-            && Cursor is TableCursor { PositionTag: PositionTag.BeforeAndAfter } or PopulationCursor { PositionTag: PositionTag.BeforeAndAfter })
+        if (forward && Cursor is TableCursor { PositionTag: PositionTag.BeforeAndAfter })
         {
             // evidence/r-q127-dao-ado-cursor/dao-position-table-fwd-accdb (call 134),
-            // evidence/r-q127-dao-ado-cursor/dao-position-table-fwd-mdb (call 134),
-            // evidence/r-q127-dao-ado-cursor/dao-position-dynaset-select-edges-accdb, -mdb (calls 171, 200):
-            // MoveNext() from BeforeAndAfter recovers onto row 0 (BOF=False, EOF=False).
+            // evidence/r-q127-dao-ado-cursor/dao-position-table-fwd-mdb (call 134):
+            // MoveNext() from BeforeAndAfter on dbOpenTable recovers onto row 0 (BOF=False, EOF=False).
             return Moved(Cursor.MoveFirst());
         }
         if (HasStaleSetIndexFlags)
@@ -2062,17 +2060,13 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
     private CallResult Collect(nint item) => CollectColumn(item, out CallResult refused) is { } column ? FieldObject.ReadValue(this, column, fromCollect: true) : refused;
 
     /// <summary>
-    /// Collect(Item) = value on a table-type, dynaset, snapshot or forward-only recordset of a table: not recorded (the
-    /// one record, r-def-cursor-dao/recordset-collect-member, puts through a SELECT dynaset), so it is named.
-    /// </summary>
-    /// <summary>
-    /// Collect(Item) = value (<c>evidence/r-q92-ready-gate/dao-collect-put-table-and-select-accdb-mdb</c> 89b44ef035.a1):
-    /// resolves the field first (missing fails 3265 from <c>DAO.Fields</c> without <c>IErrorInfo</c>);
-    /// table snapshot (4) fails 3027 from <c>DAO.Field</c> without <c>IErrorInfo</c>;
-    /// table-type (1) with no pending edit fails 3020 from <c>DAO.Field</c> without <c>IErrorInfo</c>;
-    /// table-type (1) during <c>Edit</c> or <c>AddNew</c> assigns through the shared <see cref="EditFrame"/>
-    /// (over-length fails 3163 from <c>DAO.Field</c> without <c>IErrorInfo</c>).
-    /// Table-opened dynaset (2), forward-only (8), and read-only table-type recordsets stay refused by name.
+    /// Collect(Item) = value (<c>evidence/r-q92-ready-gate/dao-collect-put-table-and-select-accdb-mdb</c>,
+    /// <c>evidence/r-q127-dao-ado-cursor/dao-collect-put-edit-accdb</c>,
+    /// <c>evidence/r-q127-dao-ado-cursor/dao-collect-put-edit-mdb</c>):
+    /// resolves the field first (missing fails 3265, <c>VT_DISPATCH</c> fails 3421 from <c>DAO.Fields</c> without
+    /// <c>IErrorInfo</c>); <c>dbOpenTable + dbReadOnly</c> fails 3020 while <c>dbOpenDynaset + dbReadOnly</c>,
+    /// <c>dbOpenSnapshot</c>, and <c>dbOpenForwardOnly</c> fail 3027 from <c>DAO.Field</c> without <c>IErrorInfo</c>;
+    /// <c>Database.ReadOnly</c> on table/dynaset stays refused by name (<c>NotModelled.CollectPutReadOnly</c>).
     /// </summary>
     private CallResult SetCollect(nint item, nint value)
     {
@@ -2084,7 +2078,13 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         {
             return refused;
         }
-        bool isReadOnly = RecordsetType is 4 or 8 || Database.ReadOnly || ReadOnlyByOption;
+        if (Database.ReadOnly && RecordsetType is 1 or 2)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.CollectPutReadOnly",
+                $"Collect put on a Database.ReadOnly type {RecordsetType} table recordset (not recorded)"));
+        }
+        bool isReadOnly = RecordsetType is 4 or 8 || ReadOnlyByOption;
         ExtendedDateTimeWriteMode dt2Mode = RecordsetType == 2
             ? ExtendedDateTimeWriteMode.SqlUpdateOrDynaset
             : ExtendedDateTimeWriteMode.DaoTable;
@@ -3508,6 +3508,16 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
             case DaoStartBookmarkKind.Refused:
                 return sbRefusal;
             case DaoStartBookmarkKind.ByteArray:
+                if (Cursor is TableCursor tableCursor)
+                {
+                    if (!IsValidTableBookmarkWithoutMoving(tableCursor, startBookmark))
+                    {
+                        return Fail(3159, "Not a valid bookmark.");
+                    }
+                    return CallResult.Fail(Failure.NotModelled(
+                        "NotModelled.MoveStartBookmarkCursorType",
+                        "Move with a valid Byte array StartBookmark on a table-type recordset (not recorded)"));
+                }
                 if (rows.Value is int.MaxValue or int.MinValue && IsValidKeysetBookmarkWithoutMoving(startBookmark))
                 {
                     return CallResult.Fail(Failure.NotModelled(
@@ -3551,17 +3561,12 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
             return CallResult.Nothing;
         }
         if (!hasStartBookmark
-            && rows.Value > 0
-            && Cursor is TableCursor { PositionTag: PositionTag.BeforeAndAfter } or PopulationCursor { PositionTag: PositionTag.BeforeAndAfter })
+            && rows.Value == 1
+            && Cursor is PopulationCursor { PositionTag: PositionTag.BeforeAndAfter })
         {
             // evidence/r-q127-dao-ado-cursor/dao-position-dynaset-select-edges-accdb, dao-position-dynaset-select-edges-mdb
-            // (calls 165, 194): Move(1) from BeforeAndAfter recovers onto row 0 (BOF=False, EOF=False).
-            MoveOutcome first = Cursor.MoveFirst();
-            if (first != MoveOutcome.Moved || rows.Value == 1)
-            {
-                return Moved(first);
-            }
-            return Moved(Cursor.Move(rows.Value - 1));
+            // (calls 165, 194): Move(1) from BeforeAndAfter on table dynaset/snapshot recovers onto row 0 (BOF=False, EOF=False).
+            return Moved(Cursor.MoveFirst());
         }
         if (!hasStartBookmark
             && rows.Value == 0
@@ -3924,6 +3929,33 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         }
         ReadOnlySpan<byte> bytes = new((byte*)SafeArrays.ElementPointer(sbDeref.Pointer, shape[0].Lower), 4);
         return KeysetBookmark.Decode(bytes, bmBase) is int ord && ord >= 0 && ord < pop.RecordCount;
+    }
+
+    private bool IsValidTableBookmarkWithoutMoving(TableCursor tableCursor, nint startBookmark)
+    {
+        NativeVariant sbDeref = ByRefValues.Dereference(Args.Cell(startBookmark));
+        if (sbDeref.Vt != (ushort)(VarType.Array | VarType.UI1) || sbDeref.Pointer == 0)
+        {
+            return false;
+        }
+        (int Lower, int Count)[] shape = SafeArrays.Shape(sbDeref.Pointer);
+        if (shape.Length != 1 || shape[0].Count <= 0)
+        {
+            return false;
+        }
+        ReadOnlySpan<byte> bytes = new((byte*)SafeArrays.ElementPointer(sbDeref.Pointer, shape[0].Lower), shape[0].Count);
+        var source = new PageSource(StorageCache, Transactions);
+        ulong extent = PageAllocator.ExtentOf(StorageCache, StoragePageCount, Transactions.OverlayOf(StorageCache));
+        using TableCursor? probe = TableCursor.Open(source, StorageFormat, tableCursor.Table, extent, (ulong)_entry.Id, out _);
+        if (probe is null)
+        {
+            return false;
+        }
+        if (_indexName.Length > 0 && probe.SetIndex(_indexName) != IndexRefusal.None)
+        {
+            return false;
+        }
+        return probe.SetBookmark(bytes) is null;
     }
 }
 
