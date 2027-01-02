@@ -608,7 +608,7 @@ public sealed class InProcessFileCoordinator
         }
     }
 
-    /// <summary>Whether any other in-process session has written any of <paramref name="pages"/> to disk that <paramref name="reader"/> has not refreshed yet.</summary>
+    /// <summary>Whether any other in-process session has pending unrefreshed disk writes for <paramref name="reader"/>.</summary>
     public bool HasAnyPendingExternalPages(ComDatabaseSession reader)
     {
         lock (_gate)
@@ -621,6 +621,7 @@ public sealed class InProcessFileCoordinator
         }
     }
 
+    /// <summary>Whether any other in-process session has written any of <paramref name="pages"/> to disk that <paramref name="reader"/> has not refreshed yet.</summary>
     public bool HasPendingExternalPages(ComDatabaseSession reader, IReadOnlyCollection<ulong> pages)
     {
         lock (_gate)

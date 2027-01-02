@@ -1578,7 +1578,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
     public override bool Invalid => Closed;
 
     /// <summary>The column names for Fields lookups, prepared once (the result's columns do not change).</summary>
-    public CollectionNames FieldNames => _fieldNames ??= (_preboundMetadata is not null && Cursor.Columns.Count == Plan.Columns.Count
+    public CollectionNames FieldNames => _fieldNames ??= (_preboundMetadata is not null && !Plan.IsCrosstab && Cursor.Columns.Count == Plan.Columns.Count
         ? _preboundMetadata.GetOrCreateFieldNames(Cursor.Columns)
         : new CollectionNames([.. Cursor.Columns.Select(c => c.Name)]));
 
@@ -5496,7 +5496,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         long remainingObservedLong = Cursor.RecordCount - currentOrdinal;
         int remainingObserved = remainingObservedLong <= 0 ? 0 : (int)Math.Min(int.MaxValue, remainingObservedLong);
         bool canDirectSafeArray = remainingObserved > 0
-            && (count <= remainingObserved || _familyPopulatedHere)
+            && (count <= remainingObserved || _familyPopulatedHere || Cursor.IsEndObserved)
             && !DaoGetRowsRules.ShouldReturnUnshrunk(colCount, count, 1);
 
         if (canDirectSafeArray)
@@ -5597,49 +5597,55 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                     Failure? advanceFailure = null;
                     fixed (NativeVariant* chunkBase = chunkSpan)
                     {
-                        while (chunkRowsWritten < maxChunkRows && !Cursor.Eof)
+                        try
                         {
-                            NativeVariant* rowDst = chunkBase + ((long)chunkRowsWritten * colCount);
-                            if (!ReadFastBaseRowInto(
-                                rowDst,
-                                fastRowReader,
-                                fastColumns,
-                                resultColumns,
-                                colCount,
-                                fastStandCol,
-                                rows,
-                                out bool rowFailed,
-                                out bool skipDeletedRow,
-                                out hardError))
+                            while (chunkRowsWritten < maxChunkRows && !Cursor.Eof)
                             {
-                                stopLoop = true;
-                                break;
-                            }
-                            if (rowFailed)
-                            {
-                                stopLoop = true;
-                                break;
-                            }
-                            if (!skipDeletedRow)
-                            {
-                                chunkRowsWritten++;
-                                rows++;
-                            }
-                            if (!AdvanceDirectBaseGetRowsStep(rows, ref movedAny, ref currentOrdinal, ref committedOrdinal, ref lastVisitedOrdinal, out bool reachedEnd, out advanceFailure))
-                            {
-                                stopLoop = true;
-                                break;
-                            }
-                            if (reachedEnd)
-                            {
-                                stopLoop = true;
-                                break;
+                                NativeVariant* rowDst = chunkBase + ((long)chunkRowsWritten * colCount);
+                                if (!ReadFastBaseRowInto(
+                                    rowDst,
+                                    fastRowReader,
+                                    fastColumns,
+                                    resultColumns,
+                                    colCount,
+                                    fastStandCol,
+                                    rows,
+                                    out bool rowFailed,
+                                    out bool skipDeletedRow,
+                                    out hardError))
+                                {
+                                    stopLoop = true;
+                                    break;
+                                }
+                                if (rowFailed)
+                                {
+                                    stopLoop = true;
+                                    break;
+                                }
+                                if (!skipDeletedRow)
+                                {
+                                    chunkRowsWritten++;
+                                    rows++;
+                                }
+                                if (!AdvanceDirectBaseGetRowsStep(rows, ref movedAny, ref currentOrdinal, ref committedOrdinal, ref lastVisitedOrdinal, out bool reachedEnd, out advanceFailure))
+                                {
+                                    stopLoop = true;
+                                    break;
+                                }
+                                if (reachedEnd)
+                                {
+                                    stopLoop = true;
+                                    break;
+                                }
                             }
                         }
-                    }
-                    if (chunkRowsWritten > 0)
-                    {
-                        buffer.CommitWritableSpan(chunkRowsWritten * colCount);
+                        finally
+                        {
+                            if (chunkRowsWritten > 0)
+                            {
+                                buffer.CommitWritableSpan(chunkRowsWritten * colCount);
+                            }
+                        }
                     }
                     if (hardError is { } err)
                     {
@@ -5748,41 +5754,52 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         rowFailed = false;
         skipDeletedRow = false;
         hardError = null;
-        if (Cursor.Read(fastStandCol, out NativeVariant stoodValue, out _))
+        try
         {
-            rowDst[fastStandCol] = stoodValue;
+            if (Cursor.Read(fastStandCol, out NativeVariant stoodValue, out _))
+            {
+                rowDst[fastStandCol] = stoodValue;
+                for (int c = 0; c < colCount; c++)
+                {
+                    if (c == fastStandCol)
+                    {
+                        continue;
+                    }
+                    if (!DaoFieldValueCodec.TryReadSelectBaseColumnDirect(fastRowReader, fastColumns[c], resultColumns[c], this, out rowDst[c], out CallResult cellError))
+                    {
+                        for (int k = 0; k < colCount; k++)
+                        {
+                            DaoFieldValueCodec.ClearVariant(ref rowDst[k]);
+                        }
+                        return ClassifyDirectBaseGetRowsCellFailure(cellError, resultColumns, c, rowsSoFar, out rowFailed, out skipDeletedRow, out hardError);
+                    }
+                }
+                return true;
+            }
+
             for (int c = 0; c < colCount; c++)
             {
-                if (c == fastStandCol)
+                CallResult cell = SelectFieldObject.ReadValue(this, c, fromGetRows: true);
+                if (cell.Failure is not null)
                 {
-                    continue;
-                }
-                if (!DaoFieldValueCodec.TryReadSelectBaseColumnDirect(fastRowReader, fastColumns[c], resultColumns[c], this, out rowDst[c], out CallResult cellError))
-                {
-                    for (int k = 0; k < colCount; k++)
+                    for (int k = 0; k < c; k++)
                     {
                         DaoFieldValueCodec.ClearVariant(ref rowDst[k]);
                     }
-                    return ClassifyDirectBaseGetRowsCellFailure(cellError, resultColumns, c, rowsSoFar, out rowFailed, out skipDeletedRow, out hardError);
+                    return ClassifyDirectBaseGetRowsCellFailure(cell, resultColumns, c, rowsSoFar, out rowFailed, out skipDeletedRow, out hardError);
                 }
+                rowDst[c] = DaoFieldValueCodec.TakeCell(cell);
             }
             return true;
         }
-
-        for (int c = 0; c < colCount; c++)
+        catch
         {
-            CallResult cell = SelectFieldObject.ReadValue(this, c, fromGetRows: true);
-            if (cell.Failure is not null)
+            for (int k = 0; k < colCount; k++)
             {
-                for (int k = 0; k < c; k++)
-                {
-                    DaoFieldValueCodec.ClearVariant(ref rowDst[k]);
-                }
-                return ClassifyDirectBaseGetRowsCellFailure(cell, resultColumns, c, rowsSoFar, out rowFailed, out skipDeletedRow, out hardError);
+                DaoFieldValueCodec.ClearVariant(ref rowDst[k]);
             }
-            rowDst[c] = DaoFieldValueCodec.TakeCell(cell);
+            throw;
         }
-        return true;
     }
 
     private bool ClassifyDirectBaseGetRowsCellFailure(

@@ -2129,9 +2129,11 @@ public sealed class ComDatabaseSession : IPublicationTarget
             return false;
         }
         ReadOnlySpan<byte> diskPage0 = page0Buffer.Span;
+        bool hadObservedPage0;
         lock (_externalRefreshGate)
         {
-            if (_lastObservedDiskPage0 is not null && _lastObservedDiskPage0.AsSpan().SequenceEqual(diskPage0))
+            hadObservedPage0 = _lastObservedDiskPage0 is not null;
+            if (hadObservedPage0 && _lastObservedDiskPage0.AsSpan().SequenceEqual(diskPage0))
             {
                 return false;
             }
@@ -2146,6 +2148,10 @@ public sealed class ComDatabaseSession : IPublicationTarget
                 }
                 return false;
             }
+            return true;
+        }
+        if (hadObservedPage0)
+        {
             return true;
         }
         using PinLeaseResult cached0 = Cache.PinLease(0);

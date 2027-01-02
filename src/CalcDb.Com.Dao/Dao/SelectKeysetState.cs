@@ -25,15 +25,15 @@ internal struct SelectKeysetState
     private List<SlotEntry>? _slots;
     private int _liveCount;
 
-    public int SlotCount => _slots?.Count ?? 0;
+    public readonly int SlotCount => _slots?.Count ?? 0;
 
-    public int LiveAddedCount => _liveCount;
+    public readonly int LiveAddedCount => _liveCount;
 
-    public bool HasAnyAddedSlots => _slots is { Count: > 0 };
+    public readonly bool HasAnyAddedSlots => _slots is { Count: > 0 };
 
-    public bool HasLiveAddedRows => _liveCount > 0;
+    public readonly bool HasLiveAddedRows => _liveCount > 0;
 
-    public (ulong ParentPublishedSerial, ulong ChildPublishedSerial, int Count)? CachedUnmovedJoinCount { get; set; }
+    public (ulong ParentPublishedSerial, ulong ChildPublishedSerial, int Count)? CachedUnmovedJoinCount { readonly get; set; }
 
     public int AppendInserted(RowId? primary, RowId? secondary = null, ExplicitFrame? addedInFrame = null)
     {
@@ -44,12 +44,12 @@ internal struct SelectKeysetState
         return _slots.Count - 1;
     }
 
-    public AppendedKeysetRow? SlotAt(int slotIndex) =>
+    public readonly AppendedKeysetRow? SlotAt(int slotIndex) =>
         _slots is not null && slotIndex >= 0 && slotIndex < _slots.Count
             ? _slots[slotIndex].Row
             : null;
 
-    public bool IsLiveSlot(int slotIndex) => SlotAt(slotIndex) is not null;
+    public readonly bool IsLiveSlot(int slotIndex) => SlotAt(slotIndex) is not null;
 
     public bool MarkDeletedSlot(int slotIndex, out AppendedKeysetRow removed)
     {
@@ -110,11 +110,11 @@ internal struct SelectKeysetState
         return removed;
     }
 
-    public int? FirstLiveIndex() => NextLiveIndex(-1);
+    public readonly int? FirstLiveIndex() => NextLiveIndex(-1);
 
-    public int? LastLiveIndex() => _slots is null ? null : PrevLiveIndex(_slots.Count);
+    public readonly int? LastLiveIndex() => _slots is null ? null : PrevLiveIndex(_slots.Count);
 
-    public int? NextLiveIndex(int afterExclusive)
+    public readonly int? NextLiveIndex(int afterExclusive)
     {
         if (_slots is null)
         {
@@ -130,7 +130,7 @@ internal struct SelectKeysetState
         return null;
     }
 
-    public int? PrevLiveIndex(int beforeExclusive)
+    public readonly int? PrevLiveIndex(int beforeExclusive)
     {
         if (_slots is null)
         {
@@ -146,7 +146,7 @@ internal struct SelectKeysetState
         return null;
     }
 
-    public int VisibleIndexBefore(int slotIndex)
+    public readonly int VisibleIndexBefore(int slotIndex)
     {
         if (_slots is null || slotIndex <= 0)
         {
@@ -164,7 +164,7 @@ internal struct SelectKeysetState
         return visible;
     }
 
-    public int? ResolveNthLiveSlot(int visibleOffset)
+    public readonly int? ResolveNthLiveSlot(int visibleOffset)
     {
         if (_slots is null || visibleOffset < 0 || visibleOffset >= _liveCount)
         {
